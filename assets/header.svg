@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="hdr-title hdr-desc">
+  <title id="hdr-title">AnonMail NMEP/1 Architecture</title>
+  <desc id="hdr-desc">Four-stage metadata-private email pipeline from localhost airlock to VDPF blind write, mlock RAM quorum, and 2-server XOR-PIR into a dual-passphrase vault.</desc>
+
+  <rect x="0" y="0" width="1200" height="320" fill="#0F1215" />
+  <rect x="12" y="12" width="1176" height="296" fill="none" stroke="#9AA5B4" stroke-opacity="0.35" stroke-width="1" />
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="44" y="48" fill="#D49B35" font-size="13" font-weight="700" letter-spacing="1">[NMEP/1 REFERENCE IMPLEMENTATION]</text>
+    <text x="44" y="90" fill="#ECEFF4" font-size="38" font-weight="700" letter-spacing="2">ANONMAIL</text>
+    <text x="44" y="118" fill="#9AA5B4" font-size="15">Null-Mailbox Epoch Protocol: metadata-private email over volatile RAM quorums and clearnet drops</text>
+
+    <text x="1156" y="48" fill="#9AA5B4" font-size="12" text-anchor="end">RUST WORKSPACE / MIT OR APACHE-2.0</text>
+    <text x="1156" y="72" fill="#ECEFF4" font-size="12" text-anchor="end">4096B PURB | X25519 + ML-KEM-768 | 2-SERVER XOR-PIR</text>
+
+    <line x1="44" y1="138" x2="1156" y2="138" stroke="#D49B35" stroke-width="2" />
+
+    <!-- Stage 1 -->
+    <rect x="44" y="166" width="260" height="114" fill="#171C21" stroke="#9AA5B4" stroke-width="1" />
+    <text x="60" y="192" fill="#9AA5B4" font-size="12" font-weight="700">[01] 127.0.0.1 AIRLOCK</text>
+    <text x="60" y="218" fill="#ECEFF4" font-size="14" font-weight="700">Scrubbed Envelope</text>
+    <text x="60" y="242" fill="#9AA5B4" font-size="12">SMTP / IMAP / HTTPS Drop</text>
+    <text x="60" y="262" fill="#9AA5B4" font-size="11">No Trace / No EXIF / SOCKS5</text>
+
+    <!-- Connector 1 -> 2 -->
+    <line x1="304" y1="223" x2="324" y2="223" stroke="#D49B35" stroke-width="2" />
+    <polygon points="320,218 328,223 320,228" fill="#D49B35" />
+
+    <!-- Stage 2 -->
+    <rect x="328" y="166" width="260" height="114" fill="#171C21" stroke="#9AA5B4" stroke-width="1" />
+    <text x="344" y="192" fill="#9AA5B4" font-size="12" font-weight="700">[02] VDPF BLIND WRITE</text>
+    <text x="344" y="218" fill="#ECEFF4" font-size="14" font-weight="700">Uniform Epoch Tick</text>
+    <text x="344" y="242" fill="#9AA5B4" font-size="12">4096B PURB or zero chaff</text>
+    <text x="344" y="262" fill="#9AA5B4" font-size="11">Fixed 4608B Noise Frames</text>
+
+    <!-- Connector 2 -> 3 -->
+    <line x1="588" y1="223" x2="608" y2="223" stroke="#D49B35" stroke-width="2" />
+    <polygon points="604,218 612,223 604,228" fill="#D49B35" />
+
+    <!-- Stage 3 (Focal accent border) -->
+    <rect x="612" y="166" width="260" height="114" fill="#171C21" stroke="#D49B35" stroke-width="2" />
+    <text x="628" y="192" fill="#D49B35" font-size="12" font-weight="700">[03] MLOCK() RAM QUORUM</text>
+    <text x="628" y="218" fill="#ECEFF4" font-size="14" font-weight="700">Epoch Slab Matrix</text>
+    <text x="628" y="242" fill="#9AA5B4" font-size="12">verify_cs seal + RAM noise</text>
+    <text x="628" y="262" fill="#9AA5B4" font-size="11">0 disk logs / 0 mailboxes</text>
+
+    <!-- Connector 3 -> 4 -->
+    <line x1="872" y1="223" x2="892" y2="223" stroke="#D49B35" stroke-width="2" />
+    <polygon points="888,218 896,223 888,228" fill="#D49B35" />
+
+    <!-- Stage 4 -->
+    <rect x="896" y="166" width="260" height="114" fill="#171C21" stroke="#9AA5B4" stroke-width="1" />
+    <text x="912" y="192" fill="#9AA5B4" font-size="12" font-weight="700">[04] XOR-PIR + VAULT</text>
+    <text x="912" y="218" fill="#ECEFF4" font-size="14" font-weight="700">Deniable Storage</text>
+    <text x="912" y="242" fill="#9AA5B4" font-size="12">ML-KEM-768 + dual-pass</text>
+    <text x="912" y="262" fill="#9AA5B4" font-size="11">CSPRNG overwrite on burn</text>
+  </g>
+</svg>

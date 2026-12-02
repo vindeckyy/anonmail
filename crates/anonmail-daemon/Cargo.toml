@@ -1,0 +1,26 @@
+[package]
+name = "anonmail-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anonmail-crypto = { path = "../anonmail-crypto" }
+anonmail-vault = { path = "../anonmail-vault" }
+anonmail-airlock = { path = "../anonmail-airlock" }
+tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+base64.workspace = true

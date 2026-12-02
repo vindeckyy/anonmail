@@ -1,0 +1,22 @@
+[package]
+name = "anonmail-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anonmail"
+path = "src/main.rs"
+
+[dependencies]
+anonmail-crypto = { path = "../anonmail-crypto" }
+anonmail-vault = { path = "../anonmail-vault" }
+anonmail-airlock = { path = "../anonmail-airlock" }
+anonmail-daemon = { path = "../anonmail-daemon" }
+tokio.workspace = true
+clap.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
