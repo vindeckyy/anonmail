@@ -10,13 +10,33 @@
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-ECEFF4?style=flat-square&labelColor=0F1215" alt="MIT or Apache 2.0 License" width="186" height="20"></a>
 </p>
 
-# AnonMail
+# AnonMail: Self-Hosted, Metadata-Private Email Protocol and Desktop Client
 
 **AnonMail** is a locally hosted, metadata-private email protocol (**NMEP/1**: Null-Mailbox Epoch Protocol v1) and Rust reference implementation designed to eliminate server mailboxes, routing headers, traffic spikes, and third-party cryptographic proof of authorship, while still letting anyone self-host a shareable Clearnet Email URL (`https://mail.example.org/u/alice` or `alice@mail.example.org`).
 
 Instead of storing accounts or encrypted blobs in persistent mail queues, NMEP/1 replaces delivery with fixed-size epochs: daemons submit 4096-byte encrypted slots or zero-vector chaff on a steady schedule using Verifiable Distributed Point Functions (VDPF), read their own rendezvous slots via information-theoretic 2-server XOR Private Information Retrieval (XOR-PIR), and commit received messages into a headerless dual-passphrase vault.
 
 Read the 22-page formal technical whitepaper in [paper/nmep-paper.pdf](paper/nmep-paper.pdf) ([LaTeX source](paper/nmep-paper.tex)), the normative wire specification in [SPEC.md](SPEC.md), the interface and contrast specification in [DESIGN.md](DESIGN.md), and the threat model in [SECURITY.md](SECURITY.md).
+
+[Who Is This For?](#who-is-this-for) | [Desktop App Preview and Downloads](#desktop-app-preview-and-downloads) | [Technical Whitepaper](#technical-whitepaper-null-mailbox-epoch-protocol-nmep1) | [How NMEP/1 Works](#how-nmep1-works) | [Quick Start](#quick-start) | [CLI and TUI Reference](#cli-and-tui-reference)
+
+## Who Is This For?
+
+Standard encrypted webmail and PGP overlays protect message bodies while leaving account directories, DNS MX records, send and idle timing, server mail queues, and non-repudiable sender signatures exposed. AnonMail removes server mailboxes and disk queues, pads active and idle traffic into constant-rate epochs over post-quantum ratchets, and pairs offline authorship deniability with a dual-partition local vault.
+
+| Audience or Operator | Concrete Problem | How AnonMail Fits |
+|---|---|---|
+| Investigative journalists, whistleblowers, and newsroom tip lines | Receiving tips or documents where a provider subpoena, DNS MX lookup, or non-repudiable PGP signature could identify a source | Clearnet Drop URLs (`https://host/u/tips`), symmetric designated-verifier `BLAKE3` MACs (`dv_mac`) with offline recipient forgery, and JPEG/PNG EXIF attachment stripping |
+| Self-hosters and homelab operators | Publishing a personal email address without running Postfix/Dovecot account databases, maintaining MX/SPF/DKIM records, or storing mail queues on a VPS disk | Single-command `anonmail host` behind Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel (`alice@domain` and `https://domain/u/alice`) backed by `mlock` volatile RAM slabs |
+| Legal, medical, and human-rights researchers | Protecting sensitive correspondence across border crossings or compelled device inspections | Fixed-size CSPRNG-initialized `DeniableVault` (`Outer` decoy vs `Inner` real `Argon2id` partitions) and `burn_after_read` block overwriting |
+| Privacy-conscious desktop and terminal mail users | Triaging folders, labels, search, and attachments without cloud webmail telemetry | Native Tauri v2 + React 19 desktop app (Linux, Windows, macOS), Ratatui terminal UI (`anonmail tui`), or a `127.0.0.1` SMTP/IMAP metadata airlock for Thunderbird, Neomutt, and aerc |
+| Applied cryptographers, protocol engineers, and students | Studying multi-server metadata-hiding primitives with runnable code rather than toy pseudocode | Tested-primitive Rust workspace (`BLAKE3` BGI16 VDPF + Eurocrypt 2022 `verify_cs`, branchless 2-server XOR-PIR, `X25519 + ML-KEM-768`, `4096 B` PURBs), reproducible `paper_bench.rs` suite, and 22-page LaTeX whitepaper |
+
+### When to Use a Different Tool
+
+- Standard port-25 MX federation with Gmail, Outlook, or corporate newsletters fits Proton Mail, Tuta, or standard Postfix/Dovecot servers better, because `NMEP/1` deliberately avoids plaintext SMTP relay queues.
+- Sub-second interactive chat or voice calls fit real-time messengers such as Signal or SimpleX better than scheduled `30 s` epoch ticks.
+- Production high-risk deployments requiring formally audited software should wait for independent review, because `v0.1.0` is an un-audited reference implementation; operators evaluating multi-host threat boundaries should configure cross-jurisdiction `--quorum-pair` relays with `--socks5` Tor routing as documented in [SECURITY.md](SECURITY.md).
 
 ## Desktop App Preview and Downloads
 
