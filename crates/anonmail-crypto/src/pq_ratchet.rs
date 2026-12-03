@@ -186,9 +186,7 @@ impl PartialEq for EpochSlotMaterial {
         {
             return false;
         }
-        bool::from(
-            self.purb_key.ct_eq(&other.purb_key) & self.dv_mac_key.ct_eq(&other.dv_mac_key),
-        )
+        bool::from(self.purb_key.ct_eq(&other.purb_key) & self.dv_mac_key.ct_eq(&other.dv_mac_key))
     }
 }
 
@@ -265,7 +263,10 @@ fn ggm_block_for_offset(offset: u64) -> (u8, u8, u64) {
     }
 }
 
-fn ggm_spine_step(spine_seed: &[u8; 32], block_idx: u8) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+fn ggm_spine_step(
+    spine_seed: &[u8; 32],
+    block_idx: u8,
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let mut h = blake3::Hasher::new_derive_key("nmep-v1-ggm-spine-v2");
     h.update(spine_seed);
     h.update(&[block_idx]);
@@ -473,7 +474,8 @@ impl EpochKeyTree {
 
                 while cur_depth < target_depth {
                     let bit = (local_offset >> (target_depth - 1 - cur_depth)) & 1;
-                    let (left, right) = ggm_split_node(&cur_seed, target_block, cur_depth, cur_prefix);
+                    let (left, right) =
+                        ggm_split_node(&cur_seed, target_block, cur_depth, cur_prefix);
                     cur_depth += 1;
                     if bit == 0 {
                         new_frontier.push(GgmNode {
@@ -796,7 +798,9 @@ fn derive_root_key(
     Zeroizing::new(*h.finalize().as_bytes())
 }
 
-fn derive_initial_directional_roots(root_key: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+fn derive_initial_directional_roots(
+    root_key: &[u8; 32],
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let mut h_a2b = blake3::Hasher::new_derive_key("nmep-v1-dir-root-a2b-v2");
     h_a2b.update(root_key);
     let mut h_b2a = blake3::Hasher::new_derive_key("nmep-v1-dir-root-b2a-v2");
@@ -920,9 +924,7 @@ pub fn contact_fingerprint_from_keys(
     format_fingerprint_hex(hasher.finalize().as_bytes())
 }
 
-fn generate_valid_x25519_keypair(
-    avoid_peer: Option<&[u8; 32]>,
-) -> (Zeroizing<[u8; 32]>, [u8; 32]) {
+fn generate_valid_x25519_keypair(avoid_peer: Option<&[u8; 32]>) -> (Zeroizing<[u8; 32]>, [u8; 32]) {
     loop {
         let mut sec = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *sec);
@@ -1843,14 +1845,11 @@ impl BilateralRatchet {
 
         // If a local DH key was already staged before cross-flight rotation, keep both candidate receive trees.
         if let (Some(staged_sec), Some(staged_pub)) = (self.staged_dh_sec, self.staged_dh_pub) {
-            if let Ok(updated_dh) = checked_x25519(&X25519Secret::from(staged_sec), &new_peer_dh_pub)
+            if let Ok(updated_dh) =
+                checked_x25519(&X25519Secret::from(staged_sec), &new_peer_dh_pub)
             {
-                let (updated_root, updated_seed) = kdf_dir_dh_step(
-                    &self.recv_root,
-                    &updated_dh,
-                    &staged_pub,
-                    &new_peer_dh_pub,
-                );
+                let (updated_root, updated_seed) =
+                    kdf_dir_dh_step(&self.recv_root, &updated_dh, &staged_pub, &new_peer_dh_pub);
                 let mut updated_tree = EpochKeyTree::new(self.base_epoch, &updated_seed);
                 updated_tree.advance_to(self.recv_tree.min_epoch());
                 self.staged_recv_alt = self.staged_recv.take();
@@ -2114,7 +2113,8 @@ impl BilateralRatchet {
         let advertised_dh = match next_dh_pub {
             Some(pk) => pk,
             None => {
-                let (_ephem_sec, ephem_pub) = generate_valid_x25519_keypair(Some(&self.peer_dh_pub));
+                let (_ephem_sec, ephem_pub) =
+                    generate_valid_x25519_keypair(Some(&self.peer_dh_pub));
                 ephem_pub
             }
         };

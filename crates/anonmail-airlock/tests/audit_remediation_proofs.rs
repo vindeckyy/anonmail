@@ -138,7 +138,13 @@ async fn read_available(stream: &mut TcpStream) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn sample_imap_msg(uid: u32, petname: &str, subject: &str, body: &str, burn: bool) -> ImapStoredMessage {
+fn sample_imap_msg(
+    uid: u32,
+    petname: &str,
+    subject: &str,
+    body: &str,
+    burn: bool,
+) -> ImapStoredMessage {
     ImapStoredMessage {
         uid,
         petname: petname.to_string(),
@@ -184,9 +190,11 @@ async fn finding_21_imap_examine_peek_and_select_burn_semantics() {
     assert!(resp.contains("[READ-ONLY] EXAMINE"));
 
     // FETCH BODY[], STORE, EXPUNGE, and CLOSE in EXAMINE mode must NEVER mark seen or burn.
-    c.write_all(b"A3 FETCH 1:* (BODY[])\r\nA4 STORE 1 +FLAGS (\\Deleted)\r\nA5 EXPUNGE\r\nA6 CLOSE\r\n")
-        .await
-        .unwrap();
+    c.write_all(
+        b"A3 FETCH 1:* (BODY[])\r\nA4 STORE 1 +FLAGS (\\Deleted)\r\nA5 EXPUNGE\r\nA6 CLOSE\r\n",
+    )
+    .await
+    .unwrap();
     let resp = read_available(&mut c).await;
     assert!(resp.contains("EPHEMERAL_SECRET_BODY"));
     assert!(resp.contains("A4 NO Mailbox is read-only"));
@@ -284,7 +292,10 @@ async fn finding_22_smtp_and_imap_mandatory_auth_and_http_smuggling_rejection() 
         .await
         .unwrap();
     let reply = read_available(&mut http_smtp).await;
-    assert!(reply.is_empty(), "HTTP smuggling should drop socket silently, got: {reply}");
+    assert!(
+        reply.is_empty(),
+        "HTTP smuggling should drop socket silently, got: {reply}"
+    );
     assert!(rx.try_recv().is_err());
 
     // Valid AUTH LOGIN succeeds end-to-end.
@@ -362,8 +373,11 @@ async fn finding_22_smtp_and_imap_mandatory_auth_and_http_smuggling_rejection() 
 #[test]
 fn finding_23_inbound_crlf_sanitization_and_random_mime_boundaries() {
     let malicious = SanitizedEnvelope {
-        subject: "Hi\r\nContent-Type: text/html\r\n\r\n<img src=https://evil.example/p>".to_string(),
-        body_text: "Line1\r\n--nmep-sanitized-boundary-v1\r\nContent-Type: text/html\r\n\r\n<b>evil</b>".to_string(),
+        subject: "Hi\r\nContent-Type: text/html\r\n\r\n<img src=https://evil.example/p>"
+            .to_string(),
+        body_text:
+            "Line1\r\n--nmep-sanitized-boundary-v1\r\nContent-Type: text/html\r\n\r\n<b>evil</b>"
+                .to_string(),
         attachments: vec![
             SanitizedAttachment {
                 filename: "report.pdf\"\r\nX-Injected: 1".to_string(),
@@ -406,9 +420,24 @@ fn finding_23_inbound_crlf_sanitization_and_random_mime_boundaries() {
     assert!(!r1.contains("Bcc:"));
     assert!(!r1.contains("boundary=\"nmep-sanitized-boundary-v1\""));
 
-    let b1 = r1.split("boundary=\"").nth(1).unwrap().split('"').next().unwrap();
-    let b2 = r2.split("boundary=\"").nth(1).unwrap().split('"').next().unwrap();
-    assert_ne!(b1, b2, "MIME boundary must be randomly generated per render");
+    let b1 = r1
+        .split("boundary=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let b2 = r2
+        .split("boundary=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert_ne!(
+        b1, b2,
+        "MIME boundary must be randomly generated per render"
+    );
     assert!(b1.len() >= 32);
 }
 
@@ -530,14 +559,10 @@ async fn finding_45_dos_line_size_concurrency_and_imap_render_limits() {
     let mut smtp_cfg = SmtpAirlockConfig::new("dos-tok").unwrap();
     smtp_cfg.max_connections = 2;
     smtp_cfg.max_message_bytes = 2048;
-    let smtp = SmtpAirlockServer::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        smtp_cfg,
-        tx,
-        Arc::new(|| 1),
-    )
-    .await
-    .unwrap();
+    let smtp =
+        SmtpAirlockServer::bind("127.0.0.1:0".parse().unwrap(), smtp_cfg, tx, Arc::new(|| 1))
+            .await
+            .unwrap();
     let smtp_addr = smtp.local_addr();
     let (shut_tx, shut_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -580,7 +605,10 @@ async fn finding_45_dos_line_size_concurrency_and_imap_render_limits() {
     let _ = read_available(&mut hold2).await;
     let mut third = TcpStream::connect(smtp_addr).await.unwrap();
     let resp3 = read_available(&mut third).await;
-    assert!(resp3.contains("421"), "expected 421 on excess conn, got: {resp3}");
+    assert!(
+        resp3.contains("421"),
+        "expected 421 on excess conn, got: {resp3}"
+    );
     drop(hold1);
     drop(hold2);
 
@@ -609,7 +637,9 @@ async fn finding_45_dos_line_size_concurrency_and_imap_render_limits() {
         .write_all(format!("A1 {}\r\n", "Z".repeat(9000)).as_bytes())
         .await
         .unwrap();
-    assert!(read_available(&mut bad_imap).await.contains("Line too long"));
+    assert!(read_available(&mut bad_imap)
+        .await
+        .contains("Line too long"));
 
     let mut ic = TcpStream::connect(imap_addr).await.unwrap();
     let _ = read_available(&mut ic).await;
@@ -649,8 +679,14 @@ fn finding_46_filename_traversal_html_bypasses_and_text_plain_preservation() {
     assert_eq!(sanitize_filename(Some("..;"), 1), "attachment_1.bin");
     assert_eq!(sanitize_filename(Some(".;"), 2), "attachment_2.bin");
     assert_eq!(sanitize_filename(Some(".bashrc"), 3), "bashrc");
-    assert_eq!(sanitize_filename(Some("..\\..\\CON.txt"), 4), "attachment_4.bin");
-    assert_eq!(sanitize_filename(Some("dir/sub/..//photo.jpg"), 5), "photo.jpg");
+    assert_eq!(
+        sanitize_filename(Some("..\\..\\CON.txt"), 4),
+        "attachment_4.bin"
+    );
+    assert_eq!(
+        sanitize_filename(Some("dir/sub/..//photo.jpg"), 5),
+        "photo.jpg"
+    );
 
     // HTML state-machine bypasses: whitespace closing tags, unclosed script, quoted '>' in attributes, SVG/CSS/events.
     let hostile_html = concat!(
@@ -771,7 +807,9 @@ async fn finding_53_imap_protocol_smtp_bcc_and_subsecond_epoch_date() {
 
     // Invalid tag with '*' rejected safely.
     ic.write_all(b"BAD*TAG NOOP\r\n").await.unwrap();
-    assert!(read_available(&mut ic).await.contains("* BAD Invalid command tag"));
+    assert!(read_available(&mut ic)
+        .await
+        .contains("* BAD Invalid command tag"));
 
     // SELECT with u32::MAX UID must not overflow uidnext.
     ic.write_all(b"A1 LOGIN u f53-tok\r\nA2 SELECT INBOX\r\n")
@@ -792,9 +830,11 @@ async fn finding_53_imap_protocol_smtp_bcc_and_subsecond_epoch_date() {
     assert!(!backend.list_messages().unwrap()[0].seen);
 
     // SEARCH predicates filter accurately.
-    ic.write_all(b"A5 SEARCH UNSEEN\r\nA6 SEARCH SUBJECT \"Beta\"\r\nA7 UID SEARCH FROM \"bob\"\r\n")
-        .await
-        .unwrap();
+    ic.write_all(
+        b"A5 SEARCH UNSEEN\r\nA6 SEARCH SUBJECT \"Beta\"\r\nA7 UID SEARCH FROM \"bob\"\r\n",
+    )
+    .await
+    .unwrap();
     let search_resp = read_available(&mut ic).await;
     assert!(search_resp.contains("* SEARCH 1\r\nA5 OK SEARCH"));
     assert!(search_resp.contains("* SEARCH 2\r\nA6 OK SEARCH"));
@@ -808,7 +848,11 @@ async fn finding_53_imap_protocol_smtp_bcc_and_subsecond_epoch_date() {
     .unwrap();
     let _ = read_available(&mut ic).await;
     let remaining = backend.list_messages().unwrap();
-    assert_eq!(remaining.len(), 2, "FLAGS (\\Seen) must clear \\Deleted before EXPUNGE");
+    assert_eq!(
+        remaining.len(),
+        2,
+        "FLAGS (\\Seen) must clear \\Deleted before EXPUNGE"
+    );
     assert!(remaining[0].seen);
 
     let _ = shut_tx.send(true);

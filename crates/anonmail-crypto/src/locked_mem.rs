@@ -112,7 +112,9 @@ impl LockedEpochSlab {
             return &[];
         }
         // Safety: ptr is valid, initialized, and page-aligned for num_slots * PURB_LEN bytes.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().cast::<[u8; PURB_LEN]>(), self.num_slots) }
+        unsafe {
+            core::slice::from_raw_parts(self.ptr.as_ptr().cast::<[u8; PURB_LEN]>(), self.num_slots)
+        }
     }
 
     pub fn slots_mut(&mut self) -> &mut [[u8; PURB_LEN]] {
@@ -271,6 +273,7 @@ mod os_mem {
     const PAGE_READWRITE: u32 = 0x04;
 
     #[repr(C)]
+    #[allow(dead_code)]
     struct SystemInfo {
         oem_id: u32,
         page_size: u32,
@@ -287,8 +290,12 @@ mod os_mem {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetSystemInfo(info: *mut SystemInfo);
-        fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32)
-            -> *mut c_void;
+        fn VirtualAlloc(
+            addr: *mut c_void,
+            size: usize,
+            alloc_type: u32,
+            protect: u32,
+        ) -> *mut c_void;
         fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
         fn VirtualLock(addr: *mut c_void, size: usize) -> i32;
         fn VirtualUnlock(addr: *mut c_void, size: usize) -> i32;

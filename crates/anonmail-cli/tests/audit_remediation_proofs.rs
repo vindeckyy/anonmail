@@ -173,7 +173,14 @@ async fn finding_27_cli_accept_routes_clearnet_through_daemon_socks5_and_preserv
 
     let vault_path = temp_file("accept_socks5", "vault");
     let ctl_path = temp_file("accept_socks5", "ctl");
-    DeniableVault::init(&vault_path, "outer-pass", "inner-pass", 64, KdfPreset::FastTest).unwrap();
+    DeniableVault::init(
+        &vault_path,
+        "outer-pass",
+        "inner-pass",
+        64,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vault_path, "inner-pass", KdfPreset::FastTest).unwrap();
 
     let p1 = QuorumPeerServer::bind_with_seal_addr(
@@ -316,9 +323,7 @@ fn finding_28_cli_rejects_argv_passphrases_and_validates_0600_file_stdin_and_env
 #[test]
 fn finding_29_cli_safe_defaults_production_kdf_and_collocated_warning() {
     // Reject --fast-kdf in CLI.
-    assert!(
-        Cli::try_parse_from(["anonmail", "init", "--vault", "a.vault", "--fast-kdf"]).is_err()
-    );
+    assert!(Cli::try_parse_from(["anonmail", "init", "--vault", "a.vault", "--fast-kdf"]).is_err());
     // Verify non-test production gate rejects FastTest KDF.
     assert!(matches!(
         KdfPreset::FastTest.params_with_gate(false),

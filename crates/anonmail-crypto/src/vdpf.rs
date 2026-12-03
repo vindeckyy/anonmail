@@ -119,7 +119,10 @@ impl PartialEq for VdpfKey {
         }
         let mut eq = self.root_seed.ct_eq(&other.root_seed)
             & self.root_t.ct_eq(&other.root_t)
-            & self.payload_cw.as_slice().ct_eq(other.payload_cw.as_slice())
+            & self
+                .payload_cw
+                .as_slice()
+                .ct_eq(other.payload_cw.as_slice())
             & self.verify_cs.ct_eq(&other.verify_cs);
         for (a, b) in self.tree_cws.iter().zip(other.tree_cws.iter()) {
             eq &= a.seed_cw.ct_eq(&b.seed_cw)
@@ -156,7 +159,11 @@ fn prg_payload(seed: &[u8; 16], out: &mut [u8; PURB_LEN]) {
 }
 
 // Binding t_bit into the 512-bit leaf tag blocks identical-seed multi-slot poisoning and Wagner 4-XOR attacks.
-fn leaf_proof_hash(leaf_idx: usize, t_bit: u8, seed: &[u8; 16]) -> Zeroizing<[u8; VDPF_VERIFY_CS_LEN]> {
+fn leaf_proof_hash(
+    leaf_idx: usize,
+    t_bit: u8,
+    seed: &[u8; 16],
+) -> Zeroizing<[u8; VDPF_VERIFY_CS_LEN]> {
     let mut hasher = blake3::Hasher::new_derive_key("nmep-v1-vdpf-leaf-v2");
     hasher.update(&(leaf_idx as u64).to_le_bytes());
     hasher.update(&[t_bit & 1]);
@@ -338,14 +345,7 @@ impl VdpfKey {
         let cw_digest = self.cw_digest()?;
         let mut pi_hasher = blake3::Hasher::new_derive_key("nmep-v1-vdpf-pi-v2");
         let root_seed = Zeroizing::new(self.root_seed);
-        self.eval_recursive(
-            0,
-            0,
-            root_seed,
-            self.root_t,
-            out_slab_delta,
-            &mut pi_hasher,
-        );
+        self.eval_recursive(0, 0, root_seed, self.root_t, out_slab_delta, &mut pi_hasher);
         let pi_digest = *pi_hasher.finalize().as_bytes();
         Ok((pi_digest, cw_digest))
     }

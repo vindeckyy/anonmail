@@ -12,8 +12,7 @@ use anonmail_daemon::{
     },
     engine::{
         send_control_request, ClearnetConfig, ControlFileInfo, ControlRequest, ControlResponse,
-        DaemonConfig, DaemonEngine, QuorumPairConfig, MAX_CONTROL_LINE_BYTES,
-        MAX_QUARANTINED_INTROS,
+        DaemonConfig, DaemonEngine, QuorumPairConfig, MAX_QUARANTINED_INTROS,
     },
     quorum_server::{QuorumPeerHandle, QuorumPeerServer, QuorumWireMessage},
     wire::{client_pir_req_frame, WireDirection, WireTapObserver},
@@ -113,8 +112,14 @@ async fn finding_07_poc_f_dn_04_http_quorum_no_tofu_no_401_swap_and_replay_rejec
     let (pair, h0, _h1) = start_quorum_pair(&shut_rx).await;
 
     let vp = temp_path("f07_alice", "vault");
-    DeniableVault::init(&vp, "decoy", "real", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-        .unwrap();
+    DeniableVault::init(
+        &vp,
+        "decoy",
+        "real",
+        MIN_BLOCKS_PER_PARTITION * 2,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vp, "real", KdfPreset::FastTest).unwrap();
 
     let mut cfg = DaemonConfig::safe_defaults(vec![pair.clone()]);
@@ -140,7 +145,10 @@ async fn finding_07_poc_f_dn_04_http_quorum_no_tofu_no_401_swap_and_replay_rejec
         http_exchange_with_options(&quorum_http_url, "GET", None, &[], None, &[], true)
             .await
             .unwrap();
-    assert_eq!(st_get, 404, "GET /nmep/v1/quorum TOFU endpoint must not exist");
+    assert_eq!(
+        st_get, 404,
+        "GET /nmep/v1/quorum TOFU endpoint must not exist"
+    );
 
     // 2. Rogue server returning 401 on POST must trigger ZERO GET refreshes and ZERO retry POSTs.
     let rogue_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -159,9 +167,11 @@ async fn finding_07_poc_f_dn_04_http_quorum_no_tofu_no_401_swap_and_replay_rejec
         } else if req.starts_with("POST ") {
             p_c.fetch_add(1, Ordering::SeqCst);
         }
-        sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        sock.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
     });
 
     let (k0, _) = anonmail_crypto::vdpf::VdpfKey::generate_chaff(DEFAULT_DOMAIN_BITS).unwrap();
@@ -182,8 +192,16 @@ async fn finding_07_poc_f_dn_04_http_quorum_no_tofu_no_401_swap_and_replay_rejec
     .await;
     assert!(rpc_err.is_err());
     rogue_task.await.unwrap();
-    assert_eq!(gets.load(Ordering::SeqCst), 0, "must never issue GET on 401");
-    assert_eq!(posts.load(Ordering::SeqCst), 1, "must never retry POST on 401");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        0,
+        "must never issue GET on 401"
+    );
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "must never retry POST on 401"
+    );
 
     // 3. Replaying an exact captured valid POST /nmep/v1/quorum body must return 409 Conflict!
     let capture_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -206,7 +224,9 @@ async fn finding_07_poc_f_dn_04_http_quorum_no_tofu_no_401_swap_and_replay_rejec
             .lines()
             .find_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())?
             })
             .unwrap();
         let mut body = raw[hdr_end + 4..].to_vec();
@@ -254,7 +274,10 @@ async fn finding_07_poc_f_dn_04_http_quorum_no_tofu_no_401_swap_and_replay_rejec
     )
     .await
     .unwrap();
-    assert!(matches!(ok_resp, QuorumWireMessage::WriteAck { accepted: true, .. }));
+    assert!(matches!(
+        ok_resp,
+        QuorumWireMessage::WriteAck { accepted: true, .. }
+    ));
     cap_task.await.unwrap();
 
     // Replay the exact captured POST body -> server must reject with 409 Conflict!
@@ -301,8 +324,14 @@ async fn finding_13_multi_quorum_n_of_n_xor_secret_sharing() {
     let alice_vp = temp_path("f13_alice", "vault");
     let bob_vp = temp_path("f13_bob", "vault");
     for vp in [&alice_vp, &bob_vp] {
-        DeniableVault::init(vp, "decoy", "real", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-            .unwrap();
+        DeniableVault::init(
+            vp,
+            "decoy",
+            "real",
+            MIN_BLOCKS_PER_PARTITION * 2,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
     }
     let alice_v = DeniableVault::open(&alice_vp, "real", KdfPreset::FastTest).unwrap();
     let bob_v = DeniableVault::open(&bob_vp, "real", KdfPreset::FastTest).unwrap();
@@ -526,8 +555,14 @@ async fn finding_14_poc_f_dn_11_constant_pir_frames_across_0_to_5_contacts_and_s
     let (pair, h0, _h1) = start_quorum_pair(&shut_rx).await;
 
     let vp = temp_path("f14_alice", "vault");
-    DeniableVault::init(&vp, "decoy", "real", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-        .unwrap();
+    DeniableVault::init(
+        &vp,
+        "decoy",
+        "real",
+        MIN_BLOCKS_PER_PARTITION * 2,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vp, "real", KdfPreset::FastTest).unwrap();
 
     let tap_log: Arc<Mutex<Vec<(WireDirection, usize)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -616,8 +651,14 @@ async fn finding_15_web_drop_csrf_origin_rate_limit_and_constant_rate_queue() {
     let (pair, h0, _h1) = start_quorum_pair(&shut_rx).await;
 
     let vp = temp_path("f15_alice", "vault");
-    DeniableVault::init(&vp, "decoy", "real", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-        .unwrap();
+    DeniableVault::init(
+        &vp,
+        "decoy",
+        "real",
+        MIN_BLOCKS_PER_PARTITION * 2,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vp, "real", KdfPreset::FastTest).unwrap();
 
     let mut cfg = DaemonConfig::safe_defaults(vec![pair]);
@@ -763,7 +804,10 @@ async fn finding_15_web_drop_csrf_origin_rate_limit_and_constant_rate_queue() {
             break;
         }
     }
-    assert!(saw_429, "web-drop endpoint must enforce rate limiting with 429");
+    assert!(
+        saw_429,
+        "web-drop endpoint must enforce rate limiting with 429"
+    );
 
     let _ = shut_tx.send(true);
     let _ = std::fs::remove_file(&vp);
@@ -775,8 +819,14 @@ async fn finding_17_clearnet_intro_quarantine_and_unique_contact_ids() {
     let (pair, h0, _h1) = start_quorum_pair(&shut_rx).await;
 
     let vp = temp_path("f17_alice", "vault");
-    DeniableVault::init(&vp, "decoy", "real", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-        .unwrap();
+    DeniableVault::init(
+        &vp,
+        "decoy",
+        "real",
+        MIN_BLOCKS_PER_PARTITION * 2,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vp, "real", KdfPreset::FastTest).unwrap();
 
     let mut cfg = DaemonConfig::safe_defaults(vec![pair.clone()]);
@@ -817,9 +867,12 @@ async fn finding_17_clearnet_intro_quarantine_and_unique_contact_ids() {
             .position(|&s| s == accepted.intro_slot_primary)
             .unwrap();
         let slot = intro_mat.slots[idx0];
-        let (k0, k1) =
-            anonmail_crypto::vdpf::VdpfKey::generate_write(slot, DEFAULT_DOMAIN_BITS, &accepted.intro_purb)
-                .unwrap();
+        let (k0, k1) = anonmail_crypto::vdpf::VdpfKey::generate_write(
+            slot,
+            DEFAULT_DOMAIN_BITS,
+            &accepted.intro_purb,
+        )
+        .unwrap();
         let mut wid = [0u8; 16];
         OsRng.fill_bytes(&mut wid);
         let _ = quorum_rpc_exchange(
@@ -951,16 +1004,23 @@ async fn finding_18_poc_f_dn_13_crlf_ssrf_loopback_127_domain_and_chunked_overfl
             "{blocked} must be blocked on outbound clearnet fetches"
         );
     }
-    assert!(fetch_clearnet_beacon("http://127.0.0.1:8080/.well-known/nmep/alice", None)
-        .await
-        .is_err());
-    assert!(fetch_clearnet_beacon("http://169.254.169.254/latest/meta-data/", None)
-        .await
-        .is_err());
+    assert!(
+        fetch_clearnet_beacon("http://127.0.0.1:8080/.well-known/nmep/alice", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        fetch_clearnet_beacon("http://169.254.169.254/latest/meta-data/", None)
+            .await
+            .is_err()
+    );
 
     // 4. decode_chunked_http must return Err cleanly on 0xffffffffffffffff without panicking!
     let res = decode_chunked_http(b"ffffffffffffffff\r\nA", MAX_HTTP_RESP_BYTES);
-    assert!(res.is_err(), "chunked overflow must return Err, never panic");
+    assert!(
+        res.is_err(),
+        "chunked overflow must return Err, never panic"
+    );
 }
 
 #[tokio::test]
@@ -992,7 +1052,10 @@ async fn finding_21_23_26_imap_peek_burn_inbound_airlock_and_deniable_outer_open
         persist_beacon: false,
     });
     let decoy_daemon = DaemonEngine::new(outer_v, decoy_cfg, None).await.unwrap();
-    assert_eq!(decoy_daemon.status().unwrap().active_partition, "Unlocked Vault");
+    assert_eq!(
+        decoy_daemon.status().unwrap().active_partition,
+        "Unlocked Vault"
+    );
     let after_bytes = std::fs::read(&decoy_vp).unwrap();
     assert_eq!(
         before_bytes, after_bytes,
@@ -1003,8 +1066,14 @@ async fn finding_21_23_26_imap_peek_burn_inbound_airlock_and_deniable_outer_open
     let alice_vp = temp_path("f23_alice", "vault");
     let bob_vp = temp_path("f23_bob", "vault");
     for vp in [&alice_vp, &bob_vp] {
-        DeniableVault::init(vp, "d", "r", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-            .unwrap();
+        DeniableVault::init(
+            vp,
+            "d",
+            "r",
+            MIN_BLOCKS_PER_PARTITION * 2,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
     }
     let alice_v = DeniableVault::open(&alice_vp, "r", KdfPreset::FastTest).unwrap();
     let bob_v = DeniableVault::open(&bob_vp, "r", KdfPreset::FastTest).unwrap();
@@ -1106,7 +1175,14 @@ async fn finding_40_ctl_unix_socket_0600_ct_token_64k_cap_and_non_loopback_rejec
     let ctl_dir = temp_path("f40_ctldir", "d");
     let ctl_file = ctl_dir.join("daemon.ctl");
     let vp = temp_path("f40_vault", "vault");
-    DeniableVault::init(&vp, "d", "r", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest).unwrap();
+    DeniableVault::init(
+        &vp,
+        "d",
+        "r",
+        MIN_BLOCKS_PER_PARTITION * 2,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vp, "r", KdfPreset::FastTest).unwrap();
 
     let mut cfg = DaemonConfig::safe_defaults(vec![pair]);
@@ -1116,6 +1192,7 @@ async fn finding_40_ctl_unix_socket_0600_ct_token_64k_cap_and_non_loopback_rejec
 
     #[cfg(unix)]
     {
+        use anonmail_daemon::engine::MAX_CONTROL_LINE_BYTES;
         use std::os::unix::fs::PermissionsExt;
         let dir_mode = std::fs::metadata(&ctl_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700, "control dir must have 0700 permissions");
@@ -1129,7 +1206,10 @@ async fn finding_40_ctl_unix_socket_0600_ct_token_64k_cap_and_non_loopback_rejec
             .expect("unix socket address in .ctl");
         let sock_path = PathBuf::from(sock_str);
         let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(sock_mode, 0o600, "unix control socket must have 0600 permissions");
+        assert_eq!(
+            sock_mode, 0o600,
+            "unix control socket must have 0600 permissions"
+        );
 
         // 1. Valid request over Unix socket succeeds.
         let resp = send_control_request(&ctl_file, ControlRequest::Status)
@@ -1146,7 +1226,10 @@ async fn finding_40_ctl_unix_socket_0600_ct_token_64k_cap_and_non_loopback_rejec
         let n = s.read(&mut resp_buf).await.unwrap();
         assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("invalid control token"));
         let n2 = s.read(&mut resp_buf).await.unwrap();
-        assert_eq!(n2, 0, "daemon must disconnect immediately on first failed control auth");
+        assert_eq!(
+            n2, 0,
+            "daemon must disconnect immediately on first failed control auth"
+        );
 
         // 3. Request exceeding 64 KiB cap is rejected and closed cleanly.
         let mut s_big = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
@@ -1186,8 +1269,14 @@ async fn finding_43_write_ack_rejected_retains_outbound_queue_and_partial_seal_n
     let alice_vp = temp_path("f43_alice", "vault");
     let bob_vp = temp_path("f43_bob", "vault");
     for vp in [&alice_vp, &bob_vp] {
-        DeniableVault::init(vp, "d", "r", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-            .unwrap();
+        DeniableVault::init(
+            vp,
+            "d",
+            "r",
+            MIN_BLOCKS_PER_PARTITION * 2,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
     }
     let alice_v = DeniableVault::open(&alice_vp, "r", KdfPreset::FastTest).unwrap();
     let bob_v = DeniableVault::open(&bob_vp, "r", KdfPreset::FastTest).unwrap();
@@ -1264,7 +1353,14 @@ async fn finding_44_http_smuggling_400_strict_csp_no_unsafe_inline_no_ua_no_ip_l
     let (pair, _h0, _h1) = start_quorum_pair(&shut_rx).await;
 
     let vp = temp_path("f44_alice", "vault");
-    DeniableVault::init(&vp, "d", "r", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest).unwrap();
+    DeniableVault::init(
+        &vp,
+        "d",
+        "r",
+        MIN_BLOCKS_PER_PARTITION * 2,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vp, "r", KdfPreset::FastTest).unwrap();
 
     let mut cfg = DaemonConfig::safe_defaults(vec![pair.clone()]);
@@ -1390,14 +1486,20 @@ async fn finding_44_http_smuggling_400_strict_csp_no_unsafe_inline_no_ua_no_ip_l
     let _ = std::fs::remove_file(&vp);
 }
 
-
 #[tokio::test]
 async fn finding_08_34_clearnet_beacon_rotates_and_preserves_grace_window() {
     let (shut_tx, shut_rx) = watch::channel(false);
     let (pair, h0, _h1) = start_quorum_pair(&shut_rx).await;
 
     let vp = temp_path("f08_rot", "vault");
-    DeniableVault::init(&vp, "d", "r", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest).unwrap();
+    DeniableVault::init(
+        &vp,
+        "d",
+        "r",
+        MIN_BLOCKS_PER_PARTITION * 2,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let vault = DeniableVault::open(&vp, "r", KdfPreset::FastTest).unwrap();
 
     let mut cfg = DaemonConfig::safe_defaults(vec![pair]);
@@ -1441,8 +1543,14 @@ async fn finding_27_accept_invite_routes_clearnet_fetch_via_daemon_socks5() {
     let alice_vp = temp_path("f27_alice", "vault");
     let bob_vp = temp_path("f27_bob", "vault");
     for vp in [&alice_vp, &bob_vp] {
-        DeniableVault::init(vp, "d", "r", MIN_BLOCKS_PER_PARTITION * 2, KdfPreset::FastTest)
-            .unwrap();
+        DeniableVault::init(
+            vp,
+            "d",
+            "r",
+            MIN_BLOCKS_PER_PARTITION * 2,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
     }
     let alice_v = DeniableVault::open(&alice_vp, "r", KdfPreset::FastTest).unwrap();
     let bob_v = DeniableVault::open(&bob_vp, "r", KdfPreset::FastTest).unwrap();

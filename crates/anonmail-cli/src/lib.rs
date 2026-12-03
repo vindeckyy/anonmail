@@ -18,8 +18,7 @@ use anonmail_daemon::{
     },
     quorum_server::{QuorumPeerHandle, QuorumPeerServer},
     wire::{
-        decode_x25519_pubkey, format_pinned_endpoint, parse_pinned_endpoint,
-        validate_static_pubkey,
+        decode_x25519_pubkey, format_pinned_endpoint, parse_pinned_endpoint, validate_static_pubkey,
     },
 };
 use anonmail_vault::{DeniableVault, KdfPreset, DEFAULT_BLOCKS_PER_PARTITION};
@@ -367,10 +366,7 @@ fn extract_endpoint_host(endpoint: &str) -> String {
         .unwrap_or(&clean);
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
     if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']')
-            .next()
-            .unwrap_or(rest)
-            .to_ascii_lowercase()
+        rest.split(']').next().unwrap_or(rest).to_ascii_lowercase()
     } else if let Some((host, _port)) = authority.rsplit_once(':') {
         if host.contains(':') {
             authority.to_ascii_lowercase()
@@ -914,10 +910,14 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             }
             println!("  HTTP Listener      : http://{gw_local}");
             if let Some(s) = engine.smtp_local_addr() {
-                println!("  SMTP Airlock       : {s} (auth required; run 'anonmail airlock-creds')");
+                println!(
+                    "  SMTP Airlock       : {s} (auth required; run 'anonmail airlock-creds')"
+                );
             }
             if let Some(i) = engine.imap_local_addr() {
-                println!("  IMAP Airlock       : {i} (auth required; run 'anonmail airlock-creds')");
+                println!(
+                    "  IMAP Airlock       : {i} (auth required; run 'anonmail airlock-creds')"
+                );
             }
             println!("  Control File       : {}", ctl_path.display());
 
@@ -1003,10 +1003,14 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 println!("  Clearnet Email URL : {url}");
             }
             if let Some(s) = engine.smtp_local_addr() {
-                println!("  SMTP Airlock       : {s} (auth required; run 'anonmail airlock-creds')");
+                println!(
+                    "  SMTP Airlock       : {s} (auth required; run 'anonmail airlock-creds')"
+                );
             }
             if let Some(i) = engine.imap_local_addr() {
-                println!("  IMAP Airlock       : {i} (auth required; run 'anonmail airlock-creds')");
+                println!(
+                    "  IMAP Airlock       : {i} (auth required; run 'anonmail airlock-creds')"
+                );
             }
             let (shut_tx, shut_rx) = watch::channel(false);
             let run_shut = shut_rx.clone();
@@ -1395,7 +1399,10 @@ pub fn run_verify_deniability() -> anyhow::Result<()> {
     println!("NMEP/1 Designated-Verifier Deniability Check: PASS");
     println!("  Genuine sender PURB AEAD + dv_mac verified : {genuine_ok}");
     println!("  Recipient locally forged PURB verified     : {forged_ok}");
-    println!("  Canonical contact fingerprint              : {}", bob.contact_fingerprint());
+    println!(
+        "  Canonical contact fingerprint              : {}",
+        bob.contact_fingerprint()
+    );
     println!("  Result: No third party can cryptographically prove sender authorship.");
     Ok(())
 }

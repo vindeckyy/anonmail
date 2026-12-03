@@ -829,7 +829,9 @@ fn decrypt_block_with_aad(
     Ok(plain)
 }
 
-fn encode_root_superblock(root: &RootSuperblock) -> Result<Zeroizing<[u8; VAULT_BLOCK_CAPACITY]>, VaultError> {
+fn encode_root_superblock(
+    root: &RootSuperblock,
+) -> Result<Zeroizing<[u8; VAULT_BLOCK_CAPACITY]>, VaultError> {
     if root.index_blocks.is_empty() || root.index_blocks.len() > INDEX_SLOTS {
         return Err(VaultError::IndexOverflow);
     }
@@ -942,7 +944,9 @@ fn compute_index_mac(
 }
 
 fn max_index_slots_for_partition(blocks_per_partition: usize) -> usize {
-    INDEX_SLOTS.min(blocks_per_partition.saturating_sub(2) / 2).max(1)
+    INDEX_SLOTS
+        .min(blocks_per_partition.saturating_sub(2) / 2)
+        .max(1)
 }
 
 fn serialize_and_check_index(
@@ -987,7 +991,8 @@ fn write_index_and_root_atomic(
     let mut ciphertexts = Vec::with_capacity(block_count);
     for (slot, &phys_blk) in index_blocks.iter().enumerate() {
         let mut plain = Zeroizing::new([0u8; VAULT_BLOCK_CAPACITY]);
-        plain.copy_from_slice(&flat[slot * VAULT_BLOCK_CAPACITY..(slot + 1) * VAULT_BLOCK_CAPACITY]);
+        plain
+            .copy_from_slice(&flat[slot * VAULT_BLOCK_CAPACITY..(slot + 1) * VAULT_BLOCK_CAPACITY]);
         let aad = index_block_aad(
             partition_salt,
             partition,
@@ -1299,7 +1304,11 @@ impl DeniableVault {
         if outer_passphrase.is_empty() || inner_passphrase.is_empty() {
             return Err(VaultError::EmptyPassphrase);
         }
-        if bool::from(outer_passphrase.as_bytes().ct_eq(inner_passphrase.as_bytes())) {
+        if bool::from(
+            outer_passphrase
+                .as_bytes()
+                .ct_eq(inner_passphrase.as_bytes()),
+        ) {
             return Err(VaultError::IdenticalPassphrases);
         }
         if blocks_per_partition < MIN_BLOCKS_PER_PARTITION {
@@ -1444,8 +1453,7 @@ impl DeniableVault {
         }
 
         let outer_salt: [u8; 32] = salts[0..32].try_into().unwrap();
-        let outer_key =
-            derive_partition_key(passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
+        let outer_key = derive_partition_key(passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
         let (outer_low, outer_high) =
             derive_root_candidates(&outer_key, &outer_salt, blocks_per_partition);
         let outer_root_a = outer_low[0];
@@ -1511,10 +1519,8 @@ impl DeniableVault {
         let inner_salt: [u8; 32] = salts[32..64].try_into().unwrap();
 
         // Always execute both Argon2id derivations and both probes to remove timing side channels.
-        let outer_key =
-            derive_partition_key(passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
-        let inner_key =
-            derive_partition_key(passphrase, &inner_salt, "nmep-v2-vault-inner", kdf)?;
+        let outer_key = derive_partition_key(passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
+        let inner_key = derive_partition_key(passphrase, &inner_salt, "nmep-v2-vault-inner", kdf)?;
 
         let outer_loaded = try_load_partition(
             &mut file,
@@ -1801,7 +1807,10 @@ impl DeniableVault {
         let new_index_blocks =
             self.allocate_random_blocks(needed_index_blocks, newly_allocated_data)?;
 
-        let next_gen = self.commit_gen.checked_add(1).ok_or(VaultError::IndexOverflow)?;
+        let next_gen = self
+            .commit_gen
+            .checked_add(1)
+            .ok_or(VaultError::IndexOverflow)?;
         let target_root = self.standby_root_block();
         let partner_root = self.active_root_block();
 
@@ -1819,13 +1828,13 @@ impl DeniableVault {
             partner_root,
         )?;
 
-        let old_index_blocks =
-            std::mem::replace(&mut self.active_index_blocks, new_index_blocks);
+        let old_index_blocks = std::mem::replace(&mut self.active_index_blocks, new_index_blocks);
         self.commit_gen = next_gen;
         self.active_root_is_b = !self.active_root_is_b;
         self.index = next_index;
 
-        let mut retired = Vec::with_capacity(old_index_blocks.len() + blocks_to_shred_after_commit.len());
+        let mut retired =
+            Vec::with_capacity(old_index_blocks.len() + blocks_to_shred_after_commit.len());
         retired.extend_from_slice(&old_index_blocks);
         retired.extend_from_slice(blocks_to_shred_after_commit);
         shred_physical_blocks(&mut self.file, &retired)?;
@@ -1908,7 +1917,8 @@ impl DeniableVault {
                 chunk_idx as u32,
             );
             let enc = encrypt_block_with_aad(&data_key, &aad, &plain)?;
-            self.file.seek(SeekFrom::Start(physical_file_offset(phys_blk)))?;
+            self.file
+                .seek(SeekFrom::Start(physical_file_offset(phys_blk)))?;
             self.file.write_all(&enc)?;
         }
 
@@ -1920,7 +1930,10 @@ impl DeniableVault {
     }
 
     pub fn store_message(&mut self, msg: NewVaultMessage) -> Result<[u8; 16], VaultError> {
-        let next_gen = self.commit_gen.checked_add(1).ok_or(VaultError::IndexOverflow)?;
+        let next_gen = self
+            .commit_gen
+            .checked_add(1)
+            .ok_or(VaultError::IndexOverflow)?;
         let subject_preview: String = msg.body.subject.chars().take(72).collect();
         let folder = match msg.direction {
             MessageDirection::Inbound => MailFolder::Inbox,
@@ -1988,13 +2001,17 @@ impl DeniableVault {
     }
 
     pub fn record_sent_message(&mut self, input: SentMessageInput) -> Result<[u8; 16], VaultError> {
-        let next_gen = self.commit_gen.checked_add(1).ok_or(VaultError::IndexOverflow)?;
+        let next_gen = self
+            .commit_gen
+            .checked_add(1)
+            .ok_or(VaultError::IndexOverflow)?;
         let subject_preview: String = input.body.subject.chars().take(72).collect();
         let snippet = make_snippet(&input.body.body_text, input.burn_after_read);
         let has_attachments = !input.body.attachments.is_empty();
 
-        let body_bytes =
-            Zeroizing::new(postcard::to_stdvec(&input.body).map_err(|_| VaultError::Serialization)?);
+        let body_bytes = Zeroizing::new(
+            postcard::to_stdvec(&input.body).map_err(|_| VaultError::Serialization)?,
+        );
         let needed_data_blocks = (4 + body_bytes.len()).div_ceil(VAULT_BLOCK_CAPACITY).max(1);
         let placeholder_blocks = vec![self.blocks_per_partition * 2; needed_data_blocks];
 
@@ -2049,7 +2066,10 @@ impl DeniableVault {
         &mut self,
         input: DraftMessageInput,
     ) -> Result<[u8; 16], VaultError> {
-        let next_gen = self.commit_gen.checked_add(1).ok_or(VaultError::IndexOverflow)?;
+        let next_gen = self
+            .commit_gen
+            .checked_add(1)
+            .ok_or(VaultError::IndexOverflow)?;
         let subject_preview: String = input.body.subject.chars().take(72).collect();
         let snippet = make_snippet(&input.body.body_text, input.burn_after_read);
         let has_attachments = !input.body.attachments.is_empty();
@@ -2077,8 +2097,9 @@ impl DeniableVault {
             }
         };
 
-        let body_bytes =
-            Zeroizing::new(postcard::to_stdvec(&input.body).map_err(|_| VaultError::Serialization)?);
+        let body_bytes = Zeroizing::new(
+            postcard::to_stdvec(&input.body).map_err(|_| VaultError::Serialization)?,
+        );
         let needed_data_blocks = (4 + body_bytes.len()).div_ceil(VAULT_BLOCK_CAPACITY).max(1);
         let placeholder_blocks = vec![self.blocks_per_partition * 2; needed_data_blocks];
 
@@ -2125,12 +2146,8 @@ impl DeniableVault {
             serialize_and_check_index(&preview_index, self.blocks_per_partition)?;
         drop(preview_index);
 
-        let written = self.prepare_and_write_message_blocks(
-            &id,
-            &input.body,
-            next_gen,
-            needed_index_blocks,
-        )?;
+        let written =
+            self.prepare_and_write_message_blocks(&id, &input.body, next_gen, needed_index_blocks)?;
         let new_blocks = written.blocks;
         let body_hash = written.body_hash;
         let msg_key = written.msg_key;

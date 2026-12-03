@@ -24,8 +24,7 @@ fn pq_invite_handshake_forward_secrecy_and_deniability() {
 
     // Alice sends a two-chunk message at epochs 101 and 102.
     let msg_bytes = vec![0x42u8; 4500];
-    let (msg_id, merkle_root, slices) =
-        plan_purb_chunks(&msg_bytes, FLAG_BURN_AFTER_READ).unwrap();
+    let (msg_id, merkle_root, slices) = plan_purb_chunks(&msg_bytes, FLAG_BURN_AFTER_READ).unwrap();
     assert_eq!(slices.len(), 2);
 
     let alice_next_dh = alice.ensure_staged_dh_pub();

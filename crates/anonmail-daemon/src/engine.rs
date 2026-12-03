@@ -47,10 +47,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{
-        atomic::AtomicU64,
-        Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard,
-    },
+    sync::{atomic::AtomicU64, Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
@@ -747,8 +744,12 @@ impl DaemonEngine {
         let control_token = Zeroizing::new(hex_encode(&*token_bytes));
 
         let (control_listener, control_addr_str, control_file_path, control_sock_path) =
-            bind_control_channel(config.control_bind, config.control_file.as_deref(), &control_token)
-                .await?;
+            bind_control_channel(
+                config.control_bind,
+                config.control_file.as_deref(),
+                &control_token,
+            )
+            .await?;
 
         let (smtp_tx, smtp_rx) = mpsc::channel(64);
         let epoch_ms = config.epoch_ms.max(50);
@@ -821,7 +822,9 @@ impl DaemonEngine {
             None
         };
 
-        let (clearnet_server, clearnet_handle, clearnet_local_addr) = if let Some(cc) = config.clearnet {
+        let (clearnet_server, clearnet_handle, clearnet_local_addr) = if let Some(cc) =
+            config.clearnet
+        {
             let listener = TcpListener::bind(cc.http_bind).await?;
             let gw_addr = listener.local_addr()?;
             let resolved_public = if cc.public_url.trim().is_empty() {
@@ -845,7 +848,8 @@ impl DaemonEngine {
             // Keep ephemeral beacon in RAM unless persist_beacon is set so opening an Outer vault writes zero bytes.
             let beacon_rec = {
                 let mut v = lock_std(&shared.vault);
-                if let Some(existing) = v.handle_beacon().filter(|b| b.handle == cc.handle).cloned() {
+                if let Some(existing) = v.handle_beacon().filter(|b| b.handle == cc.handle).cloned()
+                {
                     existing
                 } else {
                     let (p, u) = PendingContactInvite::generate(pair_hints)?;
@@ -1149,7 +1153,12 @@ async fn maybe_rotate_clearnet_beacon(shared: &Arc<SharedState>, current_epoch: 
         let Some(ref mut state) = *guard else {
             return;
         };
-        if current_epoch < state.current.created_epoch.saturating_add(state.rotation_epochs) {
+        if current_epoch
+            < state
+                .current
+                .created_epoch
+                .saturating_add(state.rotation_epochs)
+        {
             return;
         }
         let pair_hints = shared.pinned_quorum_hints();
@@ -1325,8 +1334,9 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
                 auth_token,
             } => {
                 let auth_ref = auth_token.as_deref();
-                let prepared = PendingContactInvite::parse_invite_uri(&invite_uri).ok().and_then(
-                    |bundle| {
+                let prepared = PendingContactInvite::parse_invite_uri(&invite_uri)
+                    .ok()
+                    .and_then(|bundle| {
                         let intro_mat =
                             derive_intro_slot_material(&bundle.intro_seed, write_epoch, num_slots)
                                 .ok()?;
@@ -1339,8 +1349,7 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
                         )
                         .ok()?;
                         Some((intro_mat, accepted))
-                    },
-                );
+                    });
 
                 if let Some((intro_mat, accepted)) = prepared {
                     let idx0 = intro_mat
@@ -1358,15 +1367,14 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
                             share,
                         )?);
                     }
-                    pending_vault_update = Some(PendingVaultUpdate::UpsertActiveContact(
-                        VaultContact {
+                    pending_vault_update =
+                        Some(PendingVaultUpdate::UpsertActiveContact(VaultContact {
                             petname: petname.as_str().to_string(),
                             state: ContactState::Active(accepted.ratchet),
                             quorum_hints: accepted.quorum_hints,
                             created_epoch: write_epoch,
                             last_sync_epoch: write_epoch,
-                        },
-                    ));
+                        }));
                     retry_on_reject = Some(OutboundWorkItem::Intro {
                         petname,
                         invite_uri,
@@ -1427,9 +1435,8 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
                             is_real = true;
                         } else {
                             // Contact not yet active or clock skewed: keep deferred envelope queued.
-                            lock_std(&shared.outbound_queue).push_back(
-                                OutboundWorkItem::DeferredEnvelope { to_petname, env },
-                            );
+                            lock_std(&shared.outbound_queue)
+                                .push_back(OutboundWorkItem::DeferredEnvelope { to_petname, env });
                         }
                     }
                 }
@@ -1452,8 +1459,7 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
                     merkle_root: *merkle_root,
                     payload_slice: &payload_slice,
                 };
-                if let Some(prep) =
-                    prepare_chunk_in_memory(shared, write_epoch, num_slots, &spec)?
+                if let Some(prep) = prepare_chunk_in_memory(shared, write_epoch, num_slots, &spec)?
                 {
                     per_pair_shares = prep.shares;
                     pending_vault_update = Some(prep.vault_update);
@@ -1492,11 +1498,8 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
 
     // Transmit all VDPF shares concurrently before committing vault index to eliminate fsync transmit jitter.
     let mut all_accepted = true;
-    for (pair_idx, (pair_cfg, (k0, k1))) in shared
-        .quorum_pairs
-        .iter()
-        .zip(per_pair_shares)
-        .enumerate()
+    for (pair_idx, (pair_cfg, (k0, k1))) in
+        shared.quorum_pairs.iter().zip(per_pair_shares).enumerate()
     {
         let mut write_id = [0u8; 16];
         OsRng.fill_bytes(&mut write_id);
@@ -1656,7 +1659,8 @@ async fn run_inbound_pir_tick(
             None => candidate_epoch,
         }
     };
-    let already_scanned = lock_std(&shared.last_scanned_epoch).is_some_and(|prev| target_ep <= prev);
+    let already_scanned =
+        lock_std(&shared.last_scanned_epoch).is_some_and(|prev| target_ep <= prev);
 
     let num_pairs = shared.quorum_pairs.len();
     let mut targets_per_pair: Vec<Vec<usize>> = vec![Vec::new(); num_pairs];
@@ -1733,10 +1737,7 @@ async fn run_inbound_pir_tick(
     let budget_slots = fixed_batches * FIXED_PIR_BATCH_SIZE;
     let rr_start = {
         let pending = lock_std(&shared.pending_epoch_shares);
-        pending
-            .get(&target_ep)
-            .map(|p| p.rr_cursor)
-            .unwrap_or(0)
+        pending.get(&target_ep).map(|p| p.rr_cursor).unwrap_or(0)
     };
 
     let mut latest_sealed_seen = 0u64;
@@ -1849,11 +1850,13 @@ async fn run_inbound_pir_tick(
     let max_targets_len = targets_per_pair.iter().map(Vec::len).max().unwrap_or(0);
     let ready_per_pair: Option<Vec<BTreeMap<usize, [u8; PURB_LEN]>>> = {
         let mut pending = lock_std(&shared.pending_epoch_shares);
-        let entry = pending.entry(target_ep).or_insert_with(|| PendingEpochShares {
-            per_pair: vec![None; num_pairs],
-            rr_cursor: 0,
-            completed_slices: false,
-        });
+        let entry = pending
+            .entry(target_ep)
+            .or_insert_with(|| PendingEpochShares {
+                per_pair: vec![None; num_pairs],
+                rr_cursor: 0,
+                completed_slices: false,
+            });
         for pair_idx in 0..num_pairs {
             if pair_sealed_this_tick[pair_idx] {
                 let slot_map = entry.per_pair[pair_idx].get_or_insert_with(BTreeMap::new);
@@ -2026,12 +2029,9 @@ fn process_recovered_epoch_slots(
                             .collect();
                         if let Some(combined) = recombine_across_pairs(per_pair_slots, &pair_slots)
                         {
-                            if let Ok(chunk) = open_purb_chunk(
-                                &combined,
-                                &cand.purb_key,
-                                &cand.dv_mac_key,
-                                epoch,
-                            ) {
+                            if let Ok(chunk) =
+                                open_purb_chunk(&combined, &cand.purb_key, &cand.dv_mac_key, epoch)
+                            {
                                 let next_dh = chunk.next_dh_pub;
                                 if ratchet
                                     .mark_recv_material_consumed(cand, Some(next_dh))
@@ -2110,13 +2110,7 @@ fn process_recovered_epoch_slots(
         let live_b = lock_std(&shared.live_beacon);
         if let Some(ref bstate) = *live_b {
             for rec in std::iter::once(&bstate.current).chain(bstate.previous.iter()) {
-                scan_beacon_record_into_quarantine(
-                    shared,
-                    rec,
-                    epoch,
-                    num_slots,
-                    per_pair_slots,
-                );
+                scan_beacon_record_into_quarantine(shared, rec, epoch, num_slots, per_pair_slots);
             }
         } else if let Some(rec) = v.handle_beacon() {
             scan_beacon_record_into_quarantine(shared, rec, epoch, num_slots, per_pair_slots);
@@ -2156,18 +2150,14 @@ fn scan_beacon_record_into_quarantine(
         };
         {
             let seen = lock_std(&shared.seen_intro_replay_keys);
-            if seen
-                .iter()
-                .any(|k| bool::from(k.ct_eq(&replay_key)))
-            {
+            if seen.iter().any(|k| bool::from(k.ct_eq(&replay_key))) {
                 continue;
             }
         }
 
-        if let Ok((ratchet, maybe_alias)) =
-            beacon
-                .pending
-                .complete_from_intro_purb_with_alias(&combined, epoch, num_slots)
+        if let Ok((ratchet, maybe_alias)) = beacon
+            .pending
+            .complete_from_intro_purb_with_alias(&combined, epoch, num_slots)
         {
             {
                 let mut seen = lock_std(&shared.seen_intro_replay_keys);
@@ -2405,9 +2395,7 @@ async fn handle_control_request(shared: &Arc<SharedState>, req: ControlRequest) 
             };
 
             let mut v = lock_std(&shared.vault);
-            let desired = override_petname
-                .as_deref()
-                .unwrap_or(&entry.sender_alias);
+            let desired = override_petname.as_deref().unwrap_or(&entry.sender_alias);
             let petname = allocate_unique_contact_name(&v, desired, &entry.replay_key);
             let fingerprint = entry.ratchet.contact_fingerprint();
             let contact = VaultContact {
@@ -2664,7 +2652,8 @@ where
         let line = match read_bounded_control_line(&mut lines).await? {
             ControlLineRead::Eof | ControlLineRead::TimedOut => break,
             ControlLineRead::TooLong => {
-                let err = "{\"result\":\"Err\",\"message\":\"control request exceeds 64 KiB cap\"}\n";
+                let err =
+                    "{\"result\":\"Err\",\"message\":\"control request exceeds 64 KiB cap\"}\n";
                 let _ = tokio::time::timeout(CONTROL_IO_TIMEOUT, writer.write_all(err.as_bytes()))
                     .await;
                 break;
@@ -2694,7 +2683,9 @@ where
         out.push('\n');
         tokio::time::timeout(CONTROL_IO_TIMEOUT, writer.write_all(out.as_bytes()))
             .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "control write timeout"))??;
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "control write timeout")
+            })??;
         if auth_failed {
             break;
         }
@@ -2755,7 +2746,12 @@ async fn bind_control_channel(
         None
     };
 
-    Ok((ControlListener::Tcp(listener), addr_str, ctl_path_owned, None))
+    Ok((
+        ControlListener::Tcp(listener),
+        addr_str,
+        ctl_path_owned,
+        None,
+    ))
 }
 
 #[cfg(unix)]

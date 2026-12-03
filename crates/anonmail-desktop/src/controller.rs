@@ -146,8 +146,14 @@ impl DesktopController {
                         .map_err(|e| format!("failed creating vault directory: {e}"))?;
                 }
             }
-            DeniableVault::init(&init_path, &outer, &inner, DEFAULT_BLOCKS_PER_PARTITION, kdf)
-                .map_err(|e| e.to_string())?;
+            DeniableVault::init(
+                &init_path,
+                &outer,
+                &inner,
+                DEFAULT_BLOCKS_PER_PARTITION,
+                kdf,
+            )
+            .map_err(|e| e.to_string())?;
             #[cfg(unix)]
             {
                 std::fs::set_permissions(&init_path, std::fs::Permissions::from_mode(0o600))
@@ -498,7 +504,8 @@ impl DesktopController {
             None | Some("") => None,
             Some(s) => Some(hex_decode_16(s).ok_or_else(|| "invalid draft_id_hex".to_string())?),
         };
-        let (vault_atts, sanitized_flags) = decode_and_scrub_attachments(&params.attachments, true)?;
+        let (vault_atts, sanitized_flags) =
+            decode_and_scrub_attachments(&params.attachments, true)?;
         let sanitized_atts: Vec<SanitizedAttachment> = vault_atts
             .iter()
             .zip(sanitized_flags)
@@ -589,10 +596,8 @@ impl DesktopController {
             .runtime
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
-        let approved = rt.approve_quarantined_intro(
-            &params.intro_id_hex,
-            params.override_petname.as_deref(),
-        )?;
+        let approved =
+            rt.approve_quarantined_intro(&params.intro_id_hex, params.override_petname.as_deref())?;
         Ok(DesktopRpcResponse::ApprovedContact(approved))
     }
 
@@ -679,9 +684,11 @@ impl DesktopController {
         }
         let auth_token = match params.auth_token_hex.as_deref().map(str::trim) {
             None | Some("") => None,
-            Some(hex_str) => Some(Zeroizing::new(
-                hex_decode_32(hex_str).ok_or_else(|| "invalid 64-char auth token hex".to_string())?,
-            )),
+            Some(hex_str) => {
+                Some(Zeroizing::new(hex_decode_32(hex_str).ok_or_else(|| {
+                    "invalid 64-char auth token hex".to_string()
+                })?))
+            }
         };
 
         let (socks5_proxy, sender_alias, own_beacon_url) = {

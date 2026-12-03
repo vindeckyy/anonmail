@@ -3,7 +3,7 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Start Here",
     href: "index.html#start-here",
     title: "Start Here: Metadata-Private Email Without Server Mailboxes",
-    snippet: "Plain-English overview of AnonMail and NMEP/1, prebuilt v0.1.0 installers, and how constant-rate epochs eliminate server mail queues.",
+    snippet: "Plain-English overview of AnonMail and NMEP/1, prebuilt v0.2.0 installers, and how constant-rate epochs eliminate server mail queues.",
     keywords: "start overview nmep1 installers download release desktop clearnet"
   },
   {
@@ -31,7 +31,7 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Start Here",
     href: "index.html#when-to-use-another-tool",
     title: "When to Use a Different Tool",
-    snippet: "Candid boundaries covering Gmail/Outlook port-25 MX federation, real-time chat tools like Signal or SimpleX, and v0.1.0 audit status.",
+    snippet: "Candid boundaries covering Gmail/Outlook port-25 MX federation, real-time chat tools like Signal or SimpleX, and v0.2.0 audit status.",
     keywords: "limits gmail outlook mx signal simplex audit warning tradeoffs"
   },
   {
@@ -332,7 +332,7 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Security & Troubleshooting",
     href: "security-and-troubleshooting.html#audit-and-disclosure",
     title: "Audit Status and Vulnerability Disclosure",
-    snippet: "Un-audited v0.1.0 reference status and private reporting through GitHub Security Advisories.",
+    snippet: "Un-audited v0.2.0 reference status and private reporting through GitHub Security Advisories.",
     keywords: "audit security policy vulnerability disclosure advisory"
   },
   {

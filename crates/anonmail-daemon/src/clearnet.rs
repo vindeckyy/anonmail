@@ -1,8 +1,8 @@
 use crate::{
     quorum_server::{current_unix_ms, epoch_from_unix_ms, QuorumPeerHandle, QuorumWireMessage},
     wire::{
-        connect_raw_or_socks5_isolated, parse_pinned_endpoint, validate_static_pubkey,
-        NoiseStream, Socks5Isolation, WireDirection, WireTapObserver, CLIENT_WRITE_REQ_FRAME,
+        connect_raw_or_socks5_isolated, parse_pinned_endpoint, validate_static_pubkey, NoiseStream,
+        Socks5Isolation, WireDirection, WireTapObserver, CLIENT_WRITE_REQ_FRAME,
     },
     DaemonError,
 };
@@ -173,7 +173,12 @@ fn clean_handle(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if lower == "." || lower == ".." || lower.contains("..") || lower.starts_with('.') || lower.ends_with('.') {
+    if lower == "."
+        || lower == ".."
+        || lower.contains("..")
+        || lower.starts_with('.')
+        || lower.ends_with('.')
+    {
         return None;
     }
     Some(lower)
@@ -508,7 +513,9 @@ pub fn decode_chunked_http(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, Daem
             .checked_add(2)
             .ok_or_else(|| DaemonError::Config("chunked trailer offset overflow".into()))?;
         if after_crlf > raw.len() || &raw[end..after_crlf] != b"\r\n" {
-            return Err(DaemonError::Config("truncated or unterminated HTTP chunk".into()));
+            return Err(DaemonError::Config(
+                "truncated or unterminated HTTP chunk".into(),
+            ));
         }
         out.extend_from_slice(&raw[pos..end]);
         pos = after_crlf;
@@ -863,7 +870,9 @@ pub async fn quorum_rpc_exchange(
     let (clean_endpoint, embedded_pk) = parse_pinned_endpoint(endpoint)?;
     if let Some(pk) = embedded_pk {
         if !bool::from(pk.ct_eq(expected_server_pub)) {
-            return Err(DaemonError::Wire(crate::wire::WireError::AuthenticationFailed));
+            return Err(DaemonError::Wire(
+                crate::wire::WireError::AuthenticationFailed,
+            ));
         }
     }
 
@@ -911,7 +920,8 @@ pub async fn quorum_rpc_exchange(
         if plain_len > needed {
             OsRng.fill_bytes(&mut plain[needed..]);
         }
-        let ser_len_u32 = u32::try_from(serialized.len()).map_err(|_| DaemonError::Serialization)?;
+        let ser_len_u32 =
+            u32::try_from(serialized.len()).map_err(|_| DaemonError::Serialization)?;
         plain[0..4].copy_from_slice(&ser_len_u32.to_le_bytes());
         plain[4..needed].copy_from_slice(&serialized);
 
@@ -1003,8 +1013,8 @@ pub async fn quorum_rpc_exchange(
         if inner_end > resp_plain.len() {
             return Err(DaemonError::Serialization);
         }
-        let decoded: QuorumWireMessage =
-            postcard::from_bytes(&resp_plain[4..inner_end]).map_err(|_| DaemonError::Serialization)?;
+        let decoded: QuorumWireMessage = postcard::from_bytes(&resp_plain[4..inner_end])
+            .map_err(|_| DaemonError::Serialization)?;
         Ok(decoded)
     } else {
         let mut stream = NoiseStream::connect_authenticated(
@@ -1229,10 +1239,7 @@ impl GatewayRuntime {
         }
 
         let tag = *blake3::hash(&raw).as_bytes();
-        let mut spent = self
-            .spent_csrf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut spent = self.spent_csrf.lock().unwrap_or_else(|e| e.into_inner());
         spent.retain(|_, &mut ts| now_secs.saturating_sub(ts) <= CSRF_TOKEN_TTL_SECS);
         if spent.contains_key(&tag) {
             return false;
@@ -1583,8 +1590,14 @@ async fn handle_http_connection(
                 .await;
         }
         ("GET", "/assets/drop.css") => {
-            write_http(&mut stream, 200, "text/css; charset=utf-8", DROP_PAGE_CSS.as_bytes(), None)
-                .await?;
+            write_http(
+                &mut stream,
+                200,
+                "text/css; charset=utf-8",
+                DROP_PAGE_CSS.as_bytes(),
+                None,
+            )
+            .await?;
         }
         ("GET", "/assets/theme.js") => {
             write_http(
@@ -1600,9 +1613,7 @@ async fn handle_http_connection(
             let csrf = rt.mint_csrf_token();
             let beacon = rt.live_beacon.read().await.clone();
             let html = render_drop_page_html(&rt, &beacon, &csrf, None, None);
-            let cookie = format!(
-                "nmep_csrf={csrf}; HttpOnly; SameSite=Strict; Path={expected_u}"
-            );
+            let cookie = format!("nmep_csrf={csrf}; HttpOnly; SameSite=Strict; Path={expected_u}");
             write_http(
                 &mut stream,
                 200,
@@ -1694,9 +1705,8 @@ async fn handle_http_connection(
             let burn_after_read = params.contains_key("burn_after_read");
 
             let next_csrf = rt.mint_csrf_token();
-            let cookie = format!(
-                "nmep_csrf={next_csrf}; HttpOnly; SameSite=Strict; Path={expected_u}"
-            );
+            let cookie =
+                format!("nmep_csrf={next_csrf}; HttpOnly; SameSite=Strict; Path={expected_u}");
             let beacon = rt.live_beacon.read().await.clone();
 
             if subject.is_empty() || msg_body.is_empty() {
@@ -1754,7 +1764,8 @@ async fn handle_http_connection(
         }
         ("POST", "/nmep/v1/quorum") => {
             if let Some(qh) = &rt.hosted_quorum {
-                match handle_http_quorum_post(qh, &rt.replay_cache, "/nmep/v1/quorum", &body).await {
+                match handle_http_quorum_post(qh, &rt.replay_cache, "/nmep/v1/quorum", &body).await
+                {
                     Ok(resp_bytes) => {
                         write_http(
                             &mut stream,
@@ -1851,7 +1862,8 @@ async fn handle_http_quorum_post(
 
     let (s_sec_bytes, s_pub) = qh.transport_sec_and_pub().await;
     let s_sec = X25519Secret::from(*s_sec_bytes);
-    let shared = checked_x25519(&s_sec, &c_pub_bytes).map_err(|_| HttpQuorumErr::AuthOrMalformed)?;
+    let shared =
+        checked_x25519(&s_sec, &c_pub_bytes).map_err(|_| HttpQuorumErr::AuthOrMalformed)?;
     drop(s_sec);
     drop(s_sec_bytes);
 
@@ -1910,9 +1922,8 @@ async fn handle_http_quorum_post(
         .await
         .ok_or(HttpQuorumErr::AuthOrMalformed)?;
 
-    let resp_serialized = Zeroizing::new(
-        postcard::to_stdvec(&resp_msg).map_err(|_| HttpQuorumErr::AuthOrMalformed)?,
-    );
+    let resp_serialized =
+        Zeroizing::new(postcard::to_stdvec(&resp_msg).map_err(|_| HttpQuorumErr::AuthOrMalformed)?);
     let resp_needed = 4usize
         .checked_add(resp_serialized.len())
         .ok_or(HttpQuorumErr::AuthOrMalformed)?;
@@ -1982,8 +1993,8 @@ async fn enqueue_browser_drop(
     } else {
         0
     };
-    let (_, _, slices) =
-        plan_purb_chunks(&serialized, flags).map_err(|_| (400, "Message too large.".to_string()))?;
+    let (_, _, slices) = plan_purb_chunks(&serialized, flags)
+        .map_err(|_| (400, "Message too large.".to_string()))?;
     if slices.len() > MAX_WEB_DROP_CHUNKS {
         return Err((
             413,
@@ -2074,20 +2085,23 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
 
             let mut iter = slices.into_iter().enumerate();
             if let Some((idx0_chunk, first_slice)) = iter.next() {
-                let remaining: Vec<(u16, Zeroizing<Vec<u8>>)> = iter
-                    .map(|(i, s)| (i as u16, Zeroizing::new(s)))
-                    .collect();
-                rt.drop_queue.lock().await.items.push_front(WebDropItem::Chunk {
-                    ratchet: Box::new(accepted.ratchet),
-                    msg_id,
-                    merkle_root,
-                    flags,
-                    next_dh,
-                    chunk_idx: idx0_chunk as u16,
-                    total_chunks,
-                    payload_slice: Zeroizing::new(first_slice),
-                    remaining_slices: remaining,
-                });
+                let remaining: Vec<(u16, Zeroizing<Vec<u8>>)> =
+                    iter.map(|(i, s)| (i as u16, Zeroizing::new(s))).collect();
+                rt.drop_queue
+                    .lock()
+                    .await
+                    .items
+                    .push_front(WebDropItem::Chunk {
+                        ratchet: Box::new(accepted.ratchet),
+                        msg_id,
+                        merkle_root,
+                        flags,
+                        next_dh,
+                        chunk_idx: idx0_chunk as u16,
+                        total_chunks,
+                        payload_slice: Zeroizing::new(first_slice),
+                        remaining_slices: remaining,
+                    });
             }
             Ok(true)
         }
@@ -2104,17 +2118,21 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
         } => {
             let mut candidate_ratchet = (*ratchet).clone();
             let Ok(mat) = candidate_ratchet.derive_send_for_epoch(epoch, num_slots) else {
-                rt.drop_queue.lock().await.items.push_front(WebDropItem::Chunk {
-                    ratchet,
-                    msg_id,
-                    merkle_root,
-                    flags,
-                    next_dh,
-                    chunk_idx,
-                    total_chunks,
-                    payload_slice,
-                    remaining_slices,
-                });
+                rt.drop_queue
+                    .lock()
+                    .await
+                    .items
+                    .push_front(WebDropItem::Chunk {
+                        ratchet,
+                        msg_id,
+                        merkle_root,
+                        flags,
+                        next_dh,
+                        chunk_idx,
+                        total_chunks,
+                        payload_slice,
+                        remaining_slices,
+                    });
                 return Ok(false);
             };
             let purb = seal_purb_chunk(
@@ -2130,7 +2148,9 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
                 &payload_slice,
             )?;
             let pair_slots: Vec<usize> = (0..rt.quorum_endpoints.len())
-                .map(|p| derive_pair_slot(mat.slot_primary, mat.slot_secondary, p, epoch, num_slots))
+                .map(|p| {
+                    derive_pair_slot(mat.slot_primary, mat.slot_secondary, p, epoch, num_slots)
+                })
                 .collect();
 
             if let Err(err) = submit_secret_shared_purb(
@@ -2143,34 +2163,42 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
             )
             .await
             {
-                rt.drop_queue.lock().await.items.push_front(WebDropItem::Chunk {
-                    ratchet,
-                    msg_id,
-                    merkle_root,
-                    flags,
-                    next_dh,
-                    chunk_idx,
-                    total_chunks,
-                    payload_slice,
-                    remaining_slices,
-                });
+                rt.drop_queue
+                    .lock()
+                    .await
+                    .items
+                    .push_front(WebDropItem::Chunk {
+                        ratchet,
+                        msg_id,
+                        merkle_root,
+                        flags,
+                        next_dh,
+                        chunk_idx,
+                        total_chunks,
+                        payload_slice,
+                        remaining_slices,
+                    });
                 return Err(err);
             }
 
             *ratchet = candidate_ratchet;
             if !remaining_slices.is_empty() {
                 let (next_idx, next_slice) = remaining_slices.remove(0);
-                rt.drop_queue.lock().await.items.push_front(WebDropItem::Chunk {
-                    ratchet,
-                    msg_id,
-                    merkle_root,
-                    flags,
-                    next_dh,
-                    chunk_idx: next_idx,
-                    total_chunks,
-                    payload_slice: next_slice,
-                    remaining_slices,
-                });
+                rt.drop_queue
+                    .lock()
+                    .await
+                    .items
+                    .push_front(WebDropItem::Chunk {
+                        ratchet,
+                        msg_id,
+                        merkle_root,
+                        flags,
+                        next_dh,
+                        chunk_idx: next_idx,
+                        total_chunks,
+                        payload_slice: next_slice,
+                        remaining_slices,
+                    });
             }
             Ok(true)
         }

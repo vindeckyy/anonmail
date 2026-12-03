@@ -1,8 +1,4 @@
-use anonmail_crypto::{
-    checked_x25519,
-    pir::pir_req_frame_bytes,
-    MAX_DOMAIN_BITS, PURB_LEN,
-};
+use anonmail_crypto::{checked_x25519, pir::pir_req_frame_bytes, MAX_DOMAIN_BITS, PURB_LEN};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -395,7 +391,9 @@ pub async fn connect_raw_or_socks5_isolated(
             let ubytes = user.as_bytes();
             let pbytes = pass.as_bytes();
             if ubytes.len() > 255 || pbytes.len() > 255 {
-                return Err(WireError::Socks5("SOCKS5 isolation credentials too long".into()));
+                return Err(WireError::Socks5(
+                    "SOCKS5 isolation credentials too long".into(),
+                ));
             }
             let mut auth_req = Vec::with_capacity(3 + ubytes.len() + pbytes.len());
             auth_req.push(0x01);
@@ -1015,9 +1013,10 @@ mod tests {
                 .unwrap()
         });
 
-        let mut cli = NoiseStream::connect_authenticated(&addr.to_string(), &s_pub, None, None, None)
-            .await
-            .unwrap();
+        let mut cli =
+            NoiseStream::connect_authenticated(&addr.to_string(), &s_pub, None, None, None)
+                .await
+                .unwrap();
         let mut srv_stream = srv.await.unwrap();
 
         cli.send_seq = u64::MAX;

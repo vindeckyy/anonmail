@@ -56,7 +56,14 @@ fn finding_19_poc5b_half_file_differential_defeated() {
     let n = MIN_BLOCKS_PER_PARTITION * 2;
     let total_blocks = 2 * n;
 
-    DeniableVault::init(&path, "outer-pass-f19", "inner-pass-f19", n, KdfPreset::FastTest).unwrap();
+    DeniableVault::init(
+        &path,
+        "outer-pass-f19",
+        "inner-pass-f19",
+        n,
+        KdfPreset::FastTest,
+    )
+    .unwrap();
     let t0 = std::fs::read(&path).unwrap();
     assert!(verify_single_snapshot_entropy(&t0) > 7.98);
 
@@ -118,12 +125,7 @@ fn finding_20_poc5a_same_index_rollback_and_chunk_swap_rejected() {
     let mut vault = DeniableVault::open(&path, "inner-f20", KdfPreset::FastTest).unwrap();
     let m1_id = [0xA1u8; 16];
     vault
-        .store_message(sample_msg(
-            m1_id,
-            "M1",
-            "BURNED_SECRET_BODY_FROM_T1",
-            false,
-        ))
+        .store_message(sample_msg(m1_id, "M1", "BURNED_SECRET_BODY_FROM_T1", false))
         .unwrap();
     let m1_blk = vault.get_message_meta(&m1_id).unwrap().data_blocks[0];
     let m1_off = vault.raw_block_offset(m1_blk) as usize;
@@ -450,15 +452,33 @@ fn finding_37_and_26_redacted_debug_and_neutral_partition_labels() {
 fn finding_38_empty_passphrase_rejected_and_dual_argon2_timing_equalized() {
     let path = temp_vault_path("f38_timing");
     assert!(matches!(
-        DeniableVault::init(&path, "", "inner", MIN_BLOCKS_PER_PARTITION, KdfPreset::FastTest),
+        DeniableVault::init(
+            &path,
+            "",
+            "inner",
+            MIN_BLOCKS_PER_PARTITION,
+            KdfPreset::FastTest
+        ),
         Err(VaultError::EmptyPassphrase)
     ));
     assert!(matches!(
-        DeniableVault::init(&path, "outer", "", MIN_BLOCKS_PER_PARTITION, KdfPreset::FastTest),
+        DeniableVault::init(
+            &path,
+            "outer",
+            "",
+            MIN_BLOCKS_PER_PARTITION,
+            KdfPreset::FastTest
+        ),
         Err(VaultError::EmptyPassphrase)
     ));
     assert!(matches!(
-        DeniableVault::init(&path, "same", "same", MIN_BLOCKS_PER_PARTITION, KdfPreset::FastTest),
+        DeniableVault::init(
+            &path,
+            "same",
+            "same",
+            MIN_BLOCKS_PER_PARTITION,
+            KdfPreset::FastTest
+        ),
         Err(VaultError::IdenticalPassphrases)
     ));
 
@@ -582,7 +602,10 @@ fn finding_39_and_17_ab_atomic_recovery_overflow_rollback_and_0600_perms() {
     });
     assert!(matches!(draft_overflow, Err(VaultError::IndexOverflow)));
     let (_, recovered_draft) = vault.peek_message(&draft_id).unwrap();
-    assert_eq!(recovered_draft.body_text, "Must survive IndexOverflow intact");
+    assert_eq!(
+        recovered_draft.body_text,
+        "Must survive IndexOverflow intact"
+    );
 
     // Simulate torn mid-write crash on the standby root block: active root generation must still open cleanly.
     let standby_root = vault.standby_root_block();

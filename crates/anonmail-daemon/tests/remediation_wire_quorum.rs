@@ -196,11 +196,15 @@ async fn finding_03_poc_f_dn_03_selective_proof_isolation_rejected_both_directio
     for i in 0u8..3 {
         let mut payload = [0u8; PURB_LEN];
         payload.fill(0x20 + i);
-        let (k0, k1) = VdpfKey::generate_write(10 + i as usize, DEFAULT_DOMAIN_BITS, &payload).unwrap();
+        let (k0, k1) =
+            VdpfKey::generate_write(10 + i as usize, DEFAULT_DOMAIN_BITS, &payload).unwrap();
         let write_id = [0xA0 + i; 16];
         let mut d0 = LockedEpochSlab::new(num_slots);
         let (pi0, cw0) = k0.eval_and_prove_for_peer(0, d0.slots_mut()).unwrap();
-        assert_eq!(submit_write_pair(&pair, epoch, write_id, k0, k1).await, (true, true));
+        assert_eq!(
+            submit_write_pair(&pair, epoch, write_id, k0, k1).await,
+            (true, true)
+        );
         writes.push((write_id, pi0, cw0, d0));
     }
 
@@ -632,15 +636,8 @@ async fn finding_16_dos_invalid_pir_batch_oversized_frame_and_domain_bits_valida
     )
     .await;
     assert!(bad_64.is_err());
-    let bad_2 = QuorumPeerServer::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        0,
-        String::new(),
-        500,
-        2,
-        32,
-    )
-    .await;
+    let bad_2 =
+        QuorumPeerServer::bind("127.0.0.1:0".parse().unwrap(), 0, String::new(), 500, 2, 32).await;
     assert!(bad_2.is_err());
 
     let (shut_tx, shut_rx) = watch::channel(false);
@@ -656,15 +653,10 @@ async fn finding_16_dos_invalid_pir_batch_oversized_frame_and_domain_bits_valida
     assert!(bad_pir.is_none());
 
     // 3. Oversized TCP wire frame length header rejected without pre-allocating 32 MiB.
-    let mut s = NoiseStream::connect_authenticated(
-        &pair.peer0_addr,
-        &pair.peer0_pubkey,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let mut s =
+        NoiseStream::connect_authenticated(&pair.peer0_addr, &pair.peer0_pubkey, None, None, None)
+            .await
+            .unwrap();
     let giant_msg = QuorumWireMessage::QueryPirBatch {
         epoch: 100,
         masks: vec![vec![0u8; 4096]; 4],
@@ -702,7 +694,10 @@ async fn finding_31_wire_low_order_and_non_canonical_x25519_rejected() {
     raw.write_all(&bogus_hello).await.unwrap();
     let mut reply_buf = [0u8; 16];
     let n = raw.read(&mut reply_buf).await.unwrap();
-    assert_eq!(n, 0, "server must close stream with zero reply on [0u8; 32]");
+    assert_eq!(
+        n, 0,
+        "server must close stream with zero reply on [0u8; 32]"
+    );
 
     let srv_res = srv.await.unwrap();
     assert!(matches!(srv_res, Err(WireError::InvalidKey)));
@@ -923,7 +918,11 @@ async fn finding_41_socks5_ipv6_atyp04_isolate_socks_auth_and_seal_proxy() {
     let captured = captures.lock().unwrap();
     assert_eq!(captured.len(), 3);
     let ipv6_caps: Vec<&SocksCapture> = captured.iter().filter(|c| c.atyp == 0x04).collect();
-    assert_eq!(ipv6_caps.len(), 2, "IPv6 targets must use RFC 1928 ATYP=0x04");
+    assert_eq!(
+        ipv6_caps.len(),
+        2,
+        "IPv6 targets must use RFC 1928 ATYP=0x04"
+    );
     assert!(ipv6_caps[0].methods.contains(&0x02));
     assert_eq!(ipv6_caps[0].port, 9443);
     assert_eq!(ipv6_caps[0].ipv6, Some(Ipv6Addr::LOCALHOST));
@@ -970,7 +969,10 @@ async fn finding_42_duplicate_write_id_rejected_first_write_wins() {
     )
     .await
     .unwrap();
-    assert!(matches!(r1, QuorumWireMessage::WriteAck { accepted: true, .. }));
+    assert!(matches!(
+        r1,
+        QuorumWireMessage::WriteAck { accepted: true, .. }
+    ));
 
     // Second submission with colliding write_id must be rejected (first-write-wins).
     let r2 = quorum_rpc_exchange(
@@ -988,7 +990,13 @@ async fn finding_42_duplicate_write_id_rejected_first_write_wins() {
     )
     .await
     .unwrap();
-    assert!(matches!(r2, QuorumWireMessage::WriteAck { accepted: false, .. }));
+    assert!(matches!(
+        r2,
+        QuorumWireMessage::WriteAck {
+            accepted: false,
+            ..
+        }
+    ));
 
     let _ = shut_tx.send(true);
 }

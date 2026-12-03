@@ -485,10 +485,7 @@ impl ChunkAssembler {
                     if idx == chunk.chunk_idx {
                         ordered.push(chunk.payload.as_slice());
                     } else {
-                        let part = entry
-                            .chunks
-                            .get(&idx)
-                            .ok_or(CryptoError::MalformedPurb)?;
+                        let part = entry.chunks.get(&idx).ok_or(CryptoError::MalformedPurb)?;
                         ordered.push(part.as_slice());
                     }
                 }
@@ -525,7 +522,9 @@ impl ChunkAssembler {
             let entry_mut = self.pending.get_mut(&key).unwrap();
             let part_len = chunk.payload.len();
             let payload = core::mem::take(&mut chunk.payload);
-            entry_mut.chunks.insert(chunk.chunk_idx, Zeroizing::new(payload));
+            entry_mut
+                .chunks
+                .insert(chunk.chunk_idx, Zeroizing::new(payload));
             entry_mut.bytes += part_len;
             entry_mut.last_seen_epoch = entry_mut.last_seen_epoch.max(epoch);
             self.buffered_bytes = new_buffered;

@@ -373,8 +373,12 @@ async fn handle_smtp_client(
         } else if upper.starts_with("MAIL FROM:") {
             if !authenticated {
                 consecutive_errors += 1;
-                write_all_timeout(&mut writer, b"530 5.7.0 Authentication required\r\n", timeout)
-                    .await?;
+                write_all_timeout(
+                    &mut writer,
+                    b"530 5.7.0 Authentication required\r\n",
+                    timeout,
+                )
+                .await?;
                 if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                     break;
                 }
@@ -393,8 +397,12 @@ async fn handle_smtp_client(
         } else if upper.starts_with("RCPT TO:") {
             if !authenticated {
                 consecutive_errors += 1;
-                write_all_timeout(&mut writer, b"530 5.7.0 Authentication required\r\n", timeout)
-                    .await?;
+                write_all_timeout(
+                    &mut writer,
+                    b"530 5.7.0 Authentication required\r\n",
+                    timeout,
+                )
+                .await?;
                 if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                     break;
                 }
@@ -444,8 +452,12 @@ async fn handle_smtp_client(
         } else if upper == "DATA" {
             if !authenticated {
                 consecutive_errors += 1;
-                write_all_timeout(&mut writer, b"530 5.7.0 Authentication required\r\n", timeout)
-                    .await?;
+                write_all_timeout(
+                    &mut writer,
+                    b"530 5.7.0 Authentication required\r\n",
+                    timeout,
+                )
+                .await?;
                 if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                     break;
                 }

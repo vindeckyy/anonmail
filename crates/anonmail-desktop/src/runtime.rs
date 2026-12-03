@@ -108,10 +108,7 @@ fn extract_endpoint_host(endpoint: &str) -> String {
         .unwrap_or(&clean);
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
     if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']')
-            .next()
-            .unwrap_or(rest)
-            .to_ascii_lowercase()
+        rest.split(']').next().unwrap_or(rest).to_ascii_lowercase()
     } else if let Some((host, _port)) = authority.rsplit_once(':') {
         if host.contains(':') {
             authority.to_ascii_lowercase()
@@ -1155,7 +1152,10 @@ async fn init_beacon_and_gateway(
             .vault
             .lock()
             .map_err(|_| "vault lock poisoned".to_string())?;
-        if let Some(mut existing) = v.handle_beacon().filter(|b| b.handle == clean_handle).cloned()
+        if let Some(mut existing) = v
+            .handle_beacon()
+            .filter(|b| b.handle == clean_handle)
+            .cloned()
         {
             if config.persist_beacon && existing.public_url != resolved_public {
                 existing.public_url = resolved_public.clone();
@@ -1690,11 +1690,8 @@ async fn run_outbound_tick(shared: &Arc<RuntimeShared>, write_epoch: u64) {
         }
     }
 
-    for (pair_idx, (pair_cfg, (k0, k1))) in shared
-        .quorum_pairs
-        .iter()
-        .zip(per_pair_shares)
-        .enumerate()
+    for (pair_idx, (pair_cfg, (k0, k1))) in
+        shared.quorum_pairs.iter().zip(per_pair_shares).enumerate()
     {
         let mut write_id = [0u8; 16];
         OsRng.fill_bytes(&mut write_id);
@@ -1785,7 +1782,8 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
                         }
                     }
                     ContactState::Active(ratchet) => {
-                        if let Ok(mats) = ratchet.peek_recv_for_epoch(ep, candidate_epoch, num_slots)
+                        if let Ok(mats) =
+                            ratchet.peek_recv_for_epoch(ep, candidate_epoch, num_slots)
                         {
                             for cand in &mats {
                                 for (p, slots) in targets_per_pair.iter_mut().enumerate() {
@@ -2068,12 +2066,9 @@ fn process_recovered_epoch_slots(
                             .collect();
                         if let Some(combined) = recombine_across_pairs(per_pair_slots, &pair_slots)
                         {
-                            if let Ok(chunk) = open_purb_chunk(
-                                &combined,
-                                &cand.purb_key,
-                                &cand.dv_mac_key,
-                                epoch,
-                            ) {
+                            if let Ok(chunk) =
+                                open_purb_chunk(&combined, &cand.purb_key, &cand.dv_mac_key, epoch)
+                            {
                                 let next_dh = chunk.next_dh_pub;
                                 if ratchet
                                     .mark_recv_material_consumed(cand, Some(next_dh))

@@ -263,7 +263,10 @@ impl QuorumState {
             return false;
         }
         if self.latest_sealed_epoch > 0
-            && epoch > self.latest_sealed_epoch.saturating_add(self.retention_epochs as u64)
+            && epoch
+                > self
+                    .latest_sealed_epoch
+                    .saturating_add(self.retention_epochs as u64)
         {
             return false;
         }
@@ -279,7 +282,10 @@ impl QuorumState {
             return false;
         }
         if self.latest_sealed_epoch > 0
-            && epoch > self.latest_sealed_epoch.saturating_add(MAX_FUTURE_WRITE_EPOCHS)
+            && epoch
+                > self
+                    .latest_sealed_epoch
+                    .saturating_add(MAX_FUTURE_WRITE_EPOCHS)
         {
             return false;
         }
@@ -596,11 +602,7 @@ async fn snapshot_from_state(state: &Arc<RwLock<QuorumState>>) -> SubpoenaSnapsh
         .next_back()
         .map(|s| (s.is_mlocked(), s.shannon_entropy_bits_per_byte()))
         .unwrap_or((false, 0.0));
-    let sealed_slabs_mlocked_count = g
-        .sealed_slabs
-        .values()
-        .filter(|s| s.is_mlocked())
-        .count();
+    let sealed_slabs_mlocked_count = g.sealed_slabs.values().filter(|s| s.is_mlocked()).count();
     let pending_write_count = g.pending_writes.values().map(HashMap::len).sum();
     let disk_files_created = g
         .state_dir
@@ -926,11 +928,10 @@ async fn seal_epoch_with_peer(
         .acquire()
         .await
         .map_err(|_| DaemonError::Config("eval semaphore closed".into()))?;
-    let accum_all_0 = tokio::task::spawn_blocking(move || {
-        eval_keys_into_slab(peer_bit, num_slots, all_keys_0)
-    })
-    .await
-    .map_err(|_| DaemonError::Config("vdpf eval task panicked".into()))??;
+    let accum_all_0 =
+        tokio::task::spawn_blocking(move || eval_keys_into_slab(peer_bit, num_slots, all_keys_0))
+            .await
+            .map_err(|_| DaemonError::Config("vdpf eval task panicked".into()))??;
     drop(_permit);
 
     let mut fill_seed_0 = Zeroizing::new([0u8; 32]);
@@ -941,7 +942,8 @@ async fn seal_epoch_with_peer(
     let write_set_hash_0 = hash_write_set(epoch, &local_proofs);
     let accum_commit_0 = commit_accum_slab(epoch, &accum_all_0, &accum_nonce_0);
     let fill_seed_commit_0 = commit_fill_seed(epoch, &fill_seed_0);
-    let write_count_0 = u32::try_from(local_proofs.len()).map_err(|_| DaemonError::Serialization)?;
+    let write_count_0 =
+        u32::try_from(local_proofs.len()).map_err(|_| DaemonError::Serialization)?;
 
     let seal_max = quorum_seal_max_frame(domain_bits)?;
     let iso = Socks5Isolation {
@@ -993,26 +995,25 @@ async fn seal_epoch_with_peer(
     .await?;
 
     let mut exchange_resp = conn.recv::<QuorumSealMessage>().await?;
-    let (peer1_proofs, mut accum_1_flat, fill_seed_1, accum_nonce_1) =
-        match &mut exchange_resp {
-            QuorumSealMessage::SealExchangeResp {
-                accepted: true,
-                peer1_proofs,
-                accum_1_flat,
-                fill_seed_1,
-                accum_nonce_1,
-            } => (
-                std::mem::take(peer1_proofs),
-                Zeroizing::new(std::mem::take(accum_1_flat)),
-                Zeroizing::new(*fill_seed_1),
-                Zeroizing::new(*accum_nonce_1),
-            ),
-            _ => {
-                return Err(DaemonError::Config(
-                    "partner rejected seal exchange phase".into(),
-                ));
-            }
-        };
+    let (peer1_proofs, mut accum_1_flat, fill_seed_1, accum_nonce_1) = match &mut exchange_resp {
+        QuorumSealMessage::SealExchangeResp {
+            accepted: true,
+            peer1_proofs,
+            accum_1_flat,
+            fill_seed_1,
+            accum_nonce_1,
+        } => (
+            std::mem::take(peer1_proofs),
+            Zeroizing::new(std::mem::take(accum_1_flat)),
+            Zeroizing::new(*fill_seed_1),
+            Zeroizing::new(*accum_nonce_1),
+        ),
+        _ => {
+            return Err(DaemonError::Config(
+                "partner rejected seal exchange phase".into(),
+            ));
+        }
+    };
     drop(exchange_resp);
 
     if peer1_proofs.len() != peer1_write_count as usize
@@ -1041,9 +1042,7 @@ async fn seal_epoch_with_peer(
     let mut omitted = 0usize;
     for &(id, pi0, cw0) in &local_proofs {
         match peer1_map.get(&id) {
-            Some(&(pi1, cw1))
-                if bool::from(pi0.ct_eq(&pi1) & cw0.ct_eq(&cw1)) =>
-            {
+            Some(&(pi1, cw1)) if bool::from(pi0.ct_eq(&pi1) & cw0.ct_eq(&cw1)) => {
                 matched_ids.push(id);
             }
             Some(_) => {
@@ -1072,7 +1071,9 @@ async fn seal_epoch_with_peer(
         ));
     }
     if matched_ids.len() == peer1_proofs.len()
-        && !bool::from(commit_accum_slab(epoch, &accum_1, &accum_nonce_1).ct_eq(&peer1_accum_commit))
+        && !bool::from(
+            commit_accum_slab(epoch, &accum_1, &accum_nonce_1).ct_eq(&peer1_accum_commit),
+        )
     {
         return Err(DaemonError::Config(
             "aborted seal: partner accumulator does not match Phase A commitment".into(),
@@ -1091,11 +1092,9 @@ async fn seal_epoch_with_peer(
             .acquire()
             .await
             .map_err(|_| DaemonError::Config("eval semaphore closed".into()))?;
-        tokio::task::spawn_blocking(move || {
-            eval_keys_into_slab(peer_bit, num_slots, matched_keys)
-        })
-        .await
-        .map_err(|_| DaemonError::Config("vdpf eval task panicked".into()))??
+        tokio::task::spawn_blocking(move || eval_keys_into_slab(peer_bit, num_slots, matched_keys))
+            .await
+            .map_err(|_| DaemonError::Config("vdpf eval task panicked".into()))??
     };
 
     let masked_0_flat = flatten_slab_xor_mask(&accum_0, &baseline);
@@ -1232,10 +1231,8 @@ async fn dispatch_seal_message(
                     write_count: 0,
                 };
             };
-            let eval_res = tokio::task::spawn_blocking(move || {
-                eval_keys_into_slab(1, num_slots, keys)
-            })
-            .await;
+            let eval_res =
+                tokio::task::spawn_blocking(move || eval_keys_into_slab(1, num_slots, keys)).await;
             drop(_permit);
 
             let Ok(Ok(accum_all_1)) = eval_res else {
@@ -1350,9 +1347,7 @@ async fn dispatch_seal_message(
                 let mut omitted = 0usize;
                 for &(id, pi1, cw1) in &session.local_proofs {
                     match peer0_map.get(&id) {
-                        Some(&(pi0, cw0))
-                            if bool::from(pi0.ct_eq(&pi1) & cw0.ct_eq(&cw1)) =>
-                        {
+                        Some(&(pi0, cw0)) if bool::from(pi0.ct_eq(&pi1) & cw0.ct_eq(&cw1)) => {
                             matched_ids.push(id);
                         }
                         Some(_) => {
@@ -1365,11 +1360,8 @@ async fn dispatch_seal_message(
                     }
                 }
 
-                if is_asymmetric_cherry_pick(
-                    session.local_proofs.len(),
-                    matched_ids.len(),
-                    omitted,
-                ) {
+                if is_asymmetric_cherry_pick(session.local_proofs.len(), matched_ids.len(), omitted)
+                {
                     return reject_exchange();
                 }
 
@@ -1424,10 +1416,9 @@ async fn dispatch_seal_message(
                 let Ok(_permit) = eval_limit.acquire().await else {
                     return reject_exchange();
                 };
-                let res = tokio::task::spawn_blocking(move || {
-                    eval_keys_into_slab(1, num_slots, keys)
-                })
-                .await;
+                let res =
+                    tokio::task::spawn_blocking(move || eval_keys_into_slab(1, num_slots, keys))
+                        .await;
                 drop(_permit);
                 match res {
                     Ok(Ok(slab)) => slab,
@@ -1586,7 +1577,9 @@ async fn dispatch_client_wire_message(
             };
 
             let accepted = if !precheck_ok {
-                if key.domain_bits != domain_bits || key.root_t != peer_bit || key.validate().is_err()
+                if key.domain_bits != domain_bits
+                    || key.root_t != peer_bit
+                    || key.validate().is_err()
                 {
                     state.write().await.rejected_poison_writes += 1;
                 }
@@ -1668,10 +1661,9 @@ async fn dispatch_client_wire_message(
 
             let (sealed, responses) = match slab_opt {
                 Some(slab) => {
-                    let eval = tokio::task::spawn_blocking(move || {
-                        eval_pir_batch(slab.slots(), &masks)
-                    })
-                    .await;
+                    let eval =
+                        tokio::task::spawn_blocking(move || eval_pir_batch(slab.slots(), &masks))
+                            .await;
                     match eval {
                         Ok(Ok(res)) => (true, res.into_iter().map(|r| r.to_vec()).collect()),
                         _ => (false, vec![vec![0u8; PURB_LEN]; FIXED_PIR_BATCH_SIZE]),

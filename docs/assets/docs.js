@@ -834,7 +834,7 @@
           "Honest single-slot writes still verify cleanly without disclosing their target slot index, and a single malicious peer cannot selectively isolate individual writes."
         ],
         exposed: [
-          "A Byzantine client can still consume relay CPU evaluation time (~4.431 ms fresh mlock slab / ~4.245 ms reused per d=10 write on Apple M4) or submit many honest single-slot writes to raise slot collision probability, because v0.1.0 does not yet include anonymous VOPRF rate-limiting tokens."
+          "A Byzantine client can still consume relay CPU evaluation time (~4.431 ms fresh mlock slab / ~4.245 ms reused per d=10 write on Apple M4) or submit many honest single-slot writes to raise slot collision probability, because v0.2.0 does not yet include anonymous VOPRF rate-limiting tokens."
         ],
         mitigation:
           "Monitor relay CPU load, apply network-level rate limits at your reverse proxy or firewall, and stripe traffic across multiple Quorum Pairs."

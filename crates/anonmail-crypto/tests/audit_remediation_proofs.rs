@@ -243,7 +243,12 @@ fn finding_33_16_pir_validation_fixed_batch_and_dynamic_frame_scaling_d3_to_d14(
         Err(CryptoError::InvalidPirMask)
     ));
     let four_masks = vec![m0; FIXED_PIR_BATCH_SIZE];
-    assert_eq!(eval_pir_batch(valid_slab.slots(), &four_masks).unwrap().len(), 4);
+    assert_eq!(
+        eval_pir_batch(valid_slab.slots(), &four_masks)
+            .unwrap()
+            .len(),
+        4
+    );
 
     // Dynamic PIR frame size covers d = 3..=14 and rejects invalid domain_bits.
     assert!(matches!(
@@ -326,7 +331,17 @@ fn finding_32_poc_4a_verify_cp03_purb_framed_commitment_flags_validation_and_aad
     // Reject oversized payload without u16 truncation in compute_chunk_dv_mac.
     let huge_payload = vec![0x55u8; 65536];
     assert!(matches!(
-        compute_chunk_dv_mac(&dv_key, 500, &p_id, 0, 1, 0, &next_dh, &p_root, &huge_payload),
+        compute_chunk_dv_mac(
+            &dv_key,
+            500,
+            &p_id,
+            0,
+            1,
+            0,
+            &next_dh,
+            &p_root,
+            &huge_payload
+        ),
         Err(CryptoError::MalformedPurb)
     ));
 
@@ -353,9 +368,12 @@ fn finding_32_poc_4a_verify_cp03_purb_framed_commitment_flags_validation_and_aad
     );
 
     // Push honest chunk 0 with FLAG_BURN_AFTER_READ.
-    let honest_root =
-        compute_message_merkle_root(&msg_id, FLAG_BURN_AFTER_READ, &[b"part0".as_slice(), b"part1"])
-            .unwrap();
+    let honest_root = compute_message_merkle_root(
+        &msg_id,
+        FLAG_BURN_AFTER_READ,
+        &[b"part0".as_slice(), b"part1"],
+    )
+    .unwrap();
     let chunk0 = DecodedPurbChunk {
         msg_id,
         chunk_idx: 0,
@@ -439,8 +457,14 @@ fn finding_17_chunk_assembler_bounds_ttl_scoping_and_no_honest_eviction() {
         }
     };
 
-    assert!(asm.push_chunk_scoped(1, 100, make_partial(1, 400)).unwrap().is_none());
-    assert!(asm.push_chunk_scoped(2, 100, make_partial(2, 400)).unwrap().is_none());
+    assert!(asm
+        .push_chunk_scoped(1, 100, make_partial(1, 400))
+        .unwrap()
+        .is_none());
+    assert!(asm
+        .push_chunk_scoped(2, 100, make_partial(2, 400))
+        .unwrap()
+        .is_none());
     assert_eq!(asm.pending_messages(), 2);
     assert_eq!(asm.buffered_bytes(), 800);
 
@@ -480,10 +504,22 @@ fn finding_17_chunk_assembler_bounds_ttl_scoping_and_no_honest_eviction() {
         dv_mac: [0u8; 32],
         payload: body.to_vec(),
     };
-    assert!(asm.push_chunk_scoped(10, 200, mk(0, root_a, b"A0")).unwrap().is_none());
-    assert!(asm.push_chunk_scoped(20, 200, mk(0, root_b, b"B0")).unwrap().is_none());
-    let done_a = asm.push_chunk_scoped(10, 201, mk(1, root_a, b"A1")).unwrap().unwrap();
-    let done_b = asm.push_chunk_scoped(20, 201, mk(1, root_b, b"B1")).unwrap().unwrap();
+    assert!(asm
+        .push_chunk_scoped(10, 200, mk(0, root_a, b"A0"))
+        .unwrap()
+        .is_none());
+    assert!(asm
+        .push_chunk_scoped(20, 200, mk(0, root_b, b"B0"))
+        .unwrap()
+        .is_none());
+    let done_a = asm
+        .push_chunk_scoped(10, 201, mk(1, root_a, b"A1"))
+        .unwrap()
+        .unwrap();
+    let done_b = asm
+        .push_chunk_scoped(20, 201, mk(1, root_b, b"B1"))
+        .unwrap()
+        .unwrap();
     assert_eq!(done_a.payload, b"A0A1");
     assert_eq!(done_b.payload, b"B0B1");
     assert_eq!(MAX_CHUNKS_PER_MSG, 1024);
@@ -518,7 +554,10 @@ fn finding_30_locked_epoch_slab_mmap_alignment_disjoint_pages_strict_and_redacte
     let mut secret_slab = LockedEpochSlab::new(8);
     secret_slab.slots_mut()[0][0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     let dbg = format!("{secret_slab:?}");
-    assert!(!dbg.contains("222"), "Debug must not dump raw slab bytes: {dbg}");
+    assert!(
+        !dbg.contains("222"),
+        "Debug must not dump raw slab bytes: {dbg}"
+    );
     assert!(dbg.contains("LockedEpochSlab"));
 
     // new_strict succeeds when OS allows mlock (or fails closed with MemoryLockFailed).
@@ -562,11 +601,7 @@ fn finding_05_10_poc_3a_verify_rat_05_intro_confidentiality_tamper_epoch_and_aut
     let mut tampered_inner = accepted.intro_purb;
     tampered_inner[PURB_LEN - 32] ^= 0x01;
     assert!(matches!(
-        pending.complete_from_intro_purb_with_alias(
-            &tampered_inner,
-            slot_epoch,
-            DEFAULT_NUM_SLOTS
-        ),
+        pending.complete_from_intro_purb_with_alias(&tampered_inner, slot_epoch, DEFAULT_NUM_SLOTS),
         Err(CryptoError::AeadFailed)
     ));
 
@@ -920,7 +955,9 @@ fn finding_08_verify_rat_03a_consumed_epoch_irreversible_forward_secrecy() {
         &s1[0],
     )
     .unwrap();
-    let bob_cands = bob.peek_recv_for_epoch(101, 101, DEFAULT_NUM_SLOTS).unwrap();
+    let bob_cands = bob
+        .peek_recv_for_epoch(101, 101, DEFAULT_NUM_SLOTS)
+        .unwrap();
     let dec1 = open_purb_chunk(&p1, &bob_cands[0].purb_key, &bob_cands[0].dv_mac_key, 101).unwrap();
     bob.mark_recv_consumed(101, false, Some(dec1.next_dh_pub))
         .unwrap();
@@ -987,43 +1024,41 @@ fn finding_09_poc_3c_dh_slot_and_payload_pcs_hijack_blocked_and_pq_ratchet_pcs()
     let mut stale_alice = alice.clone();
     let mut stale_bob = bob.clone();
 
-    let send_one = |sender: &mut BilateralRatchet,
-                    receiver: &mut BilateralRatchet,
-                    ep: u64,
-                    msg: &[u8]| {
-        let next_dh = sender.ensure_staged_dh_pub();
-        let mat = sender.derive_send_for_epoch(ep, DEFAULT_NUM_SLOTS).unwrap();
-        let (id, root, slices) = plan_purb_chunks(msg, 0).unwrap();
-        let purb = seal_purb_chunk(
-            &mat.purb_key,
-            &mat.dv_mac_key,
-            ep,
-            id,
-            0,
-            1,
-            0,
-            next_dh,
-            root,
-            &slices[0],
-        )
-        .unwrap();
-        let cands = receiver
-            .peek_recv_for_epoch(ep, ep, DEFAULT_NUM_SLOTS)
+    let send_one =
+        |sender: &mut BilateralRatchet, receiver: &mut BilateralRatchet, ep: u64, msg: &[u8]| {
+            let next_dh = sender.ensure_staged_dh_pub();
+            let mat = sender.derive_send_for_epoch(ep, DEFAULT_NUM_SLOTS).unwrap();
+            let (id, root, slices) = plan_purb_chunks(msg, 0).unwrap();
+            let purb = seal_purb_chunk(
+                &mat.purb_key,
+                &mat.dv_mac_key,
+                ep,
+                id,
+                0,
+                1,
+                0,
+                next_dh,
+                root,
+                &slices[0],
+            )
             .unwrap();
-        let (dec, matched) = cands
-            .iter()
-            .find_map(|c| {
-                open_purb_chunk(&purb, &c.purb_key, &c.dv_mac_key, ep)
-                    .ok()
-                    .map(|d| (d, c.clone()))
-            })
-            .expect("receiver must decrypt");
-        assert_eq!(dec.payload, msg);
-        receiver
-            .mark_recv_material_consumed(&matched, Some(dec.next_dh_pub))
-            .unwrap();
-        mat
-    };
+            let cands = receiver
+                .peek_recv_for_epoch(ep, ep, DEFAULT_NUM_SLOTS)
+                .unwrap();
+            let (dec, matched) = cands
+                .iter()
+                .find_map(|c| {
+                    open_purb_chunk(&purb, &c.purb_key, &c.dv_mac_key, ep)
+                        .ok()
+                        .map(|d| (d, c.clone()))
+                })
+                .expect("receiver must decrypt");
+            assert_eq!(dec.payload, msg);
+            receiver
+                .mark_recv_material_consumed(&matched, Some(dec.next_dh_pub))
+                .unwrap();
+            mat
+        };
 
     // Perform 5 alternating DH rotations (epochs 101..=110).
     let mut ep = 101u64;
@@ -1108,7 +1143,9 @@ fn finding_09_poc_3c_dh_slot_and_payload_pcs_hijack_blocked_and_pq_ratchet_pcs()
     let alice_pq_121 = alice
         .peek_recv_for_epoch(121, 121, DEFAULT_NUM_SLOTS)
         .unwrap();
-    assert!(alice_pq_121.iter().any(|c| c.purb_key == bob_pq_121.purb_key));
+    assert!(alice_pq_121
+        .iter()
+        .any(|c| c.purb_key == bob_pq_121.purb_key));
 
     // Alice sends at 122 under PQ-ratcheted chain; Bob decrypts via StagedPq and promotes.
     let alice_pq_122 = alice.derive_send_for_epoch(122, DEFAULT_NUM_SLOTS).unwrap();
@@ -1505,7 +1542,11 @@ fn finding_51_invite_uri_strict_validation_ek_modulus_trailing_bytes_alias_len_a
         purb
     };
     assert!(matches!(
-        pending2.complete_from_intro_purb_with_alias(&bad_alias_purb, slot_epoch, DEFAULT_NUM_SLOTS),
+        pending2.complete_from_intro_purb_with_alias(
+            &bad_alias_purb,
+            slot_epoch,
+            DEFAULT_NUM_SLOTS
+        ),
         Err(CryptoError::MalformedPurb)
     ));
 
@@ -1620,18 +1661,21 @@ fn finding_37_redacted_debug_zeroize_and_simultaneous_cross_flight_convergence()
         .find(|c| c.purb_key == a_m104.purb_key)
         .unwrap()
         .clone();
-    b.mark_recv_material_consumed(&b_m104_recv, Some(a2)).unwrap();
+    b.mark_recv_material_consumed(&b_m104_recv, Some(a2))
+        .unwrap();
     let b_m105 = b.derive_send_for_epoch(105, DEFAULT_NUM_SLOTS).unwrap();
     let a_r105 = a.peek_recv_for_epoch(105, 105, DEFAULT_NUM_SLOTS).unwrap();
-    assert!(a_r105.iter().any(|c| c.purb_key == b_m105.purb_key && c.used_staged_dh));
+    assert!(a_r105
+        .iter()
+        .any(|c| c.purb_key == b_m105.purb_key && c.used_staged_dh));
     let _ = bob;
 }
 
 #[test]
 fn finding_44_56_workspace_cargo_manifest_hardening() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root_toml =
-        std::fs::read_to_string(manifest_dir.join("../../Cargo.toml")).expect("read root Cargo.toml");
+    let root_toml = std::fs::read_to_string(manifest_dir.join("../../Cargo.toml"))
+        .expect("read root Cargo.toml");
     assert!(
         root_toml.contains(r#"blake3 = { version = "1.8", features = ["zeroize"] }"#),
         "blake3 must enable zeroize feature"

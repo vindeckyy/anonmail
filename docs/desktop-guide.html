@@ -61,7 +61,7 @@
           </ul>
         </nav>
         <div class="sidebar-meta">
-          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.2.0</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 26-Page Whitepaper PDF</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
           <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
@@ -92,7 +92,7 @@
 
         <section id="install-desktop" class="doc-section">
           <h2>Download and Install on Linux, Windows, and macOS</h2>
-          <p>Download the prebuilt installer for your platform alongside <code>SHA256SUMS.txt</code> from <a href="https://github.com/vindeckyy/anonmail/releases/latest">GitHub Releases (v0.1.0)</a>.</p>
+          <p>Download the prebuilt installer for your platform alongside <code>SHA256SUMS.txt</code> from <a href="https://github.com/vindeckyy/anonmail/releases/latest">GitHub Releases (v0.2.0)</a>.</p>
 
           <div class="table-wrap">
             <table>
@@ -108,25 +108,25 @@
                 <tr>
                   <td>Linux (<code>x86_64</code> and <code>aarch64</code>)</td>
                   <td><code>.deb</code>, <code>.rpm</code>, <code>.AppImage</code></td>
-                  <td><code>anonmail-v0.1.0-x86_64-unknown-linux-gnu.tar.gz</code>, <code>anonmail-v0.1.0-aarch64-unknown-linux-gnu.tar.gz</code></td>
+                  <td><code>anonmail-v0.2.0-x86_64-unknown-linux-gnu.tar.gz</code>, <code>anonmail-v0.2.0-aarch64-unknown-linux-gnu.tar.gz</code></td>
                   <td><code>SHA256SUMS.txt</code></td>
                 </tr>
                 <tr>
                   <td>Windows (<code>x86_64</code>)</td>
                   <td><code>.msi</code> (WiX), <code>-setup.exe</code> (NSIS)</td>
-                  <td><code>anonmail-v0.1.0-x86_64-pc-windows-msvc.zip</code></td>
+                  <td><code>anonmail-v0.2.0-x86_64-pc-windows-msvc.zip</code></td>
                   <td><code>SHA256SUMS.txt</code></td>
                 </tr>
                 <tr>
                   <td>macOS Apple Silicon (<code>aarch64</code>)</td>
                   <td><code>.dmg</code>, <code>.app.tar.gz</code></td>
-                  <td><code>anonmail-v0.1.0-aarch64-apple-darwin.tar.gz</code></td>
+                  <td><code>anonmail-v0.2.0-aarch64-apple-darwin.tar.gz</code></td>
                   <td><code>SHA256SUMS.txt</code></td>
                 </tr>
                 <tr>
                   <td>macOS Intel (<code>x86_64</code>)</td>
                   <td><code>.dmg</code>, <code>.app.tar.gz</code></td>
-                  <td><code>anonmail-v0.1.0-x86_64-apple-darwin.tar.gz</code></td>
+                  <td><code>anonmail-v0.2.0-x86_64-apple-darwin.tar.gz</code></td>
                   <td><code>SHA256SUMS.txt</code></td>
                 </tr>
               </tbody>
@@ -154,18 +154,18 @@ chmod +x ./AnonMail_*.AppImage
           </div>
 
           <h3>Windows (.msi, -setup.exe, SmartScreen, and WebView2)</h3>
-          <p>Windows 10 and Windows 11 include Microsoft Edge WebView2 Runtime by default. Verify the SHA-256 hash in PowerShell before running the installer. Because <code>v0.1.0</code> binaries are not signed with a commercial Authenticode certificate, Windows SmartScreen displays an "Unknown publisher" dialog on first launch: confirm your hash matches <code>SHA256SUMS.txt</code>, select <strong>More info</strong>, and click <strong>Run anyway</strong>.</p>
+          <p>Windows 10 and Windows 11 include Microsoft Edge WebView2 Runtime by default. Verify the SHA-256 hash in PowerShell before running the installer. Because <code>v0.2.0</code> binaries are not signed with a commercial Authenticode certificate, Windows SmartScreen displays an "Unknown publisher" dialog on first launch: confirm your hash matches <code>SHA256SUMS.txt</code>, select <strong>More info</strong>, and click <strong>Run anyway</strong>.</p>
           <div class="code-block">
             <div class="code-head">
               <span class="code-lang">powershell (Windows checksum check)</span>
               <button type="button" class="copy-btn">Copy</button>
             </div>
-            <pre><code>Get-FileHash .\AnonMail_0.1.0_x64_en-US.msi -Algorithm SHA256
+            <pre><code>Get-FileHash .\AnonMail_0.2.0_x64_en-US.msi -Algorithm SHA256
 Select-String -Path .\SHA256SUMS.txt -Pattern "AnonMail"</code></pre>
           </div>
 
           <h3>macOS (.dmg and Gatekeeper Unsigned Open)</h3>
-          <p>Pick the <code>aarch64</code> build for Apple Silicon Macs or <code>x86_64</code> for Intel Macs. Drag <code>AnonMail.app</code> from the <code>.dmg</code> into <code>/Applications</code>. Because <code>v0.1.0</code> is not notarized with an Apple Developer ID, Gatekeeper blocks a normal double-click the first time. After confirming the SHA-256 checksum matches <code>SHA256SUMS.txt</code>, right-click <code>AnonMail.app</code> in Finder and choose <strong>Open</strong> (or allow it in <strong>System Settings -&gt; Privacy &amp; Security -&gt; Open Anyway</strong>).</p>
+          <p>Pick the <code>aarch64</code> build for Apple Silicon Macs or <code>x86_64</code> for Intel Macs. Drag <code>AnonMail.app</code> from the <code>.dmg</code> into <code>/Applications</code>. Because <code>v0.2.0</code> is not notarized with an Apple Developer ID, Gatekeeper blocks a normal double-click the first time. After confirming the SHA-256 checksum matches <code>SHA256SUMS.txt</code>, right-click <code>AnonMail.app</code> in Finder and choose <strong>Open</strong> (or allow it in <strong>System Settings -&gt; Privacy &amp; Security -&gt; Open Anyway</strong>).</p>
           <div class="code-block">
             <div class="code-head">
               <span class="code-lang">zsh (macOS checksum verification)</span>
@@ -396,7 +396,7 @@ cargo build -p anonmail-desktop
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>AnonMail (NMEP/1) Documentation. Reference release v0.1.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.2.0. Dual-licensed under MIT OR Apache-2.0.</span>
       <div class="footer-links">
         <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
         <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>

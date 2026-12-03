@@ -47,25 +47,25 @@ impl SanitizedEnvelope {
             }
             let safe_ct = sanitize_attachment_content_type(&raw_ct);
 
-            let (data, sanitized) = if safe_ct == "image/jpeg" || att.data.starts_with(&[0xFF, 0xD8])
-            {
-                match scrub_jpeg_metadata(&att.data) {
-                    Ok(cleaned) => (cleaned, true),
-                    Err(_) => continue,
-                }
-            } else if safe_ct == "image/png" || att.data.starts_with(b"\x89PNG\r\n\x1a\n") {
-                match scrub_png_metadata(&att.data) {
-                    Ok(cleaned) => (cleaned, true),
-                    Err(_) => continue,
-                }
-            } else if safe_ct == "text/plain" {
-                match std::str::from_utf8(&att.data) {
-                    Ok(text) => (normalize_plain_text(text).into_bytes(), true),
-                    Err(_) => (att.data, false),
-                }
-            } else {
-                (att.data, false)
-            };
+            let (data, sanitized) =
+                if safe_ct == "image/jpeg" || att.data.starts_with(&[0xFF, 0xD8]) {
+                    match scrub_jpeg_metadata(&att.data) {
+                        Ok(cleaned) => (cleaned, true),
+                        Err(_) => continue,
+                    }
+                } else if safe_ct == "image/png" || att.data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    match scrub_png_metadata(&att.data) {
+                        Ok(cleaned) => (cleaned, true),
+                        Err(_) => continue,
+                    }
+                } else if safe_ct == "text/plain" {
+                    match std::str::from_utf8(&att.data) {
+                        Ok(text) => (normalize_plain_text(text).into_bytes(), true),
+                        Err(_) => (att.data, false),
+                    }
+                } else {
+                    (att.data, false)
+                };
 
             attachments.push(SanitizedAttachment {
                 filename,
@@ -350,7 +350,9 @@ pub fn sanitize_filename(raw: Option<&str>, fallback_idx: usize) -> String {
     }
     let trimmed = cleaned.trim_start_matches(['.', '-']).trim_end_matches('.');
     let truncated: String = trimmed.chars().take(MAX_FILENAME_LEN).collect();
-    let final_name = truncated.trim_start_matches(['.', '-']).trim_end_matches('.');
+    let final_name = truncated
+        .trim_start_matches(['.', '-'])
+        .trim_end_matches('.');
 
     if final_name.is_empty()
         || final_name == "."
@@ -621,9 +623,7 @@ fn strip_residual_css_and_active_uris(input: &str) -> String {
             || prefix.starts_with("vbscript:")
             || prefix.starts_with("data:")
         {
-            let skip = rest
-                .find(|c: char| c.is_whitespace())
-                .unwrap_or(rest.len());
+            let skip = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
             i += skip;
             continue;
         }

@@ -52,7 +52,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v0.1.0"
+            TAG="v0.2.0"
           fi
           VERSION="${TAG#v}"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
@@ -196,7 +196,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v0.1.0"
+            TAG="v0.2.0"
           fi
           VERSION="${TAG#v}"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
@@ -239,7 +239,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: AnonMail ${{ env.RELEASE_TAG }}
-          body_path: .github/release-notes-v0.1.0.md
+          body_path: .github/release-notes-${{ env.RELEASE_TAG }}.md
           draft: false
           prerelease: false
           files: release-assets/*

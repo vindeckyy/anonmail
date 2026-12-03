@@ -9,12 +9,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use core::fmt;
-use std::{
-    collections::BTreeSet,
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::BufReader,
     net::{TcpListener, TcpStream},
@@ -483,10 +478,8 @@ async fn handle_imap_client(
             "LOGOUT" => {
                 write_all_timeout(
                     &mut writer,
-                    format!(
-                        "* BYE NMEP/1 IMAP airlock closing\r\n{tag} OK LOGOUT completed\r\n"
-                    )
-                    .as_bytes(),
+                    format!("* BYE NMEP/1 IMAP airlock closing\r\n{tag} OK LOGOUT completed\r\n")
+                        .as_bytes(),
                     timeout,
                 )
                 .await?;
@@ -682,8 +675,16 @@ async fn handle_imap_client(
                     continue;
                 };
                 consecutive_errors = 0;
-                handle_search(&mut writer, &backend, &deleted_uids, tag, args, false, timeout)
-                    .await?;
+                handle_search(
+                    &mut writer,
+                    &backend,
+                    &deleted_uids,
+                    tag,
+                    args,
+                    false,
+                    timeout,
+                )
+                .await?;
             }
             "FETCH" => {
                 let ImapState::Selected { read_only } = state else {
@@ -1037,8 +1038,12 @@ fn eval_predicate(
                 || summary.petname.to_ascii_lowercase().contains(needle)
                 || body_lower.is_some_and(|b| b.contains(needle))
         }
-        SearchPredicate::UidSet(set) => parse_seq_or_uid_range(set, all_uids, true).contains(&summary.uid),
-        SearchPredicate::SeqSet(set) => parse_seq_or_uid_range(set, all_uids, false).contains(&summary.uid),
+        SearchPredicate::UidSet(set) => {
+            parse_seq_or_uid_range(set, all_uids, true).contains(&summary.uid)
+        }
+        SearchPredicate::SeqSet(set) => {
+            parse_seq_or_uid_range(set, all_uids, false).contains(&summary.uid)
+        }
         SearchPredicate::Never => false,
         SearchPredicate::Not(inner) => {
             !eval_predicate(inner, summary, deleted_uids, all_uids, body_lower)
@@ -1436,10 +1441,7 @@ async fn handle_fetch(
                 }
                 FetchItem::Rfc822Text => {
                     let raw = rendered.as_deref().unwrap_or("");
-                    let text = raw
-                        .find("\r\n\r\n")
-                        .map(|p| &raw[p + 4..])
-                        .unwrap_or("");
+                    let text = raw.find("\r\n\r\n").map(|p| &raw[p + 4..]).unwrap_or("");
                     response_parts.push(format!("RFC822.TEXT {{{}}}\r\n{text}", text.len()));
                 }
                 FetchItem::BodySection { section, .. } => {
@@ -1451,8 +1453,7 @@ async fn handle_fetch(
                         BodySectionKind::Header => {
                             let hdr_end = raw.find("\r\n\r\n").map(|p| p + 4).unwrap_or(raw.len());
                             let hdr = &raw[..hdr_end];
-                            response_parts
-                                .push(format!("BODY[HEADER] {{{}}}\r\n{hdr}", hdr.len()));
+                            response_parts.push(format!("BODY[HEADER] {{{}}}\r\n{hdr}", hdr.len()));
                         }
                         BodySectionKind::HeaderFields(fields) => {
                             let hdr_end = raw.find("\r\n\r\n").map(|p| p + 4).unwrap_or(raw.len());
@@ -1468,10 +1469,7 @@ async fn handle_fetch(
                             ));
                         }
                         BodySectionKind::Text => {
-                            let text = raw
-                                .find("\r\n\r\n")
-                                .map(|p| &raw[p + 4..])
-                                .unwrap_or("");
+                            let text = raw.find("\r\n\r\n").map(|p| &raw[p + 4..]).unwrap_or("");
                             response_parts.push(format!("BODY[TEXT] {{{}}}\r\n{text}", text.len()));
                         }
                     }
@@ -1531,7 +1529,10 @@ async fn handle_store(
         }
     };
 
-    let inner = flags_raw.trim().trim_start_matches('(').trim_end_matches(')');
+    let inner = flags_raw
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')');
     let flag_tokens: Vec<&str> = inner.split_whitespace().collect();
     let has_deleted = flag_tokens.contains(&"\\DELETED");
     let has_seen = flag_tokens.contains(&"\\SEEN");
