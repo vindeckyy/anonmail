@@ -151,6 +151,7 @@ cargo run --release -p anonmail-cli --example paper_bench
 Every Quorum Pair consists of two non-colluding relays holding epoch slabs strictly in locked RAM (`1024` slots of `4096` bytes each, `4 MiB` per epoch, retained for `32` epochs by default).
 
 ```mermaid
+%%{init: {"flowchart": {"diagramPadding": 95}}}%%
 flowchart LR
   S["Sender Local Daemon / Web Drop"] -->|"4608B Noise TCP or /nmep/v1/quorum"| P0["Quorum Peer 0 (mlock RAM Slab)"]
   S -->|"4608B Padded VDPF Share 1"| P1["Quorum Peer 1 (mlock RAM Slab)"]
@@ -163,26 +164,27 @@ flowchart LR
 During each epoch window, idle nodes transmit zero-vector VDPF shares serialized identically (`4608` bytes framed) to active 4096-byte PURB chunk transmissions. At `60%` through an epoch, Quorum Peer 0 and Quorum Peer 1 cross-check `verify_cs` digests to reject any multi-slot write corruption, fill unutilized zero slots with coordinated OS CSPRNG bytes so sealed RAM maintains uniform entropy (`> 7.95` bits/byte), and answer padded 2-server XOR-PIR queries on the next client tick.
 
 ```mermaid
+%%{init: {"sequence": {"mirrorActors": false, "diagramMarginX": 155, "diagramMarginY": 16, "actorMargin": 50, "messageMargin": 34, "boxTextMargin": 8, "noteMargin": 10}}}%%
 sequenceDiagram
-  participant ClientA as Sender / Idle Client
+  participant ClientA as Sender or Idle Daemon
   participant Peer0 as Quorum Peer 0
   participant Peer1 as Quorum Peer 1
   participant ClientB as Recipient Daemon
 
-  Note over ClientA,Peer1: Epoch E (10%): VDPF blind write (real PURB or zero-vector chaff)
-  ClientA->>Peer0: SubmitWrite(epoch E, k0) [4608B Noise frame]
-  ClientA->>Peer1: SubmitWrite(epoch E, k1) [4608B Noise frame]
+  Note over ClientA,ClientB: Epoch E (10 pct) - Constant-rate VDPF blind write (real PURB or chaff)
+  ClientA->>Peer0: SubmitWrite(E, k0) [4608B]
+  ClientA->>Peer1: SubmitWrite(E, k1) [4608B]
 
-  Note over Peer0,Peer1: Epoch E (60%): Mutual verify_cs seal + CSPRNG empty-slot fill
-  Peer0->>Peer1: SealExchange(epoch E, peer0_proofs)
-  Peer1-->>Peer0: SealExchangeResp(peer1_proofs, accum_1)
-  Peer0->>Peer1: SealFinalize(epoch E, accum_0_masked)
+  Note over Peer0,Peer1: Epoch E (60 pct) - Mutual verify_cs seal
+  Peer0->>Peer1: SealExchange(E, peer0_proofs)
+  Peer1-->>Peer0: SealExchangeResp(E, peer1_proofs, accum_1)
+  Peer0->>Peer1: SealFinalize(E, csprng_chaff_fill)
 
-  Note over Peer0,ClientB: Epoch E+1 (10%): Padded 4-mask 2-server XOR-PIR scan
-  ClientB->>Peer0: QueryPirBatch(epoch E, q0_masks) [1024B frame]
-  ClientB->>Peer1: QueryPirBatch(epoch E, q1_masks) [1024B frame]
-  Peer0-->>ClientB: PirBatchResponse(R0) [16896B frame]
-  Peer1-->>ClientB: PirBatchResponse(R1) [16896B frame]
+  Note over ClientA,ClientB: Epoch E+1 (10 pct) - Batched 4-mask 2-server XOR-PIR scan
+  ClientB->>Peer0: QueryPirBatch(E, q0_masks) [1024B]
+  ClientB->>Peer1: QueryPirBatch(E, q1_masks) [1024B]
+  Peer0-->>ClientB: PirBatchResponse(R0) [16896B]
+  Peer1-->>ClientB: PirBatchResponse(R1) [16896B]
 ```
 
 ## Clearnet Email URLs Without Central Mail Servers
