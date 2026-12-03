@@ -171,27 +171,32 @@ flowchart TB
 During each epoch window, idle nodes transmit zero-vector VDPF shares serialized identically (`4608` bytes framed) to active 4096-byte PURB chunk transmissions. At `60%` through an epoch, Quorum Peer 0 and Quorum Peer 1 cross-check `verify_cs` digests to reject any multi-slot write corruption, fill unutilized zero slots with coordinated OS CSPRNG bytes so sealed RAM maintains uniform entropy (`> 7.95` bits/byte), and answer padded 2-server XOR-PIR queries on the next client tick.
 
 ```mermaid
-%%{init: {"sequence": {"mirrorActors": false, "diagramMarginX": 170, "diagramMarginY": 16, "actorMargin": 50, "messageMargin": 34, "boxTextMargin": 8, "noteMargin": 10}}}%%
-sequenceDiagram
-  participant ClientA as Sender or Idle Daemon
-  participant Peer0 as Quorum Peer 0
-  participant Peer1 as Quorum Peer 1
-  participant ClientB as Recipient Daemon
+%%{init: {"flowchart": {"diagramPadding": 56, "nodeSpacing": 34, "rankSpacing": 34, "wrappingWidth": 280}}}%%
+flowchart TB
+  subgraph P1["1. Epoch E (10%): Constant-Rate VDPF Blind Write"]
+    direction TB
+    CA["Sender or Idle Daemon"]
+    W0["Quorum Peer 0: Eval Share k0"]
+    W1["Quorum Peer 1: Eval Share k1"]
+    CA -->|"SubmitWrite(E, k0) [4608B]"| W0
+    CA -->|"SubmitWrite(E, k1) [4608B]"| W1
+  end
 
-  Note over ClientA,ClientB: Epoch E (10 pct) - Constant-rate VDPF blind write (real PURB or chaff)
-  ClientA->>Peer0: SubmitWrite(E, k0) [4608B]
-  ClientA->>Peer1: SubmitWrite(E, k1) [4608B]
+  subgraph P2["2. Epoch E (60%): Mutual Anti-Poisoning Seal"]
+    direction LR
+    S0["Peer 0: Check (pi, cw)"] <-->|"SealExchange + CSPRNG Fill"| S1["Peer 1: Check (pi, cw)"]
+  end
 
-  Note over Peer0,Peer1: Epoch E (60 pct) - Mutual verify_cs seal
-  Peer0->>Peer1: SealExchange(E, peer0_proofs)
-  Peer1-->>Peer0: SealExchangeResp(E, peer1_proofs, accum_1)
-  Peer0->>Peer1: SealFinalize(E, csprng_chaff_fill)
+  subgraph P3["3. Epoch E+1 (10%): Batched 4-Mask XOR-PIR Read"]
+    direction TB
+    Q0["Peer 0: Eval Mask q0 [1024B]"]
+    Q1["Peer 1: Eval Mask q1 [1024B]"]
+    CB["Recipient Daemon: R0 xor R1 = PURB"]
+    Q0 -->|"PirBatchResponse(R0) [16896B]"| CB
+    Q1 -->|"PirBatchResponse(R1) [16896B]"| CB
+  end
 
-  Note over ClientA,ClientB: Epoch E+1 (10 pct) - Batched 4-mask 2-server XOR-PIR scan
-  ClientB->>Peer0: QueryPirBatch(E, q0_masks) [1024B]
-  ClientB->>Peer1: QueryPirBatch(E, q1_masks) [1024B]
-  Peer0-->>ClientB: PirBatchResponse(R0) [16896B]
-  Peer1-->>ClientB: PirBatchResponse(R1) [16896B]
+  P1 --> P2 --> P3
 ```
 
 ## Clearnet Email URLs Without Central Mail Servers
