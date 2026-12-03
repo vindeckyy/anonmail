@@ -151,20 +151,27 @@ cargo run --release -p anonmail-cli --example paper_bench
 Every Quorum Pair consists of two non-colluding relays holding epoch slabs strictly in locked RAM (`1024` slots of `4096` bytes each, `4 MiB` per epoch, retained for `32` epochs by default).
 
 ```mermaid
-%%{init: {"flowchart": {"diagramPadding": 95}}}%%
-flowchart LR
-  S["Sender Local Daemon / Web Drop"] -->|"4608B Noise TCP or /nmep/v1/quorum"| P0["Quorum Peer 0 (mlock RAM Slab)"]
-  S -->|"4608B Padded VDPF Share 1"| P1["Quorum Peer 1 (mlock RAM Slab)"]
-  P0 <-->|"Mutual (pi, cw) Seal + CSPRNG Empty Fill"| P1
-  P0 -->|"16896B Padded PIR Batch 0"| R["Recipient Local Daemon"]
-  P1 -->|"16896B Padded PIR Batch 1"| R
-  R -->|"ML-KEM-768 + XChaCha20-Poly1305"| V["Dual-Passphrase Deniable Vault"]
+%%{init: {"flowchart": {"diagramPadding": 20, "nodeSpacing": 36, "rankSpacing": 30, "wrappingWidth": 360}}}%%
+flowchart TB
+  S["Sender Local Daemon / Web Drop"]
+  subgraph Q["Quorum Pair (mlock RAM Slabs)"]
+    direction LR
+    P0["Quorum Peer 0<br/>VDPF Share k0 + PIR Batch R0"]
+    P1["Quorum Peer 1<br/>VDPF Share k1 + PIR Batch R1"]
+    P0 <-->|"Mutual (pi, cw) Seal +<br/>CSPRNG Empty Fill"| P1
+  end
+  R["Recipient Local Daemon"]
+  V["Dual-Passphrase Deniable Vault"]
+
+  S -->|"4608B Padded VDPF Shares (Noise TCP or /nmep/v1/quorum)"| Q
+  Q -->|"16896B Padded 2-Server XOR-PIR Batches (R0, R1)"| R
+  R -->|"ML-KEM-768 + XChaCha20-Poly1305"| V
 ```
 
 During each epoch window, idle nodes transmit zero-vector VDPF shares serialized identically (`4608` bytes framed) to active 4096-byte PURB chunk transmissions. At `60%` through an epoch, Quorum Peer 0 and Quorum Peer 1 cross-check `verify_cs` digests to reject any multi-slot write corruption, fill unutilized zero slots with coordinated OS CSPRNG bytes so sealed RAM maintains uniform entropy (`> 7.95` bits/byte), and answer padded 2-server XOR-PIR queries on the next client tick.
 
 ```mermaid
-%%{init: {"sequence": {"mirrorActors": false, "diagramMarginX": 155, "diagramMarginY": 16, "actorMargin": 50, "messageMargin": 34, "boxTextMargin": 8, "noteMargin": 10}}}%%
+%%{init: {"sequence": {"mirrorActors": false, "diagramMarginX": 170, "diagramMarginY": 16, "actorMargin": 50, "messageMargin": 34, "boxTextMargin": 8, "noteMargin": 10}}}%%
 sequenceDiagram
   participant ClientA as Sender or Idle Daemon
   participant Peer0 as Quorum Peer 0
