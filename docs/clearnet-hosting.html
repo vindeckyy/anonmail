@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-lens="complete">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Self-Hosted Clearnet Email URLs | AnonMail Documentation</title>
+  <meta name="description" content="How to self-host Clearnet Email URLs (https://mail.example.org/u/alice and alice@mail.example.org) without accounts or DNS MX records using Caddy, Nginx, Cloudflare Tunnel, Tailscale Funnel, remote quorum pairs, and Tor SOCKS5.">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="docs-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="header-brand-group">
+          <button type="button" id="mobile-menu-btn" class="header-btn menu-toggle" aria-expanded="false" aria-controls="chapter-drawer">Menu</button>
+          <a class="brand-link" href="index.html">
+            <span class="brand-mark" aria-hidden="true">AM</span>
+            <span>AnonMail<span class="hide-xs"> Docs</span></span>
+          </a>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="search-open-btn" class="header-btn" aria-label="Search docs">
+            <span>Search<span class="hide-xs"> docs</span></span>
+            <kbd class="hide-xs" aria-hidden="true">/</kbd>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="header-btn" aria-pressed="false">Light theme</button>
+        </div>
+      </div>
+      <div class="lens-bar" role="group" aria-label="Reading lens filter">
+        <span class="lens-label">Reading lens</span>
+        <div class="lens-group">
+          <button type="button" class="lens-btn" data-lens-choice="complete" aria-pressed="true">Complete Guide</button>
+          <button type="button" class="lens-btn" data-lens-choice="plain" aria-pressed="false">Plain-English Focus</button>
+          <button type="button" class="lens-btn" data-lens-choice="tech" aria-pressed="false">Technical &amp; CLI Focus</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside id="chapter-drawer" class="chapter-drawer" aria-label="Documentation chapters">
+      <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+      <div class="drawer-panel">
+        <div class="drawer-head">
+          <span class="drawer-title">Chapters</span>
+          <button type="button" id="drawer-close-btn" class="header-btn">Close</button>
+        </div>
+        <nav aria-label="Documentation navigation">
+          <ul class="chapter-list">
+            <li><a class="chapter-link" href="index.html">1. Start Here</a></li>
+            <li><a class="chapter-link" href="concepts.html">2. Core Concepts</a></li>
+            <li><a class="chapter-link" href="desktop-guide.html">3. Desktop App Manual</a></li>
+            <li><a class="chapter-link" href="clearnet-hosting.html" aria-current="page">4. Clearnet Hosting</a></li>
+            <li><a class="chapter-link" href="cli-and-airlock.html">5. CLI &amp; Local Airlock</a></li>
+            <li><a class="chapter-link" href="protocol-architecture.html">6. Protocol &amp; Architecture</a></li>
+            <li><a class="chapter-link" href="security-and-troubleshooting.html">7. Security &amp; Troubleshooting</a></li>
+          </ul>
+        </nav>
+        <div class="sidebar-meta">
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
+          <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="doc-main" tabindex="-1">
+      <article class="doc-article">
+        <h1>Self-Hosted Clearnet Email URLs</h1>
+        <p class="lead">Publish a clean, publicly reachable email link such as <code>https://mail.example.org/u/alice</code> or email alias <code>alice@mail.example.org</code> on any home server or VPS without Postfix, Dovecot, central account tables, or DNS MX, SPF, and DKIM records.</p>
+
+        <details class="inline-toc">
+          <summary>On this page</summary>
+          <ul class="inline-toc-list">
+            <li><a href="#how-clearnet-urls-work">How Clearnet Email URLs work</a></li>
+            <li><a href="#beacon-and-endpoints">Well-known discovery, web drop, and HTTP quorum</a></li>
+            <li><a href="#launch-host-node">Step 1: Launch anonmail host</a></li>
+            <li><a href="#reverse-proxy-caddy">Caddy reverse proxy</a></li>
+            <li><a href="#reverse-proxy-nginx">Nginx reverse proxy</a></li>
+            <li><a href="#cloudflare-tunnel">Cloudflare Tunnel</a></li>
+            <li><a href="#tailscale-funnel">Tailscale Funnel</a></li>
+            <li><a href="#multi-jurisdiction-quorums">Multi-jurisdiction quorums and Tor</a></li>
+          </ul>
+        </details>
+
+        <section id="how-clearnet-urls-work" class="doc-section">
+          <h2>How Clearnet Email URLs Work Without Accounts or MX Records</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>Traditional self-hosted email is painful because residential ISPs block port 25, DNS requires MX/SPF/DKIM/DMARC records, and Postfix stores incoming mail in plaintext queues on disk. AnonMail skips port 25 completely and uses ordinary HTTPS on port 443.</p>
+                <p>When you run <code>anonmail host</code> behind your domain <code>mail.example.org</code>, two kinds of senders can reach you immediately:</p>
+                <ul>
+                  <li>People without AnonMail installed open <code>https://mail.example.org/u/alice</code> in any web browser and submit a message through a self-contained web form with zero external scripts and zero server logging.</li>
+                  <li>People running AnonMail type <code>https://mail.example.org/u/alice</code> or <code>alice@mail.example.org</code> directly into <code>anonmail send</code>, the Desktop Compose window, the TUI, or Thunderbird over the local airlock. Their daemon automatically looks up your public post-quantum keys and initiates an encrypted session.</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>Email-style strings <code>&lt;handle&gt;@&lt;host[:port]&gt;</code> resolve deterministically to <code>https://&lt;host[:port]&gt;/.well-known/nmep/&lt;handle&gt;</code> (or <code>http://</code> strictly on loopback hosts). Unlike single-use private <code>nmep1:</code> invites, a hosted Clearnet Beacon uses an immutable <code>PendingContactInvite</code> stored in the owner's <code>DeniableVault</code>. Each distinct clearnet sender encapsulates a fresh <code>X25519 + ML-KEM-768</code> shared secret and writes a <code>4096 B</code> <code>IntroPayload</code> (with an optional 32-byte <code>sender_alias</code>) into the deterministic intro slot, allowing unlimited independent senders without retiring the public beacon.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="beacon-and-endpoints" class="doc-section">
+          <h2>Discovery, Zero-Log Web Drop, and HTTP Quorum Endpoints</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>HTTP Route</th>
+                  <th>Purpose</th>
+                  <th>Security and Wire Properties</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>GET /.well-known/nmep/&lt;handle&gt;</code></td>
+                  <td>Serves the JSON <code>ClearnetBeacon</code></td>
+                  <td>Exposes <code>version</code>, <code>handle</code>, <code>public_url</code>, <code>email_alias</code>, reusable <code>invite_uri</code> (<code>nmep1:</code>), <code>pq_fingerprint</code>, <code>quorum_urls</code>, <code>epoch_ms</code>, and <code>domain_bits</code>.</td>
+                </tr>
+                <tr>
+                  <td><code>GET /u/&lt;handle&gt;</code> and <code>POST /u/&lt;handle&gt;/drop</code></td>
+                  <td>Browser Clearnet Drop page</td>
+                  <td>Enforces strict CSP (<code>default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; base-uri 'none'</code>), loads zero third-party assets, encapsulates in volatile RAM against the beacon, blind-writes via VDPF, and discards IPs and bodies with zero disk logging.</td>
+                </tr>
+                <tr>
+                  <td><code>POST /nmep/v1/quorum</code></td>
+                  <td>HTTP/HTTPS Noise quorum tunnel</td>
+                  <td>Carries identical single-shot <code>X25519 + XChaCha20-Poly1305</code> fixed frames (<code>4608 B</code> write, <code>1024 B</code> PIR request, <code>16896 B</code> PIR response) over HTTP/1.1 or HTTPS (<code>rustls</code> + <code>webpki-roots</code>), with optional <code>--socks5</code> routing.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="launch-host-node" class="doc-section">
+          <h2>Step 1: Initialize Vault and Launch anonmail host</h2>
+          <p>First initialize a fixed-size dual-passphrase vault, then bind <code>anonmail host</code> to loopback port <code>127.0.0.1:8080</code> so your reverse proxy or tunnel handles public HTTPS cleanly.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Initialize vault and launch clearnet node)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code># 1. Create dual-passphrase vault (Outer decoy + Inner real)
+anonmail init \
+  --vault ~/.anonmail/alice.vault \
+  --outer-pass "decoy-passphrase" \
+  --inner-pass "real-inner-passphrase"
+
+# 2. Launch self-hosted clearnet node on loopback HTTP behind TLS proxy
+anonmail host \
+  --vault ~/.anonmail/alice.vault \
+  --passphrase "real-inner-passphrase" \
+  --handle alice \
+  --http-bind 127.0.0.1:8080 \
+  --public-url https://mail.example.org/u/alice \
+  --epoch-ms 30000 \
+  --smtp 127.0.0.1:2525 \
+  --imap 127.0.0.1:1143 \
+  --control-file ~/.anonmail/alice.ctl</code></pre>
+          </div>
+          <p>Check that your node answers locally before attaching public HTTPS by requesting <code>http://127.0.0.1:8080/.well-known/nmep/alice</code>.</p>
+        </section>
+
+        <section id="reverse-proxy-caddy" class="doc-section">
+          <h2>Step 2A: Caddy Reverse Proxy (Automatic HTTPS)</h2>
+          <p>Caddy obtains and renews Let's Encrypt TLS certificates automatically. Point your domain's DNS <code>A</code> / <code>AAAA</code> record to your server IP, add the block below to <code>/etc/caddy/Caddyfile</code>, and discard HTTP access logs so visitor IPs are not stored on disk.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">caddyfile (/etc/caddy/Caddyfile)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>mail.example.org {
+    log {
+        output discard
+    }
+    reverse_proxy 127.0.0.1:8080
+}</code></pre>
+          </div>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Reload Caddy)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy</code></pre>
+          </div>
+        </section>
+
+        <section id="reverse-proxy-nginx" class="doc-section">
+          <h2>Step 2B: Nginx Reverse Proxy (Zero Access Logs)</h2>
+          <p>If your VPS already runs Nginx with Certbot or custom TLS certificates, proxy directly to <code>127.0.0.1:8080</code> with <code>access_log off;</code> and a tight request size ceiling.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">nginx (/etc/nginx/sites-available/anonmail.conf)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name mail.example.org;
+
+    ssl_certificate     /etc/letsencrypt/live/mail.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/mail.example.org/privkey.pem;
+
+    access_log off;
+    error_log /dev/null crit;
+    client_max_body_size 1m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_buffering off;
+    }
+}</code></pre>
+          </div>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Validate and reload Nginx)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>sudo nginx -t && sudo systemctl reload nginx</code></pre>
+          </div>
+        </section>
+
+        <section id="cloudflare-tunnel" class="doc-section">
+          <h2>Step 2C: Cloudflare Tunnel (No Open Router Ports)</h2>
+          <p>On a home network behind CGNAT or a strict firewall, <code>cloudflared</code> forwards HTTPS traffic for <code>mail.example.org</code> directly to <code>http://127.0.0.1:8080</code> without opening inbound ports.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">yaml (~/.cloudflared/config.yml)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>tunnel: YOUR-TUNNEL-UUID
+credentials-file: /home/alice/.cloudflared/YOUR-TUNNEL-UUID.json
+
+ingress:
+  - hostname: mail.example.org
+    service: http://127.0.0.1:8080
+  - service: http_status:404</code></pre>
+          </div>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Create route and launch tunnel)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>cloudflared tunnel route dns YOUR-TUNNEL-NAME mail.example.org
+cloudflared tunnel run YOUR-TUNNEL-NAME</code></pre>
+          </div>
+          <div class="callout callout-warn">
+            <div class="callout-title">Candid Cloudflare TLS Boundary</div>
+            <p>Cloudflare terminates TLS at its edge before forwarding over the tunnel. Although NMEP/1 daemon frames and <code>/nmep/v1/quorum</code> Noise packets remain encrypted end-to-end inside the tunnel, Cloudflare can observe visitor IP addresses and plaintext <code>POST /u/alice/drop</code> browser form submissions before your gateway encapsulates them. For browser tip lines with strict edge privacy, terminate TLS on hardware you control (Caddy or Nginx) and pair with remote quorum relays.</p>
+          </div>
+        </section>
+
+        <section id="tailscale-funnel" class="doc-section">
+          <h2>Step 2D: Tailscale Funnel</h2>
+          <p>If you already use Tailscale, Tailscale Funnel publishes your local port <code>8080</code> at <code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net</code> with automatic TLS certificates and zero router configuration.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Expose clearnet gateway via Tailscale Funnel)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code># Start anonmail host using your Tailscale Funnel hostname
+anonmail host \
+  --vault ~/.anonmail/alice.vault \
+  --passphrase "real-inner-passphrase" \
+  --handle alice \
+  --http-bind 127.0.0.1:8080 \
+  --public-url https://workstation.tailnet-name.ts.net/u/alice \
+  --epoch-ms 30000 \
+  --control-file ~/.anonmail/alice.ctl
+
+# In a second shell, enable Funnel on port 443 -> local 8080
+tailscale funnel --bg 8080
+tailscale funnel status</code></pre>
+          </div>
+        </section>
+
+        <section id="multi-jurisdiction-quorums" class="doc-section">
+          <h2>Step 3: Hardening With Multi-Jurisdiction Quorums and Tor</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>When you run <code>anonmail host</code> without any <code>--quorum-pair</code> flags, AnonMail conveniently starts both Quorum Peer 0 and Quorum Peer 1 inside the same machine so you can test a Clearnet Email URL in 60 seconds.</p>
+                <p>For real subpoena resistance, separate the two clerks onto two different servers run under independent providers or jurisdictions, and point your gateway and local daemons at those remote pairs. Adding <code>--socks5 127.0.0.1:9050</code> routes your daemon's quorum connections through a local Tor daemon so neither relay sees your home IP address.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>Each <code>--quorum-pair</code> argument takes the format <code>&lt;pair_id&gt;,&lt;peer0_addr&gt;,&lt;peer1_addr&gt;</code>. Peer addresses can be raw Noise TCP endpoints (<code>host:port</code>) or HTTPS/HTTP quorum URLs (<code>https://peer0.host-b.org/nmep/v1/quorum</code>). Repeat <code>--quorum-pair</code> to stripe traffic across multiple independent pairs.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Independent Peer 1, Peer 0, and Tor-routed host/daemon)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code># Host A (Jurisdiction 1: Quorum Peer 1, mlock volatile RAM only)
+anonmail quorum-node \
+  --listen 0.0.0.0:7101 \
+  --peer-bit 1 \
+  --pair-peer host-b.example.net:7100 \
+  --epoch-ms 30000 \
+  --retention 32
+
+# Host B (Jurisdiction 2: Quorum Peer 0 + HTTP /nmep/v1/quorum behind TLS proxy)
+anonmail quorum-node \
+  --listen 0.0.0.0:7100 \
+  --peer-bit 0 \
+  --pair-peer host-a.example.org:7101 \
+  --epoch-ms 30000 \
+  --retention 32 \
+  --http-bind 127.0.0.1:7200
+
+# Your Clearnet Gateway or Local Daemon connecting via remote Quorum Pair over Tor
+anonmail host \
+  --vault ~/.anonmail/alice.vault \
+  --passphrase "real-inner-passphrase" \
+  --handle alice \
+  --http-bind 127.0.0.1:8080 \
+  --public-url https://mail.example.org/u/alice \
+  --quorum-pair q1,https://peer0.host-b.example.net/nmep/v1/quorum,host-a.example.org:7101 \
+  --socks5 127.0.0.1:9050 \
+  --epoch-ms 30000 \
+  --control-file ~/.anonmail/alice.ctl</code></pre>
+          </div>
+          <p>Remember to verify <code>ulimit -l</code> on both Host A and Host B so <code>libc::mlock</code> locks the full <code>128 MiB</code> slab buffer into physical RAM. See <a href="security-and-troubleshooting.html#troubleshoot-mlock">Fixing mlock and RLIMIT_MEMLOCK</a>.</p>
+        </section>
+
+        <nav class="page-pager" aria-label="Chapter pagination">
+          <a class="pager-link" href="desktop-guide.html">
+            <span class="pager-dir">Previous chapter</span>
+            <span class="pager-title">3. Desktop App Manual</span>
+          </a>
+          <a class="pager-link" href="cli-and-airlock.html">
+            <span class="pager-dir">Next chapter</span>
+            <span class="pager-title">5. CLI &amp; Local Airlock</span>
+          </a>
+        </nav>
+      </article>
+    </main>
+
+    <aside class="toc-rail" aria-label="On this page">
+      <div class="toc-sticky">
+        <p class="toc-heading">On this page</p>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#how-clearnet-urls-work">How Clearnet URLs work</a></li>
+          <li><a class="toc-link" href="#beacon-and-endpoints">HTTP routes &amp; CSP</a></li>
+          <li><a class="toc-link" href="#launch-host-node">Launch anonmail host</a></li>
+          <li><a class="toc-link" href="#reverse-proxy-caddy">Caddy guide</a></li>
+          <li><a class="toc-link" href="#reverse-proxy-nginx">Nginx guide</a></li>
+          <li><a class="toc-link" href="#cloudflare-tunnel">Cloudflare Tunnel</a></li>
+          <li><a class="toc-link" href="#tailscale-funnel">Tailscale Funnel</a></li>
+          <li><a class="toc-link" href="#multi-jurisdiction-quorums">Remote quorums &amp; Tor</a></li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.1.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
+        <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Whitepaper PDF</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md">SECURITY.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="docs-search-dialog" class="search-dialog" aria-labelledby="docs-search-title">
+    <div class="search-dialog-inner">
+      <div class="search-dialog-head">
+        <h2 id="docs-search-title" class="search-dialog-title">Search documentation</h2>
+        <button type="button" id="search-close-btn" class="dialog-close">Close</button>
+      </div>
+      <div class="search-form-row">
+        <label class="search-input-label" for="docs-search-input">Search AnonMail documentation</label>
+        <input id="docs-search-input" class="search-input" type="search" autocomplete="off" placeholder="Try VDPF, Clearnet URL, Thunderbird, or ulimit -l">
+      </div>
+      <div class="search-results-wrap">
+        <p id="docs-search-status" class="search-status" aria-live="polite"></p>
+        <div id="docs-search-results"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="assets/search-index.js" defer></script>
+  <script src="assets/docs.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-lens="complete">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Desktop App Manual | AnonMail Documentation</title>
+  <meta name="description" content="Step-by-step manual for the AnonMail cross-platform desktop client across Linux, Windows, and macOS, covering dual-partition vaults, mail triage, EXIF scrubbing, burn-on-read, beacons, Epoch Heartbeat, and deniability proofs.">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="docs-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="header-brand-group">
+          <button type="button" id="mobile-menu-btn" class="header-btn menu-toggle" aria-expanded="false" aria-controls="chapter-drawer">Menu</button>
+          <a class="brand-link" href="index.html">
+            <span class="brand-mark" aria-hidden="true">AM</span>
+            <span>AnonMail<span class="hide-xs"> Docs</span></span>
+          </a>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="search-open-btn" class="header-btn" aria-label="Search docs">
+            <span>Search<span class="hide-xs"> docs</span></span>
+            <kbd class="hide-xs" aria-hidden="true">/</kbd>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="header-btn" aria-pressed="false">Light theme</button>
+        </div>
+      </div>
+      <div class="lens-bar" role="group" aria-label="Reading lens filter">
+        <span class="lens-label">Reading lens</span>
+        <div class="lens-group">
+          <button type="button" class="lens-btn" data-lens-choice="complete" aria-pressed="true">Complete Guide</button>
+          <button type="button" class="lens-btn" data-lens-choice="plain" aria-pressed="false">Plain-English Focus</button>
+          <button type="button" class="lens-btn" data-lens-choice="tech" aria-pressed="false">Technical &amp; CLI Focus</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside id="chapter-drawer" class="chapter-drawer" aria-label="Documentation chapters">
+      <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+      <div class="drawer-panel">
+        <div class="drawer-head">
+          <span class="drawer-title">Chapters</span>
+          <button type="button" id="drawer-close-btn" class="header-btn">Close</button>
+        </div>
+        <nav aria-label="Documentation navigation">
+          <ul class="chapter-list">
+            <li><a class="chapter-link" href="index.html">1. Start Here</a></li>
+            <li><a class="chapter-link" href="concepts.html">2. Core Concepts</a></li>
+            <li><a class="chapter-link" href="desktop-guide.html" aria-current="page">3. Desktop App Manual</a></li>
+            <li><a class="chapter-link" href="clearnet-hosting.html">4. Clearnet Hosting</a></li>
+            <li><a class="chapter-link" href="cli-and-airlock.html">5. CLI &amp; Local Airlock</a></li>
+            <li><a class="chapter-link" href="protocol-architecture.html">6. Protocol &amp; Architecture</a></li>
+            <li><a class="chapter-link" href="security-and-troubleshooting.html">7. Security &amp; Troubleshooting</a></li>
+          </ul>
+        </nav>
+        <div class="sidebar-meta">
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
+          <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="doc-main" tabindex="-1">
+      <article class="doc-article">
+        <h1>Desktop App Manual</h1>
+        <p class="lead">The AnonMail desktop application combines Tauri v2 and React 19 with the local Rust vault, airlock, and daemon crates. All encryption, attachment scrubbing, and vault reads stay strictly on your own computer.</p>
+
+        <details class="inline-toc">
+          <summary>On this page</summary>
+          <ul class="inline-toc-list">
+            <li><a href="#install-desktop">Download and install</a></li>
+            <li><a href="#build-from-source">Build from source and headless bridge</a></li>
+            <li><a href="#vault-onboarding">Step 1: Vault creation and partitions</a></li>
+            <li><a href="#mail-triage-and-themes">Step 2: Mail triage, labels, and themes</a></li>
+            <li><a href="#compose-and-exif">Step 3: Floating compose and EXIF scrub</a></li>
+            <li><a href="#burn-on-read-gate">Step 4: Burn-on-read gate</a></li>
+            <li><a href="#contacts-and-beacons">Step 5: Contacts and Clearnet Beacons</a></li>
+            <li><a href="#network-and-loopback-drop">Step 6: Network Heartbeat and loopback drop</a></li>
+            <li><a href="#deniability-proof-ui">Step 7: Authorship Deniability Proof</a></li>
+            <li><a href="#desktop-shortcuts">Keyboard shortcuts</a></li>
+          </ul>
+        </details>
+
+        <section id="install-desktop" class="doc-section">
+          <h2>Download and Install on Linux, Windows, and macOS</h2>
+          <p>Download the prebuilt installer for your platform alongside <code>SHA256SUMS.txt</code> from <a href="https://github.com/vindeckyy/anonmail/releases/latest">GitHub Releases (v0.1.0)</a>.</p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Platform</th>
+                  <th>Desktop Installers</th>
+                  <th>Standalone CLI + Desktop Archive</th>
+                  <th>Checksum Manifest</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Linux (<code>x86_64</code> and <code>aarch64</code>)</td>
+                  <td><code>.deb</code>, <code>.rpm</code>, <code>.AppImage</code></td>
+                  <td><code>anonmail-v0.1.0-x86_64-unknown-linux-gnu.tar.gz</code>, <code>anonmail-v0.1.0-aarch64-unknown-linux-gnu.tar.gz</code></td>
+                  <td><code>SHA256SUMS.txt</code></td>
+                </tr>
+                <tr>
+                  <td>Windows (<code>x86_64</code>)</td>
+                  <td><code>.msi</code> (WiX), <code>-setup.exe</code> (NSIS)</td>
+                  <td><code>anonmail-v0.1.0-x86_64-pc-windows-msvc.zip</code></td>
+                  <td><code>SHA256SUMS.txt</code></td>
+                </tr>
+                <tr>
+                  <td>macOS Apple Silicon (<code>aarch64</code>)</td>
+                  <td><code>.dmg</code>, <code>.app.tar.gz</code></td>
+                  <td><code>anonmail-v0.1.0-aarch64-apple-darwin.tar.gz</code></td>
+                  <td><code>SHA256SUMS.txt</code></td>
+                </tr>
+                <tr>
+                  <td>macOS Intel (<code>x86_64</code>)</td>
+                  <td><code>.dmg</code>, <code>.app.tar.gz</code></td>
+                  <td><code>anonmail-v0.1.0-x86_64-apple-darwin.tar.gz</code></td>
+                  <td><code>SHA256SUMS.txt</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Linux (.deb, .rpm, .AppImage)</h3>
+          <p>Verify the downloaded package against <code>SHA256SUMS.txt</code>, then install with your distribution package manager or mark the AppImage executable. AnonMail links WebKitGTK 4.1 on Linux desktops.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Linux checksum and install)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Debian / Ubuntu (.deb)
+sudo apt install ./AnonMail_*.deb
+
+# Fedora / RHEL / openSUSE (.rpm)
+sudo dnf install ./AnonMail-*.rpm
+
+# Portable AppImage
+chmod +x ./AnonMail_*.AppImage
+./AnonMail_*.AppImage</code></pre>
+          </div>
+
+          <h3>Windows (.msi, -setup.exe, SmartScreen, and WebView2)</h3>
+          <p>Windows 10 and Windows 11 include Microsoft Edge WebView2 Runtime by default. Verify the SHA-256 hash in PowerShell before running the installer. Because <code>v0.1.0</code> binaries are not signed with a commercial Authenticode certificate, Windows SmartScreen displays an "Unknown publisher" dialog on first launch: confirm your hash matches <code>SHA256SUMS.txt</code>, select <strong>More info</strong>, and click <strong>Run anyway</strong>.</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">powershell (Windows checksum check)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>Get-FileHash .\AnonMail_0.1.0_x64_en-US.msi -Algorithm SHA256
+Select-String -Path .\SHA256SUMS.txt -Pattern "AnonMail"</code></pre>
+          </div>
+
+          <h3>macOS (.dmg and Gatekeeper Unsigned Open)</h3>
+          <p>Pick the <code>aarch64</code> build for Apple Silicon Macs or <code>x86_64</code> for Intel Macs. Drag <code>AnonMail.app</code> from the <code>.dmg</code> into <code>/Applications</code>. Because <code>v0.1.0</code> is not notarized with an Apple Developer ID, Gatekeeper blocks a normal double-click the first time. After confirming the SHA-256 checksum matches <code>SHA256SUMS.txt</code>, right-click <code>AnonMail.app</code> in Finder and choose <strong>Open</strong> (or allow it in <strong>System Settings -&gt; Privacy &amp; Security -&gt; Open Anyway</strong>).</p>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">zsh (macOS checksum verification)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
+          </div>
+        </section>
+
+        <section id="build-from-source" class="doc-section">
+          <h2>Build From Source and Headless Bridge Mode</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>If you prefer compiling from source code instead of running prebuilt binaries, you need Rust 1.85+ and Node.js 22+. On Ubuntu or Debian, install the WebKitGTK development headers first; macOS uses Xcode Command Line Tools, and Windows uses MSVC C++ Build Tools plus WebView2.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>Build <code>desktop/dist</code> before invoking Cargo because <code>desktop/vite.config.ts</code> sets <code>emptyOutDir: false</code> so Vite does not wipe embedded assets while Cargo builds <code>anonmail-desktop</code>. You can also inspect the desktop frontend in any standard browser via <code>--headless-bridge</code>, which enforces <code>anonmail_airlock::ensure_loopback</code> and forwards <code>POST /api/rpc</code> to the exact <code>DesktopController</code> used by Tauri IPC.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Linux prereqs, source launch, and headless bridge)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code># Ubuntu 22.04 / 24.04 / Debian WebKitGTK prerequisites
+sudo apt-get update && sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+  librsvg2-dev libxdo-dev libssl-dev patchelf build-essential
+
+# Build frontend and launch native Tauri v2 desktop app
+npm --prefix desktop install && npm --prefix desktop run build
+cargo run -p anonmail-desktop
+
+# Optional: inspect through a local browser via loopback headless bridge
+cargo build -p anonmail-desktop
+./target/debug/anonmail-desktop --headless-bridge 127.0.0.1:4173 --dist-dir desktop/dist</code></pre>
+          </div>
+        </section>
+
+        <section id="vault-onboarding" class="doc-section">
+          <h2>Step 1: Vault Creation and Outer Decoy vs Inner Real Switching</h2>
+          <p>When you first open AnonMail, the dual-partition onboarding gate asks whether you want to create a new fixed-size vault or open an existing vault file on disk.</p>
+          <ol>
+            <li>Choose a vault file location such as <code>/home/alice/.anonmail/primary.vault</code> (default size <code>8 MiB + 64 B</code>).</li>
+            <li>Enter two distinct passphrases: an <strong>Outer decoy passphrase</strong> (used for ordinary benign mail if inspected under coercion) and an <strong>Inner real passphrase</strong> (used for sensitive mail). AnonMail rejects identical passphrases.</li>
+            <li>Keep the fast-KDF evaluation checkbox unchecked for real vaults so Argon2id uses full production cost (<code>65536 KiB</code>, 3 iterations). Only enable fast-KDF for automated testing.</li>
+            <li>After opening a partition, use <strong>Lock / Switch Partition</strong> in the top bar at any time to clear keys from memory and switch cleanly between the Outer decoy inbox and the Inner real inbox without restarting the app.</li>
+          </ol>
+
+          <figure class="shot-figure">
+            <img src="assets/screenshots/01-vault-onboarding.png" alt="AnonMail dual-partition vault onboarding gate in Obsidian dark theme with vault file path set to /home/alice/.anonmail/primary.vault" width="1440" height="900" loading="lazy">
+            <figcaption>Vault onboarding screen showing Create New Deniable Vault (outer decoy and inner real passphrases) alongside Unlock Existing Vault.</figcaption>
+          </figure>
+        </section>
+
+        <section id="mail-triage-and-themes" class="doc-section">
+          <h2>Step 2: Mail Triage, Folders, Labels, Density, and Themes</h2>
+          <p>Once open, the desktop workspace organizes mail left to right into three calm panes: a collapsible folder and label rail, a searchable message list, and a full reading workspace.</p>
+          <ul>
+            <li>The left rail separates <code>Inbox</code>, <code>Drafts</code>, <code>Sent</code>, <code>Starred</code>, <code>Burn-on-read</code>, <code>Archive</code>, and <code>Trash</code>, plus custom labels stored strictly inside your encrypted vault index.</li>
+            <li>Press <kbd>/</kbd> to focus message search, narrow results with filter chips (<code>All</code>, <code>Unread</code>, <code>Attachments</code>, <code>Burn-on-read</code>), and toggle between <code>Comfortable</code> and <code>Compact</code> row density or Column vs Row split views.</li>
+            <li>Toggle between <strong>Obsidian</strong> (dark default) and <strong>Archival Paper</strong> (high-contrast daylight light theme) using the header theme button or by pressing <kbd>t</kbd>.</li>
+          </ul>
+
+          <figure class="shot-figure">
+            <img src="assets/screenshots/03-inbox-reader-light.png" alt="AnonMail desktop 3-pane Inbox and Message Reader switched to Archival Paper light theme with expanded cryptographic details" width="1440" height="900" loading="lazy">
+            <figcaption>Archival Paper light mode displaying three-pane Inbox triage and the expanded cryptographic inspection drawer verifying epoch number and symmetric dv_mac status.</figcaption>
+          </figure>
+        </section>
+
+        <section id="compose-and-exif" class="doc-section">
+          <h2>Step 3: Floating Compose and Local EXIF Scrubbing</h2>
+          <p>Click <strong>New message</strong> or press <kbd>c</kbd> to open the docked compose window in the bottom-right corner without losing your place in the Inbox.</p>
+          <ol>
+            <li>Enter a contact petname (such as <code>bob</code>) or paste a full Clearnet Email URL (such as <code>https://mail.example.org/u/alice</code> or <code>alice@mail.example.org</code>).</li>
+            <li>Save work-in-progress safely to <code>Drafts</code>; overwriting or discarding a draft shreds its old vault blocks.</li>
+            <li>Attach a JPEG or PNG file to trigger <code>scrub_attachment_preview</code> immediately on your machine. The compose dock displays how many bytes of EXIF, GPS, XMP, ICC, or PNG text/timestamp chunks were removed before the attachment ever queues for transmission.</li>
+            <li>Optionally toggle <strong>Burn-on-read</strong> so the recipient's client marks the message for automatic CSPRNG block shredding upon viewing.</li>
+            <li>Press <kbd>Cmd/Ctrl+Enter</kbd> to queue encrypted <code>4096 B</code> PURB chunks for steady epoch delivery.</li>
+          </ol>
+
+          <figure class="shot-figure">
+            <img src="assets/screenshots/02-inbox-compose-dark.png" alt="AnonMail desktop 3-pane workspace in Obsidian dark theme with Inbox, Message Reader, and Floating Compose showing EXIF-stripped evidence.jpg" width="1440" height="900" loading="lazy">
+            <figcaption>Docked Floating Compose window showing automatic local JPEG EXIF metadata removal on evidence.jpg before epoch queuing.</figcaption>
+          </figure>
+        </section>
+
+        <section id="burn-on-read-gate" class="doc-section">
+          <h2>Step 4: Reading Messages and the Burn-on-Read Gate</h2>
+          <p>Normal messages open immediately in the right reading pane with inline PNG/JPEG attachment preview and download controls, plus reply, forward, archive, trash, and manual shred buttons.</p>
+          <p>When a sender enables the <code>burn_after_read</code> flag (PURB flag bit <code>0x01</code>), selecting that message in the list stops at an explicit privacy gate rather than exposing the body automatically. Click <strong>Decrypt and Shred Vault Blocks</strong> when you are in a private location and ready to view the contents once. AnonMail renders the plaintext in memory and overwrites every assigned <code>4096 B</code> vault block on disk with fresh OS CSPRNG bytes followed by <code>sync_all()</code>.</p>
+        </section>
+
+        <section id="contacts-and-beacons" class="doc-section">
+          <h2>Step 5: Contacts, One-Time Invites, and Clearnet Beacons</h2>
+          <p>Open the <strong>Contacts &amp; Beacons</strong> view from the navigation rail to pair with other users using either private out-of-band invites or public self-hosted Clearnet URLs.</p>
+          <ul>
+            <li>Inspect your post-quantum fingerprint and copy your reusable Clearnet Email URL and email alias when running a hosted gateway.</li>
+            <li>Generate a single-use <code>nmep1:</code> post-quantum invite URI for a named petname and share it over Signal, in person, or via QR code.</li>
+            <li>Accept someone else's <code>nmep1:</code> URI or Clearnet URL (<code>https://.../u/handle</code>) to trigger an automatic 1-RTT <code>X25519 + ML-KEM-768</code> oblivious introduction on the next epoch tick.</li>
+          </ul>
+
+          <figure class="shot-figure">
+            <img src="assets/screenshots/04-contacts-beacons.png" alt="AnonMail Contacts and Beacons view displaying post-quantum fingerprint, Clearnet Beacon URLs, one-time nmep1 invite generation, and contact acceptance" width="1440" height="900" loading="lazy">
+            <figcaption>Contacts and Beacons workspace showing post-quantum fingerprint, Clearnet Email URL, one-time nmep1 invite generation, and contact acceptance.</figcaption>
+          </figure>
+        </section>
+
+        <section id="network-and-loopback-drop" class="doc-section">
+          <h2>Step 6: Network Heartbeat, Loopback Test Drop, and Airlock</h2>
+          <p>Switch to the <strong>Network &amp; Airlock</strong> screen to verify live daemon health without touching a terminal.</p>
+          <ul>
+            <li>The <strong>Epoch Heartbeat</strong> panel polls live local RPC values (<code>epoch_now</code>, <code>last_sealed_epoch</code>, <code>real_ticks</code>, <code>chaff_ticks</code>, and <code>queued_outbound_chunks</code>) so you can watch steady chaff ticks moving even when idle.</li>
+            <li>Click <strong>Send Loopback NMEP/1 Test Drop</strong> to run a real end-to-end VDPF blind write, <code>verify_cs</code> seal, and 2-server XOR-PIR delivery locally and confirm your inbox receives it cleanly.</li>
+            <li>Inspect active Quorum Pairs, Clearnet Gateway configuration, and the strictly local <code>127.0.0.1</code> SMTP and IMAP airlock ports for external mail clients.</li>
+          </ul>
+
+          <figure class="shot-figure">
+            <img src="assets/screenshots/05-network-airlock.png" alt="AnonMail Network and Airlock view showing live Epoch Heartbeat metrics, active quorum pairs, loopback test drop form, Clearnet Gateway setup, and 127.0.0.1 SMTP/IMAP bindings" width="1440" height="900" loading="lazy">
+            <figcaption>Network and Airlock panel displaying real Epoch Heartbeat telemetry, active quorum pairs, loopback NMEP/1 test drop, and localhost SMTP/IMAP airlock status.</figcaption>
+          </figure>
+        </section>
+
+        <section id="deniability-proof-ui" class="doc-section">
+          <h2>Step 7: Run the Local Authorship Deniability Proof</h2>
+          <p>Open <strong>Settings &amp; Security</strong> and click <strong>Run Authorship Deniability Proof</strong>. The local Rust engine creates an ephemeral bilateral <code>X25519 + ML-KEM-768</code> session, seals one genuine sender PURB, then runs <code>forge_incoming_purb_as_recipient</code> to construct a second arbitrary message using only the recipient's keys.</p>
+          <p>A green <strong>PASS</strong> verdict confirms that both ciphertexts pass <code>XChaCha20-Poly1305</code> decryption and symmetric <code>dv_mac</code> verification identically, demonstrating concretely why received NMEP/1 mail cannot prove authorship to a third party.</p>
+
+          <figure class="shot-figure">
+            <img src="assets/screenshots/06-deniability-proof.png" alt="AnonMail Settings and Security view showing a green PASS verdict after running the local Authorship Deniability Proof" width="1440" height="900" loading="lazy">
+            <figcaption>Settings and Security view confirming PASS on the local designated-verifier Authorship Deniability Proof.</figcaption>
+          </figure>
+        </section>
+
+        <section id="desktop-shortcuts" class="doc-section">
+          <h2>Desktop Keyboard Shortcuts</h2>
+          <p>Standard <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> navigation moves across all controls in visual order. Single-key shortcuts automatically pause while typing inside text inputs or message bodies, while <kbd>Cmd/Ctrl+Enter</kbd> and <kbd>Esc</kbd> stay active inside compose and modal dialogs.</p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Shortcut</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><kbd>c</kbd></td>
+                  <td>Open the docked floating compose window (New message)</td>
+                </tr>
+                <tr>
+                  <td><kbd>/</kbd></td>
+                  <td>Focus the message list search box</td>
+                </tr>
+                <tr>
+                  <td><kbd>j</kbd> / <kbd>k</kbd></td>
+                  <td>Move selection down or up through the message list</td>
+                </tr>
+                <tr>
+                  <td><kbd>Enter</kbd></td>
+                  <td>Open the selected message (showing the burn-on-read gate when flagged)</td>
+                </tr>
+                <tr>
+                  <td><kbd>Esc</kbd></td>
+                  <td>Close the open modal, mobile navigation drawer, or active compose dock</td>
+                </tr>
+                <tr>
+                  <td><kbd>Cmd/Ctrl+Enter</kbd></td>
+                  <td>Queue encrypted send from the active compose window</td>
+                </tr>
+                <tr>
+                  <td><kbd>t</kbd></td>
+                  <td>Toggle live between Obsidian dark and Archival Paper light themes</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <nav class="page-pager" aria-label="Chapter pagination">
+          <a class="pager-link" href="concepts.html">
+            <span class="pager-dir">Previous chapter</span>
+            <span class="pager-title">2. Core Concepts</span>
+          </a>
+          <a class="pager-link" href="clearnet-hosting.html">
+            <span class="pager-dir">Next chapter</span>
+            <span class="pager-title">4. Clearnet Hosting</span>
+          </a>
+        </nav>
+      </article>
+    </main>
+
+    <aside class="toc-rail" aria-label="On this page">
+      <div class="toc-sticky">
+        <p class="toc-heading">On this page</p>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#install-desktop">Download and install</a></li>
+          <li><a class="toc-link" href="#build-from-source">Build &amp; headless bridge</a></li>
+          <li><a class="toc-link" href="#vault-onboarding">1. Vault creation</a></li>
+          <li><a class="toc-link" href="#mail-triage-and-themes">2. Triage &amp; themes</a></li>
+          <li><a class="toc-link" href="#compose-and-exif">3. Compose &amp; EXIF</a></li>
+          <li><a class="toc-link" href="#burn-on-read-gate">4. Burn-on-read gate</a></li>
+          <li><a class="toc-link" href="#contacts-and-beacons">5. Contacts &amp; beacons</a></li>
+          <li><a class="toc-link" href="#network-and-loopback-drop">6. Heartbeat &amp; test drop</a></li>
+          <li><a class="toc-link" href="#deniability-proof-ui">7. Deniability proof</a></li>
+          <li><a class="toc-link" href="#desktop-shortcuts">Keyboard shortcuts</a></li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.1.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
+        <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Whitepaper PDF</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md">SECURITY.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="docs-search-dialog" class="search-dialog" aria-labelledby="docs-search-title">
+    <div class="search-dialog-inner">
+      <div class="search-dialog-head">
+        <h2 id="docs-search-title" class="search-dialog-title">Search documentation</h2>
+        <button type="button" id="search-close-btn" class="dialog-close">Close</button>
+      </div>
+      <div class="search-form-row">
+        <label class="search-input-label" for="docs-search-input">Search AnonMail documentation</label>
+        <input id="docs-search-input" class="search-input" type="search" autocomplete="off" placeholder="Try VDPF, Clearnet URL, Thunderbird, or ulimit -l">
+      </div>
+      <div class="search-results-wrap">
+        <p id="docs-search-status" class="search-status" aria-live="polite"></p>
+        <div id="docs-search-results"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="assets/search-index.js" defer></script>
+  <script src="assets/docs.js" defer></script>
+</body>
+</html>

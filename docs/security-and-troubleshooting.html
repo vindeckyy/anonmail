@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-lens="complete">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security Boundaries and Troubleshooting | AnonMail Documentation</title>
+  <meta name="description" content="Interactive threat scenario selector covering relay subpoenas, ISP wiretaps, border searches, slab poisoning, quorum collusion, and kernel malware, plus troubleshooting for ulimit -l, Gatekeeper, SmartScreen, attachments, 32-epoch retention, and APFS/ZFS/SSD FTL caveats.">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="docs-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="header-brand-group">
+          <button type="button" id="mobile-menu-btn" class="header-btn menu-toggle" aria-expanded="false" aria-controls="chapter-drawer">Menu</button>
+          <a class="brand-link" href="index.html">
+            <span class="brand-mark" aria-hidden="true">AM</span>
+            <span>AnonMail<span class="hide-xs"> Docs</span></span>
+          </a>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="search-open-btn" class="header-btn" aria-label="Search docs">
+            <span>Search<span class="hide-xs"> docs</span></span>
+            <kbd class="hide-xs" aria-hidden="true">/</kbd>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="header-btn" aria-pressed="false">Light theme</button>
+        </div>
+      </div>
+      <div class="lens-bar" role="group" aria-label="Reading lens filter">
+        <span class="lens-label">Reading lens</span>
+        <div class="lens-group">
+          <button type="button" class="lens-btn" data-lens-choice="complete" aria-pressed="true">Complete Guide</button>
+          <button type="button" class="lens-btn" data-lens-choice="plain" aria-pressed="false">Plain-English Focus</button>
+          <button type="button" class="lens-btn" data-lens-choice="tech" aria-pressed="false">Technical &amp; CLI Focus</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside id="chapter-drawer" class="chapter-drawer" aria-label="Documentation chapters">
+      <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+      <div class="drawer-panel">
+        <div class="drawer-head">
+          <span class="drawer-title">Chapters</span>
+          <button type="button" id="drawer-close-btn" class="header-btn">Close</button>
+        </div>
+        <nav aria-label="Documentation navigation">
+          <ul class="chapter-list">
+            <li><a class="chapter-link" href="index.html">1. Start Here</a></li>
+            <li><a class="chapter-link" href="concepts.html">2. Core Concepts</a></li>
+            <li><a class="chapter-link" href="desktop-guide.html">3. Desktop App Manual</a></li>
+            <li><a class="chapter-link" href="clearnet-hosting.html">4. Clearnet Hosting</a></li>
+            <li><a class="chapter-link" href="cli-and-airlock.html">5. CLI &amp; Local Airlock</a></li>
+            <li><a class="chapter-link" href="protocol-architecture.html">6. Protocol &amp; Architecture</a></li>
+            <li><a class="chapter-link" href="security-and-troubleshooting.html" aria-current="page">7. Security &amp; Troubleshooting</a></li>
+          </ul>
+        </nav>
+        <div class="sidebar-meta">
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
+          <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="doc-main" tabindex="-1">
+      <article class="doc-article">
+        <h1>Security Boundaries and Troubleshooting</h1>
+        <p class="lead">Honest engineering boundaries matter as much as cryptographic proofs. Use the interactive scenario selector below to inspect what NMEP/1 protects and what stays exposed under six real-world threat models, followed by practical fixes for common operational questions.</p>
+
+        <details class="inline-toc">
+          <summary>On this page</summary>
+          <ul class="inline-toc-list">
+            <li><a href="#threat-scenario-selector">Interactive threat scenario selector</a></li>
+            <li><a href="#audit-and-disclosure">Audit status and disclosure</a></li>
+            <li><a href="#troubleshoot-mlock">Fixing ulimit -l and RLIMIT_MEMLOCK</a></li>
+            <li><a href="#troubleshoot-gatekeeper-smartscreen">Gatekeeper and SmartScreen warnings</a></li>
+            <li><a href="#troubleshoot-attachments">Multi-chunk attachments and timing</a></li>
+            <li><a href="#troubleshoot-offline-window">32-epoch offline retention window</a></li>
+            <li><a href="#troubleshoot-cow-ssd">APFS, ZFS, Btrfs, and SSD FTL caveats</a></li>
+            <li><a href="#troubleshoot-loopback-ctl">Loopback bind and control file errors</a></li>
+          </ul>
+        </details>
+
+        <section id="threat-scenario-selector" class="doc-section">
+          <h2>Interactive Threat Scenario Selector</h2>
+          <p>Select any threat model below to inspect what AnonMail protects, what remains exposed, and how to harden your deployment.</p>
+
+          <div id="threat-selector" class="threat-panel">
+            <div class="threat-tabs" role="tablist" aria-label="Threat scenarios">
+              <button type="button" role="tab" class="threat-btn" data-scenario="subpoena" aria-selected="true">1. Relay Subpoena</button>
+              <button type="button" role="tab" class="threat-btn" data-scenario="wiretap" aria-selected="false">2. ISP Wiretap</button>
+              <button type="button" role="tab" class="threat-btn" data-scenario="border" aria-selected="false">3. Border Laptop Search</button>
+              <button type="button" role="tab" class="threat-btn" data-scenario="poisoner" aria-selected="false">4. Byzantine Slab Poisoner</button>
+              <button type="button" role="tab" class="threat-btn" data-scenario="collusion" aria-selected="false">5. Active 2-of-2 Collusion</button>
+              <button type="button" role="tab" class="threat-btn" data-scenario="malware" aria-selected="false">6. Workstation Kernel Malware</button>
+            </div>
+            <div id="threat-detail-panel" class="threat-detail" role="tabpanel" aria-live="polite">
+              <p>Select a threat scenario above to inspect protected guarantees and residual risks.</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="audit-and-disclosure" class="doc-section">
+          <h2>Audit Status and Vulnerability Reporting</h2>
+          <div class="callout callout-warn">
+            <div class="callout-title">Reference Implementation Notice (v0.1.0)</div>
+            <p>AnonMail uses peer-reviewed cryptographic primitives (<code>BLAKE3</code>, <code>XChaCha20-Poly1305</code>, <code>X25519</code>, NIST FIPS 203 <code>ML-KEM-768</code>, and <code>Argon2id</code>), yet release <code>v0.1.0</code> has not undergone an independent third-party security audit. Review <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md"><code>SPEC.md</code></a> and <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md"><code>SECURITY.md</code></a> before relying on it in high-risk operational settings.</p>
+          </div>
+          <p>Report security issues privately via <a href="https://github.com/vindeckyy/anonmail/security/advisories/new">GitHub Security Advisories</a> instead of opening public issues. Include affected crate names, reproduction steps, and suggested fixes where available.</p>
+        </section>
+
+        <section id="troubleshoot-mlock" class="doc-section">
+          <h2>Troubleshooting: <code>ulimit -l</code> and <code>RLIMIT_MEMLOCK</code></h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>Relay servers keep volatile mail slabs locked inside physical RAM so Linux or macOS never copies them to a disk swap file. By default, many Linux VPS images cap locked memory per process at just 64 KB or 8 MB, while a default AnonMail relay needs 128 MB (32 retained epochs x 4 MB each). If your limit is too low, <code>mlock</code> falls back to unlocked memory that could touch swap.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p><code>LockedEpochSlab::try_lock_memory</code> calls <code>libc::mlock</code> (and <code>madvise(MADV_DONTDUMP)</code> on Linux). Raise <code>RLIMIT_MEMLOCK</code> to at least <code>256 MiB</code> for <code>d = 10</code> (or <code>768 MiB</code> for <code>d = 12</code>) via systemd <code>LimitMEMLOCK</code> or <code>/etc/security/limits.conf</code>.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Inspect current limit and configure systemd LimitMEMLOCK)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code># Check current locked memory limit in KiB (needs >= 131072 KiB for d=10, 32 epochs)
+ulimit -l
+
+# In /etc/systemd/system/anonmail-quorum.service under [Service]:
+# LimitMEMLOCK=256M
+#
+# Or in /etc/security/limits.conf for user "anonmail":
+# anonmail soft memlock 262144
+# anonmail hard memlock 262144</code></pre>
+          </div>
+        </section>
+
+        <section id="troubleshoot-gatekeeper-smartscreen" class="doc-section">
+          <h2>Troubleshooting: macOS Gatekeeper and Windows SmartScreen</h2>
+          <p>Release <code>v0.1.0</code> desktop packages are built automatically via GitHub Actions without paid commercial code-signing certificates. Always verify the SHA-256 hash against <code>SHA256SUMS.txt</code> from the GitHub Release before approving an OS warning:</p>
+          <ul>
+            <li>On macOS, open Finder, right-click <code>AnonMail.app</code> inside <code>/Applications</code>, and choose <strong>Open</strong> (or open <strong>System Settings -&gt; Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>). If you verified the exact checksum and macOS still flags quarantine, run <code>xattr -dr com.apple.quarantine /Applications/AnonMail.app</code>.</li>
+            <li>On Windows, verify the file hash via <code>Get-FileHash</code>, then click <strong>More info</strong> followed by <strong>Run anyway</strong> on the SmartScreen prompt. Ensure Microsoft Edge WebView2 Runtime is installed (included by default on Windows 10 and Windows 11).</li>
+          </ul>
+        </section>
+
+        <section id="troubleshoot-attachments" class="doc-section">
+          <h2>Troubleshooting: Multi-Chunk Attachments and Delivery Speed</h2>
+          <p>Why does sending a 100 KB photo take longer than sending a short text email? To prevent wire observers from guessing message sizes, NMEP/1 splits every outgoing message into fixed <code>4096 B</code> PURB chunks (carrying up to <code>3936 B</code> of payload each, capped at <code>MAX_CHUNKS_PER_MSG = 1024</code> chunks or <code>~3.84 MiB</code> total; the local SMTP airlock advertises <code>SIZE 4194304</code>) and transmits exactly one chunk per epoch tick.</p>
+          <p>At the default <code>30 s</code> epoch cadence:</p>
+          <ul>
+            <li>A short text email fits inside 1 chunk and arrives in 1 epoch cycle (about 30 seconds).</li>
+            <li>A <code>100 KB</code> scrubbed JPEG splits into <code>26</code> chunks and completes delivery in <code>26</code> epochs (roughly 13 minutes) while maintaining completely flat <code>1.52 KB/s</code> wire traffic.</li>
+            <li>If a chunk is missing or altered in transit, <code>ChunkAssembler</code> rejects reassembly deterministically because the <code>BLAKE3</code> <code>merkle_root</code> header does not match.</li>
+          </ul>
+        </section>
+
+        <section id="troubleshoot-offline-window" class="doc-section">
+          <h2>Troubleshooting: The 32-Epoch Offline Retention Window</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>Because Quorum Peers never save email to disk, they only hold recent epochs in RAM before permanently erasing them. With the default 32-epoch retention and 30-second ticks, slabs live for <strong>16 minutes</strong> (<code>32 x 30 s = 960 s</code>). If your laptop is asleep for two hours while someone mails you, those volatile slabs expire before your laptop wakes up.</p>
+                <p>For reliable everyday inbox delivery, run your receiving <code>anonmail host</code> or <code>anonmail daemon</code> continuously on an always-on machine (a Raspberry Pi, home mini-PC, or VPS) and read mail from your laptop via SSH + <code>anonmail tui</code> or local tunnel, or coordinate a longer <code>--epoch-ms</code> and <code>--retention</code> across your private Quorum Pair.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>Both volatile relay memory (<code>DEFAULT_RETENTION_EPOCHS = 32</code> in <code>anonmail quorum-node --retention</code>) and forward-secret ratchet lookahead (<code>MAX_SKIP_EPOCHS = 32</code> in <code>BilateralRatchet</code>) bound key and slab history to protect past epochs after compromise. Raising <code>--epoch-ms 60000</code> doubles the 32-epoch window to 32 minutes while halving constant-rate bandwidth to <code>0.76 KB/s</code>.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="troubleshoot-cow-ssd" class="doc-section">
+          <h2>Troubleshooting: APFS, ZFS, Btrfs, and SSD FTL Physical Caveats</h2>
+          <p>When you burn a message or view a <code>burn_after_read</code> email, AnonMail overwrites the message's <code>4096 B</code> vault blocks in place with OS CSPRNG bytes and calls <code>sync_all()</code>. On modern hardware and filesystems, software-level overwrites face three physical storage limits documented candidly in the whitepaper:</p>
+          <ul>
+            <li>Copy-on-write (CoW) filesystems such as macOS APFS (especially local Time Machine snapshots), ZFS snapshots, and Btrfs allocate fresh disk extents on write and can retain older copies of the vault file until snapshots are pruned.</li>
+            <li>Solid-state drives (SSDs) use Flash Translation Layer (FTL) wear-leveling that remaps logical block writes onto different physical flash pages, leaving unreferenced blocks in spare over-provisioned space until TRIM/garbage collection runs.</li>
+            <li>Multi-snapshot differential forensics: if an adversary images your vault file twice (before and after Inner partition use) and sees block offsets changing in the second half of the file while Outer mail did not change, that diff hints that the Inner partition was written.</li>
+          </ul>
+          <p>To reduce physical leakage, pair AnonMail with full-disk encryption, disable automated cloud sync and local filesystem snapshots on the folder holding your <code>.vault</code> file, and store high-sensitivity vaults on dedicated non-CoW or ephemeral RAM-backed media where practical.</p>
+        </section>
+
+        <section id="troubleshoot-loopback-ctl" class="doc-section">
+          <h2>Troubleshooting: Loopback Bind Rejections and Control Files</h2>
+          <ul>
+            <li>If startup fails with <code>refusing non-loopback bind address</code>, change <code>--smtp</code>, <code>--imap</code>, or <code>--headless-bridge</code> to a loopback interface (<code>127.0.0.1</code> or <code>[::1]</code>). Airlock ports intentionally reject <code>0.0.0.0</code> or LAN IPs so plaintext local mail cannot traverse a network.</li>
+            <li>If CLI subcommands report that the daemon socket is unreachable, confirm your <code>anonmail host</code> or <code>anonmail daemon</code> process is still running, check that you passed the exact same <code>--control-file</code> path used at launch, and verify status with <code>anonmail status --control-file ~/.anonmail/alice.ctl</code>.</li>
+            <li>If <code>anonmail init</code> refuses to initialize with <code>outer and inner passphrases must differ</code>, provide two completely distinct strings for <code>--outer-pass</code> and <code>--inner-pass</code>.</li>
+          </ul>
+        </section>
+
+        <nav class="page-pager" aria-label="Chapter pagination">
+          <a class="pager-link" href="protocol-architecture.html">
+            <span class="pager-dir">Previous chapter</span>
+            <span class="pager-title">6. Protocol &amp; Architecture</span>
+          </a>
+          <a class="pager-link" href="index.html">
+            <span class="pager-dir">Return to start</span>
+            <span class="pager-title">1. Start Here</span>
+          </a>
+        </nav>
+      </article>
+    </main>
+
+    <aside class="toc-rail" aria-label="On this page">
+      <div class="toc-sticky">
+        <p class="toc-heading">On this page</p>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#threat-scenario-selector">Threat scenario selector</a></li>
+          <li><a class="toc-link" href="#audit-and-disclosure">Audit &amp; disclosure</a></li>
+          <li><a class="toc-link" href="#troubleshoot-mlock">ulimit -l / mlock</a></li>
+          <li><a class="toc-link" href="#troubleshoot-gatekeeper-smartscreen">Gatekeeper / SmartScreen</a></li>
+          <li><a class="toc-link" href="#troubleshoot-attachments">Multi-chunk attachments</a></li>
+          <li><a class="toc-link" href="#troubleshoot-offline-window">32-epoch offline window</a></li>
+          <li><a class="toc-link" href="#troubleshoot-cow-ssd">APFS / ZFS / SSD FTL</a></li>
+          <li><a class="toc-link" href="#troubleshoot-loopback-ctl">Loopback &amp; control file</a></li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.1.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
+        <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Whitepaper PDF</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md">SECURITY.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="docs-search-dialog" class="search-dialog" aria-labelledby="docs-search-title">
+    <div class="search-dialog-inner">
+      <div class="search-dialog-head">
+        <h2 id="docs-search-title" class="search-dialog-title">Search documentation</h2>
+        <button type="button" id="search-close-btn" class="dialog-close">Close</button>
+      </div>
+      <div class="search-form-row">
+        <label class="search-input-label" for="docs-search-input">Search AnonMail documentation</label>
+        <input id="docs-search-input" class="search-input" type="search" autocomplete="off" placeholder="Try VDPF, Clearnet URL, Thunderbird, or ulimit -l">
+      </div>
+      <div class="search-results-wrap">
+        <p id="docs-search-status" class="search-status" aria-live="polite"></p>
+        <div id="docs-search-results"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="assets/search-index.js" defer></script>
+  <script src="assets/docs.js" defer></script>
+</body>
+</html>

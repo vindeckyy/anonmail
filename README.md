@@ -5,6 +5,7 @@
 <p align="center">
   <a href="https://github.com/vindeckyy/anonmail/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/vindeckyy/anonmail/ci.yml?branch=main&style=flat-square&label=CI&color=D49B35&labelColor=0F1215" alt="GitHub Actions CI status" width="86" height="20"></a>
   <a href="https://github.com/vindeckyy/anonmail/releases/latest"><img src="https://img.shields.io/github/v/release/vindeckyy/anonmail?style=flat-square&label=Release&color=D49B35&labelColor=0F1215" alt="Latest GitHub Release" width="108" height="20"></a>
+  <a href="https://vindeckyy.github.io/anonmail/"><img src="https://img.shields.io/badge/Docs-GitHub%20Pages-D49B35?style=flat-square&labelColor=0F1215" alt="AnonMail Documentation Website" width="122" height="20"></a>
   <a href="SPEC.md"><img src="https://img.shields.io/badge/Protocol-NMEP%2F1-D49B35?style=flat-square&labelColor=0F1215" alt="NMEP/1 Protocol Specification" width="120" height="20"></a>
   <a href="paper/nmep-paper.pdf"><img src="https://img.shields.io/badge/Paper-NMEP%2F1%20PDF-D49B35?style=flat-square&label=Paper&color=D49B35&labelColor=0F1215" alt="NMEP/1 Technical Whitepaper PDF" width="120" height="20"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-ECEFF4?style=flat-square&labelColor=0F1215" alt="MIT or Apache 2.0 License" width="186" height="20"></a>
@@ -16,9 +17,9 @@
 
 Instead of storing accounts or encrypted blobs in persistent mail queues, NMEP/1 replaces delivery with fixed-size epochs: daemons submit 4096-byte encrypted slots or zero-vector chaff on a steady schedule using Verifiable Distributed Point Functions (VDPF), read their own rendezvous slots via information-theoretic 2-server XOR Private Information Retrieval (XOR-PIR), and commit received messages into a headerless dual-passphrase vault.
 
-Read the 22-page formal technical whitepaper in [paper/nmep-paper.pdf](paper/nmep-paper.pdf) ([LaTeX source](paper/nmep-paper.tex)), the normative wire specification in [SPEC.md](SPEC.md), the interface and contrast specification in [DESIGN.md](DESIGN.md), and the threat model in [SECURITY.md](SECURITY.md).
+Browse the plain-English and technical [Documentation Website](https://vindeckyy.github.io/anonmail/), or read the 22-page formal technical whitepaper in [paper/nmep-paper.pdf](paper/nmep-paper.pdf) ([LaTeX source](paper/nmep-paper.tex)), the normative wire specification in [SPEC.md](SPEC.md), the interface and contrast specification in [DESIGN.md](DESIGN.md), and the threat model in [SECURITY.md](SECURITY.md).
 
-[Who Is This For?](#who-is-this-for) | [Desktop App Preview and Downloads](#desktop-app-preview-and-downloads) | [Technical Whitepaper](#technical-whitepaper-null-mailbox-epoch-protocol-nmep1) | [How NMEP/1 Works](#how-nmep1-works) | [Quick Start](#quick-start) | [CLI and TUI Reference](#cli-and-tui-reference)
+[Documentation Website](https://vindeckyy.github.io/anonmail/) | [Who Is This For?](#who-is-this-for) | [Desktop App Preview and Downloads](#desktop-app-preview-and-downloads) | [Technical Whitepaper](#technical-whitepaper-null-mailbox-epoch-protocol-nmep1) | [How NMEP/1 Works](#how-nmep1-works) | [Quick Start](#quick-start) | [CLI and TUI Reference](#cli-and-tui-reference)
 
 ## Who Is This For?
 
@@ -31,6 +32,8 @@ Standard encrypted webmail and PGP overlays protect message bodies while leaving
 | Legal, medical, and human-rights researchers | Protecting sensitive correspondence across border crossings or compelled device inspections | Fixed-size CSPRNG-initialized `DeniableVault` (`Outer` decoy vs `Inner` real `Argon2id` partitions) and `burn_after_read` block overwriting |
 | Privacy-conscious desktop and terminal mail users | Triaging folders, labels, search, and attachments without cloud webmail telemetry | Native Tauri v2 + React 19 desktop app (Linux, Windows, macOS), Ratatui terminal UI (`anonmail tui`), or a `127.0.0.1` SMTP/IMAP metadata airlock for Thunderbird, Neomutt, and aerc |
 | Applied cryptographers, protocol engineers, and students | Studying multi-server metadata-hiding primitives with runnable code rather than toy pseudocode | Tested-primitive Rust workspace (`BLAKE3` BGI16 VDPF + Eurocrypt 2022 `verify_cs`, branchless 2-server XOR-PIR, `X25519 + ML-KEM-768`, `4096 B` PURBs), reproducible `paper_bench.rs` suite, and 22-page LaTeX whitepaper |
+
+For plain-English analogies, an interactive 4-step NMEP/1 protocol simulator, and step-by-step hosting manuals, open the [Documentation Website](https://vindeckyy.github.io/anonmail/).
 
 ### When to Use a Different Tool
 
@@ -156,9 +159,9 @@ flowchart TB
   S["Sender Local Daemon / Web Drop"]
   subgraph Q["Quorum Pair (mlock RAM Slabs)"]
     direction LR
-    P0["Quorum Peer 0<br/>VDPF Share k0 + PIR Batch R0"]
-    P1["Quorum Peer 1<br/>VDPF Share k1 + PIR Batch R1"]
-    P0 <-->|"Mutual (pi, cw) Seal +<br/>CSPRNG Empty Fill"| P1
+    P0["Quorum Peer 0: VDPF k0 + PIR R0"]
+    P1["Quorum Peer 1: VDPF k1 + PIR R1"]
+    P0 <-->|"Mutual (pi, cw) Seal + CSPRNG Fill"| P1
   end
   R["Recipient Local Daemon"]
   V["Dual-Passphrase Deniable Vault"]
@@ -171,7 +174,7 @@ flowchart TB
 During each epoch window, idle nodes transmit zero-vector VDPF shares serialized identically (`4608` bytes framed) to active 4096-byte PURB chunk transmissions. At `60%` through an epoch, Quorum Peer 0 and Quorum Peer 1 cross-check `verify_cs` digests to reject any multi-slot write corruption, fill unutilized zero slots with coordinated OS CSPRNG bytes so sealed RAM maintains uniform entropy (`> 7.95` bits/byte), and answer padded 2-server XOR-PIR queries on the next client tick.
 
 ```mermaid
-%%{init: {"flowchart": {"diagramPadding": 56, "nodeSpacing": 34, "rankSpacing": 34, "wrappingWidth": 280}}}%%
+%%{init: {"flowchart": {"diagramPadding": 56, "nodeSpacing": 48, "rankSpacing": 36, "wrappingWidth": 260}}}%%
 flowchart TB
   subgraph P1["1. Epoch E (10%): Constant-Rate VDPF Blind Write"]
     direction TB
@@ -184,14 +187,14 @@ flowchart TB
 
   subgraph P2["2. Epoch E (60%): Mutual Anti-Poisoning Seal"]
     direction LR
-    S0["Peer 0: Check (pi, cw)"] <-->|"SealExchange + CSPRNG Fill"| S1["Peer 1: Check (pi, cw)"]
+    S0["Quorum Peer 0: Check (pi, cw)"] <-->|"Mutual Seal + Chaff Fill"| S1["Quorum Peer 1: Check (pi, cw)"]
   end
 
   subgraph P3["3. Epoch E+1 (10%): Batched 4-Mask XOR-PIR Read"]
     direction TB
-    Q0["Peer 0: Eval Mask q0 [1024B]"]
-    Q1["Peer 1: Eval Mask q1 [1024B]"]
     CB["Recipient Daemon: R0 xor R1 = PURB"]
+    Q1["Quorum Peer 1: Eval Mask q1 [1024B]"]
+    Q0["Quorum Peer 0: Eval Mask q0 [1024B]"]
     Q0 -->|"PirBatchResponse(R0) [16896B]"| CB
     Q1 -->|"PirBatchResponse(R1) [16896B]"| CB
   end
@@ -222,9 +225,10 @@ For single-command local setup, `anonmail host` spawns an embedded Quorum Pair a
 | `anonmail-desktop` | Tauri v2 desktop binary, `DesktopController` RPC bridge, and `--headless-bridge` loopback HTTP server | [crates/anonmail-desktop](crates/anonmail-desktop) |
 | `desktop` | React 19 + TypeScript + Vite desktop mail client (`Obsidian` dark and `Archival Paper` light themes) | [desktop](desktop) |
 | `SPEC.md` | Normative `NMEP/1` wire format, constants, cryptography, and threat limits | [SPEC.md](SPEC.md) |
-| `DESIGN.md` | TUI, Clearnet Web Drop, and Desktop design rationale and verified WCAG AA contrast tables | [DESIGN.md](DESIGN.md) |
+| `DESIGN.md` | TUI, Clearnet Web Drop, Desktop, and Documentation Website design rationale and verified WCAG AA contrast tables | [DESIGN.md](DESIGN.md) |
 | `SECURITY.md` | Vulnerability reporting policy, primitive inventory, and explicit threat boundaries | [SECURITY.md](SECURITY.md) |
 | `paper/` | `22`-page `NMEP/1` technical whitepaper (`nmep-paper.tex`, compiled `nmep-paper.pdf`, `Makefile`) | [paper/nmep-paper.pdf](paper/nmep-paper.pdf) |
+| `docs/` | 7-page Obsidian/Archival Paper static documentation website ([Documentation Website](https://vindeckyy.github.io/anonmail/)) | [docs/index.html](docs/index.html) |
 
 ## Quick Start
 

@@ -184,9 +184,57 @@ Standard `Tab` and `Shift+Tab` traversal moves through all interactive controls 
 | README Element | One-Line Purpose Reason (R-09, R-31) |
 |---|---|
 | `Release` status badge (`R-09`, `R-31`) | Gives operators a direct status check and one-click path to prebuilt installers in the `#0F1215` and `#D49B35` Obsidian Slate palette with explicit `width` and `height="20"` attributes (`R-40`). |
+| `Docs` GitHub Pages badge (`R-09`, `R-31`) | Links readers straight from the repository header to the 7-page static documentation site (`https://vindeckyy.github.io/anonmail/`) in matching `#0F1215` and `#D49B35` Obsidian Slate styling with explicit `width="122"` and `height="20"` attributes (`R-40`). |
 | `Paper` whitepaper badge (`R-09`, `R-31`) | Links directly to `paper/nmep-paper.pdf` in matching `#0F1215` and `#D49B35` Obsidian Slate badge styling with explicit `width="120"` and `height="20"` attributes (`R-40`). |
 | Full-width hero shot (`02-inbox-compose-dark.png`) | Leads the README with the primary three-pane `Inbox`, `MessageReader`, and EXIF-scrubbing `FloatingCompose` dock in `Obsidian` dark mode so core triage and sanitization appear immediately (`R-31`, `R-40`). |
 | Whitepaper page-1 preview (`assets/paper-page1.png`) | Displays a clickable `760x984` (`R-40`) first-page thumbnail inside the README whitepaper section so readers inspect the title, abstract, and table of contents before opening the full `22`-page PDF (`R-09`, `R-31`). |
 | `2x2` comparison grid (`03`, `01`, `04`, `06`) | Pairs `Archival Paper` light mode, dual-partition vault onboarding, `Contacts & Beacons`, and the `Authorship Deniability Proof` `PASS` state at `700x438` (`R-40`) with concise captions (`R-09`) instead of verbose prose stacks. |
 | `Network & Airlock` architecture shot (`05-network-airlock.png`) | Placed inside the desktop client section to link Tauri v2 build setup directly to live `Epoch Heartbeat` telemetry, quorum pair status, and `127.0.0.1` SMTP/IMAP airlock bindings (`R-31`). |
+
+## Documentation Website (GitHub Pages Static Site)
+
+### Design Read
+
+Reading this as a self-contained static documentation manual serving both everyday mail operators and protocol engineers, in an archival utilitarian reading layout, dial `ENERGY 2 / RHYTHM 2 / MOTION 1`.
+
+`ENERGY 2` separates chapter navigation, prose reading, code recipes, and interactive protocol explanations with thin stepped borders instead of gradients or third-party assets. `RHYTHM 2` anchors a structured documentation shell broken intentionally by paired `In Plain English` and `Under the Hood` callouts, the interactive 4-step simulator, and the threat scenario matrix. `MOTION 1` limits movement to immediate focus outlines, button hover/active feedback, and drawer open/close transitions, all disabled under `@media (prefers-reduced-motion: reduce)`.
+
+### Verified WCAG AA Palette Contrast (`docs/assets/styles.css`)
+
+All foreground, accent, status, and control-border pairings across both `Obsidian Slate` (dark default) and `Archival Paper` (light mode persisted via `localStorage`) were verified using `antislop-human/contrast-check.py` (normal text `>= 4.5:1`, non-text control borders `>= 3.0:1`).
+
+| Theme | Role | Foreground Hex | Paired Surface(s) | Measured Ratios | Verdict |
+|---|---|---|---|---|---|
+| Obsidian Slate (Dark) | Primary text | `#ECEFF4` | Canvas `#0F1215`, Panel `#151A20`, Card `#1B222A` | `16.30:1`, `15.18:1`, `13.92:1` | PASS AA |
+| Obsidian Slate (Dark) | Muted text | `#9AA5B4` | Canvas `#0F1215`, Panel `#151A20`, Card `#1B222A` | `7.53:1`, `7.01:1`, `6.43:1` | PASS AA |
+| Obsidian Slate (Dark) | Accent & links | `#D49B35` | Canvas `#0F1215`, Panel `#151A20`, Card `#1B222A` | `7.64:1`, `7.11:1`, `6.52:1` | PASS AA |
+| Obsidian Slate (Dark) | On-accent ink | `#0F1215` | Accent fill `#D49B35` | `7.64:1` | PASS AA |
+| Obsidian Slate (Dark) | Alert / Pass | `#F07167` / `#6AD09D` | Canvas `#0F1215`, Panel `#151A20`, Card `#1B222A` | `6.50:1..5.55:1` / `9.95:1..8.50:1` | PASS AA |
+| Obsidian Slate (Dark) | Control border | `#748191` | Canvas `#0F1215`, Panel `#151A20`, Card `#1B222A` | `4.73:1`, `4.41:1`, `4.04:1` | PASS AA (`>= 3.0:1`) |
+| Archival Paper (Light) | Primary text | `#181A1D` | Canvas `#F7F5F0`, Panel `#EDE9E0`, Card `#FFFFFF` | `16.00:1`, `14.39:1`, `17.44:1` | PASS AA |
+| Archival Paper (Light) | Muted text | `#525860` | Canvas `#F7F5F0`, Panel `#EDE9E0`, Card `#FFFFFF` | `6.59:1`, `5.93:1`, `7.18:1` | PASS AA |
+| Archival Paper (Light) | Accent & links | `#8A5600` | Canvas `#F7F5F0`, Panel `#EDE9E0`, Card `#FFFFFF` | `5.65:1`, `5.08:1`, `6.16:1` | PASS AA |
+| Archival Paper (Light) | On-accent ink | `#F7F5F0` | Accent fill `#8A5600` | `5.65:1` | PASS AA |
+| Archival Paper (Light) | Alert / Pass | `#B42318` / `#166534` | Canvas `#F7F5F0`, Panel `#EDE9E0`, Card `#FFFFFF` | `6.03:1..6.57:1` / `6.54:1..7.13:1` | PASS AA |
+| Archival Paper (Light) | Control border | `#666B73` | Canvas `#F7F5F0`, Panel `#EDE9E0`, Card `#FFFFFF` | `4.92:1`, `4.43:1`, `5.36:1` | PASS AA (`>= 3.0:1`) |
+
+### Responsive Three-State Breakpoints (`R-03`, `R-39`)
+
+Every viewport enforces zero horizontal overflow (`scrollWidth <= innerWidth` including `200%` desktop and text zoom), `44x44px` minimum interactive targets, `3px` `:focus-visible` outlines, `cursor: pointer` on enabled controls, and deferred local scripts with zero third-party CDNs.
+
+| Breakpoint | Layout Structure | Navigation and Reading Behavior |
+|---|---|---|
+| `< 720px` | Single-column mobile stack | Compact header exposes a labeled `Menu` button (`>= 44x44px`, `aria-expanded`, closed on `Escape` or backdrop click) opening the slide-over chapter drawer, paired with an inline `<details>` `On this page` disclosure |
+| `720px..1080px` | Two-column tablet and laptop workspace | Persistent left chapter navigation rail pairs with the main prose column and inline `<details>` page index while keeping tables horizontally scrollable inside bounded wrappers |
+| `>= 1080px` | Three-column wide desktop layout | Displays the left chapter rail, centered prose column (`74ch` measure), and sticky right `On this page` IntersectionObserver tracker simultaneously |
+
+### Interactive Features and `R-09` / `R-31` Rationale
+
+| Feature or Asset | Purpose and Rationale (`R-09`, `R-31`, `R-27`, `R-32`) |
+|---|---|
+| Reading Lens (`Complete Guide`, `Plain-English Focus`, `Technical & CLI Focus`) | Serves non-cryptographers and systems engineers on the same URL without duplicating pages; non-selected boxes collapse behind per-block `Show` toggles while keeping every heading intact (`R-31`) |
+| 4-Step NMEP/1 Protocol Simulator (`docs/index.html`) | Demonstrates live bitwise XOR cancellation across real writes, idle chaff ticks, `verify_cs` poisoning rejection, 2-server XOR-PIR recovery, and offline recipient PURB forgery so core guarantees stay concrete (`R-26`, `R-27`) |
+| Instant Search Modal (`/` key or `Search docs` button) | Opens a native `<dialog>` with a visible `<label for="docs-search-input">`, clickable starting suggestions, live client-side filtering across all 7 pages, explicit no-match recovery terms, and `Escape` dismissal (`R-27`, `R-32`) |
+| 6-Scenario Threat Selector (`docs/security-and-troubleshooting.html`) | Lets operators compare protected vs exposed surfaces across relay subpoenas, ISP wiretaps, border searches, slab poisoners, 2-of-2 collusion, and kernel malware without wading through monolithic walls of text (`R-31`) |
+| `Docs` README badge (`width="122" height="20"`) | Gives visitors arriving at `README.md` an unmistakable, palette-matched entry point to the live static documentation site while preserving strict `R-09` brevity and `R-40` explicit image dimensions |
 

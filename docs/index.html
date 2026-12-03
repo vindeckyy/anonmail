@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-lens="complete">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AnonMail Docs | Start Here and NMEP/1 Overview</title>
+  <meta name="description" content="Plain-English and technical documentation for AnonMail (NMEP/1): self-hosted, metadata-private email without server mailboxes, routing headers, or non-repudiable signatures.">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="docs-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="header-brand-group">
+          <button type="button" id="mobile-menu-btn" class="header-btn menu-toggle" aria-expanded="false" aria-controls="chapter-drawer">Menu</button>
+          <a class="brand-link" href="index.html">
+            <span class="brand-mark" aria-hidden="true">AM</span>
+            <span>AnonMail<span class="hide-xs"> Docs</span></span>
+          </a>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="search-open-btn" class="header-btn" aria-label="Search docs">
+            <span>Search<span class="hide-xs"> docs</span></span>
+            <kbd class="hide-xs" aria-hidden="true">/</kbd>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="header-btn" aria-pressed="false">Light theme</button>
+        </div>
+      </div>
+      <div class="lens-bar" role="group" aria-label="Reading lens filter">
+        <span class="lens-label">Reading lens</span>
+        <div class="lens-group">
+          <button type="button" class="lens-btn" data-lens-choice="complete" aria-pressed="true">Complete Guide</button>
+          <button type="button" class="lens-btn" data-lens-choice="plain" aria-pressed="false">Plain-English Focus</button>
+          <button type="button" class="lens-btn" data-lens-choice="tech" aria-pressed="false">Technical &amp; CLI Focus</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside id="chapter-drawer" class="chapter-drawer" aria-label="Documentation chapters">
+      <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+      <div class="drawer-panel">
+        <div class="drawer-head">
+          <span class="drawer-title">Chapters</span>
+          <button type="button" id="drawer-close-btn" class="header-btn">Close</button>
+        </div>
+        <nav aria-label="Documentation navigation">
+          <ul class="chapter-list">
+            <li><a class="chapter-link" href="index.html" aria-current="page">1. Start Here</a></li>
+            <li><a class="chapter-link" href="concepts.html">2. Core Concepts</a></li>
+            <li><a class="chapter-link" href="desktop-guide.html">3. Desktop App Manual</a></li>
+            <li><a class="chapter-link" href="clearnet-hosting.html">4. Clearnet Hosting</a></li>
+            <li><a class="chapter-link" href="cli-and-airlock.html">5. CLI &amp; Local Airlock</a></li>
+            <li><a class="chapter-link" href="protocol-architecture.html">6. Protocol &amp; Architecture</a></li>
+            <li><a class="chapter-link" href="security-and-troubleshooting.html">7. Security &amp; Troubleshooting</a></li>
+          </ul>
+        </nav>
+        <div class="sidebar-meta">
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
+          <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="doc-main" tabindex="-1">
+      <article class="doc-article">
+        <section id="start-here" class="doc-section">
+          <h1>AnonMail Documentation (NMEP/1)</h1>
+          <p class="lead">Self-hosted, metadata-private email built on the Null-Mailbox Epoch Protocol (NMEP/1). AnonMail removes server mailboxes, routing headers, traffic spikes, and third-party cryptographic proof of authorship while letting you run a desktop app, terminal client, or public Clearnet Email URL.</p>
+
+          <details class="inline-toc">
+            <summary>On this page</summary>
+            <ul class="inline-toc-list">
+              <li><a href="#start-here">Start here</a></li>
+              <li><a href="#plain-english-overview">What regular encrypted email leaks</a></li>
+              <li><a href="#choose-workflow">Choose your workflow</a></li>
+              <li><a href="#protocol-simulator">Interactive 4-step NMEP/1 simulator</a></li>
+              <li><a href="#when-to-use-another-tool">When to use a different tool</a></li>
+            </ul>
+          </details>
+
+          <div class="action-row">
+            <a class="btn btn-primary" href="desktop-guide.html">Install Desktop App</a>
+            <a class="btn" href="clearnet-hosting.html">Self-Host a Clearnet URL</a>
+            <a class="btn" href="concepts.html">Learn How It Works</a>
+            <a class="btn" href="https://github.com/vindeckyy/anonmail/releases/latest">Release v0.1.0</a>
+          </div>
+
+          <p>Use the <strong>Reading lens</strong> buttons in the header at any time. Pick <strong>Plain-English Focus</strong> to concentrate on everyday analogies and step-by-step guides, <strong>Technical &amp; CLI Focus</strong> to jump straight to wire formats and commands, or leave <strong>Complete Guide</strong> active to view both side by side.</p>
+
+          <figure class="shot-figure">
+            <img src="assets/screenshots/02-inbox-compose-dark.png" alt="AnonMail desktop 3-pane workspace in Obsidian dark theme showing Inbox triage, Message Reader, and Floating Compose with EXIF-stripped evidence.jpg" width="1440" height="900" fetchpriority="high">
+            <figcaption>AnonMail desktop workspace (Tauri v2 and React 19) in Obsidian dark mode, showing three-pane Inbox triage, cryptographic message inspection, and the docked Floating Compose window scrubbing JPEG EXIF metadata locally before queuing an epoch send.</figcaption>
+          </figure>
+        </section>
+
+        <section id="plain-english-overview" class="doc-section">
+          <h2>What Regular Encrypted Email Leaks vs AnonMail</h2>
+
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>Encrypting an email with OpenPGP or a hosted encrypted webmail provider hides the letter inside the envelope, yet leaves the entire outside of the envelope visible. A subpoena served on a mail provider, or a tap on your internet line, still shows who holds an account, who exchanged mail with whom, the exact second each message moved, how big the attachments were, and how long ciphertexts sat on disk.</p>
+                <p>On top of that, PGP digital signatures act like a notarized autograph: if a recipient leaks or is forced to hand over an email, anyone in a courtroom can mathematically prove you wrote it.</p>
+                <p>AnonMail removes the mail server database altogether. Every 30 seconds, your computer sends a fixed-size encrypted packet (even when you have nothing to send) into volatile memory shared across two independent relay servers. Neither server knows which slot you wrote to, neither knows which slot your recipient later reads, and received messages stay encrypted inside a local dual-passphrase file on your own device.</p>
+              </div>
+            </div>
+
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>NMEP/1 replaces SMTP/IMAP relay queues and persistent account tables with five coordinated mechanisms implemented in Rust: constant-rate BGI16 Verifiable Distributed Point Function (VDPF) blind writes with Eurocrypt 2022 <code>verify_cs</code> proofs into <code>mlock()</code>ed RAM slabs, batched 2-server XOR Private Information Retrieval (XOR-PIR), hybrid <code>X25519 + ML-KEM-768</code> per-epoch ratchets with symmetric designated-verifier <code>BLAKE3</code> MACs (<code>dv_mac</code>), a fixed-size dual-passphrase <code>DeniableVault</code>, and a strictly loopback <code>127.0.0.1</code> metadata-scrubbing airlock.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Protection Surface</th>
+                  <th>SMTP + TLS</th>
+                  <th>OpenPGP / S/MIME</th>
+                  <th>Hosted Encrypted Webmail</th>
+                  <th>AnonMail (NMEP/1)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Persistent account directory on server</td>
+                  <td>Yes</td>
+                  <td>Yes</td>
+                  <td>Yes</td>
+                  <td>No (0 account rows, 0 DNS MX records)</td>
+                </tr>
+                <tr>
+                  <td>Server disk storage of mail queues</td>
+                  <td>Yes</td>
+                  <td>Yes</td>
+                  <td>Yes</td>
+                  <td>No (<code>libc::mlock</code> volatile RAM slabs only)</td>
+                </tr>
+                <tr>
+                  <td>Hides send vs idle timing and size</td>
+                  <td>No</td>
+                  <td>No</td>
+                  <td>No</td>
+                  <td>Constant-rate zero-vector VDPF ticks and <code>4096 B</code> PURBs</td>
+                </tr>
+                <tr>
+                  <td>Private recipient read index</td>
+                  <td>No</td>
+                  <td>No</td>
+                  <td>No</td>
+                  <td>2-server XOR-PIR over fixed 4-mask batches</td>
+                </tr>
+                <tr>
+                  <td>Third-party authorship deniability</td>
+                  <td>No</td>
+                  <td>No (non-repudiable signatures)</td>
+                  <td>Optional PGP signatures</td>
+                  <td>Symmetric designated-verifier <code>dv_mac</code> tags</td>
+                </tr>
+                <tr>
+                  <td>Coerced device plausible deniability</td>
+                  <td>No</td>
+                  <td>Single passphrase</td>
+                  <td>Account seizure</td>
+                  <td>Fixed-size CSPRNG vault with Outer decoy and Inner real partitions</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="choose-workflow" class="doc-section">
+          <h2>Choose Your Workflow</h2>
+          <p>Every AnonMail interface runs the same local Rust cryptographic core. Start with the mode that matches how you read and host email today.</p>
+
+          <div class="workflow-list">
+            <div class="workflow-item workflow-featured">
+              <h3>Desktop Mail App (Linux, Windows, macOS)</h3>
+              <p>Best starting point for everyday reading, folder triage, drag-and-drop attachment EXIF scrubbing, dual-partition vault setup, live Epoch Heartbeat checks, and one-click authorship deniability verification. Ships as prebuilt <code>.deb</code>, <code>.rpm</code>, <code>.AppImage</code>, <code>.msi</code>, <code>-setup.exe</code>, and <code>.dmg</code> packages.</p>
+              <a href="desktop-guide.html">Open Desktop App Manual</a>
+            </div>
+            <div class="workflow-item">
+              <h3>Self-Hosted Clearnet Email URL</h3>
+              <p>Publish <code>https://mail.example.org/u/alice</code> and <code>alice@mail.example.org</code> with one command (<code>anonmail host</code>) behind Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel so anyone can send you encrypted mail from a browser or remote daemon without creating an account.</p>
+              <a href="clearnet-hosting.html">Open Clearnet Hosting Guide</a>
+            </div>
+            <div class="workflow-item">
+              <h3>Terminal UI, CLI, and Thunderbird / Neomutt / aerc</h3>
+              <p>Operate headlessly over SSH with <code>anonmail tui</code> and scripted subcommands, or point Thunderbird, Neomutt, or aerc at the strictly local <code>127.0.0.1:2525</code> SMTP and <code>127.0.0.1:1143</code> IMAP sanitizing airlock.</p>
+              <a href="cli-and-airlock.html">Open CLI and Airlock Reference</a>
+            </div>
+            <div class="workflow-item">
+              <h3>Multi-Jurisdiction Relays and Protocol Internals</h3>
+              <p>Run paired volatile <code>anonmail quorum-node</code> servers on separate hosts, route daemons over Tor (<code>--socks5 127.0.0.1:9050</code>), and inspect exact byte layouts, Apple M4 microbenchmarks, and threat limits.</p>
+              <a href="protocol-architecture.html">Open Protocol and Architecture</a>
+            </div>
+          </div>
+        </section>
+
+        <section id="protocol-simulator" class="doc-section">
+          <h2>Interactive 4-Step NMEP/1 Protocol Simulator</h2>
+          <p>Step through one complete epoch cycle below. Switch between sending a real encrypted email and an idle chaff tick to see why an observer on the wire sees identical <code>4608 B</code> frames, and toggle <strong>Simulate Poisoned Share</strong> to watch Peer 0 and Peer 1 reject multi-slot tampering during the 60% epoch seal.</p>
+
+          <div id="nmep-simulator" class="sim-panel">
+            <div class="sim-controls">
+              <div class="sim-mode-group" role="group" aria-label="Simulator transmission mode">
+                <button type="button" id="sim-mode-real" class="sim-btn" aria-pressed="true">Compose Real Email</button>
+                <button type="button" id="sim-mode-chaff" class="sim-btn" aria-pressed="false">Idle Chaff Tick</button>
+              </div>
+              <label class="sim-check-label" for="sim-poison">
+                <input type="checkbox" id="sim-poison">
+                <span>Simulate Poisoned Share (<code>verify_cs</code>)</span>
+              </label>
+            </div>
+
+            <div class="sim-steps" role="tablist" aria-label="NMEP/1 epoch steps">
+              <button type="button" role="tab" class="sim-btn sim-step-tab" aria-selected="true">1. VDPF Blind Write</button>
+              <button type="button" role="tab" class="sim-btn sim-step-tab" aria-selected="false">2. 60% Seal &amp; verify_cs</button>
+              <button type="button" role="tab" class="sim-btn sim-step-tab" aria-selected="false">3. 2-Server XOR-PIR</button>
+              <button type="button" role="tab" class="sim-btn sim-step-tab" aria-selected="false">4. Decrypt &amp; Forgery</button>
+            </div>
+
+            <div id="sim-stage-content" class="sim-stage" role="tabpanel" aria-live="polite">
+              <p>Loading interactive NMEP/1 epoch walkthrough...</p>
+            </div>
+
+            <div class="sim-nav">
+              <button type="button" id="sim-prev-btn" class="sim-btn">Previous step</button>
+              <button type="button" id="sim-next-btn" class="sim-btn">Next step</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="when-to-use-another-tool" class="doc-section">
+          <h2>When to Use a Different Tool</h2>
+          <p>AnonMail trades universal port-25 federation and instant chat latency for metadata resistance and volatile zero-account relays. Choose another tool in these situations:</p>
+          <ul>
+            <li>If you need to exchange regular mail with Gmail, Outlook, banks, or corporate newsletters over port-25 MX records, use Proton Mail, Tuta, or a standard Postfix and Dovecot server. NMEP/1 deliberately avoids plaintext SMTP relay queues.</li>
+            <li>If you need sub-second back-and-forth chat or voice calls, use a real-time messenger such as Signal or SimpleX rather than scheduled 30-second epoch ticks.</li>
+            <li>If your threat model requires formally audited software right now, wait for an independent third-party cryptographic review. Release <code>v0.1.0</code> is an un-audited reference implementation.</li>
+            <li>If you want network-level subpoena separation from your own clearnet gateway host, configure remote cross-jurisdiction <code>--quorum-pair</code> relays with Tor <code>--socks5 127.0.0.1:9050</code> instead of relying solely on the embedded single-command local quorum.</li>
+          </ul>
+          <p>Read the complete threat boundary matrix and physical storage caveats in <a href="security-and-troubleshooting.html">Security and Troubleshooting</a>.</p>
+        </section>
+
+        <nav class="page-pager" aria-label="Chapter pagination">
+          <span></span>
+          <a class="pager-link" href="concepts.html">
+            <span class="pager-dir">Next chapter</span>
+            <span class="pager-title">2. Core Concepts</span>
+          </a>
+        </nav>
+      </article>
+    </main>
+
+    <aside class="toc-rail" aria-label="On this page">
+      <div class="toc-sticky">
+        <p class="toc-heading">On this page</p>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#start-here">Start here</a></li>
+          <li><a class="toc-link" href="#plain-english-overview">Regular email vs AnonMail</a></li>
+          <li><a class="toc-link" href="#choose-workflow">Choose your workflow</a></li>
+          <li><a class="toc-link" href="#protocol-simulator">4-step protocol simulator</a></li>
+          <li><a class="toc-link" href="#when-to-use-another-tool">When to use another tool</a></li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.1.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
+        <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Whitepaper PDF</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md">SECURITY.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="docs-search-dialog" class="search-dialog" aria-labelledby="docs-search-title">
+    <div class="search-dialog-inner">
+      <div class="search-dialog-head">
+        <h2 id="docs-search-title" class="search-dialog-title">Search documentation</h2>
+        <button type="button" id="search-close-btn" class="dialog-close">Close</button>
+      </div>
+      <div class="search-form-row">
+        <label class="search-input-label" for="docs-search-input">Search AnonMail documentation</label>
+        <input id="docs-search-input" class="search-input" type="search" autocomplete="off" placeholder="Try VDPF, Clearnet URL, Thunderbird, or ulimit -l">
+      </div>
+      <div class="search-results-wrap">
+        <p id="docs-search-status" class="search-status" aria-live="polite"></p>
+        <div id="docs-search-results"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="assets/search-index.js" defer></script>
+  <script src="assets/docs.js" defer></script>
+</body>
+</html>

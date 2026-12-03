@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-lens="complete">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Core Concepts | AnonMail Documentation</title>
+  <meta name="description" content="Plain-English analogies and technical specifications for all seven NMEP/1 pillars: epochs, VDPF blind writes, verify_cs anti-poisoning, 2-server XOR-PIR, hybrid post-quantum ratchets, dv_mac deniability, and dual-passphrase vaults.">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="docs-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="header-brand-group">
+          <button type="button" id="mobile-menu-btn" class="header-btn menu-toggle" aria-expanded="false" aria-controls="chapter-drawer">Menu</button>
+          <a class="brand-link" href="index.html">
+            <span class="brand-mark" aria-hidden="true">AM</span>
+            <span>AnonMail<span class="hide-xs"> Docs</span></span>
+          </a>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="search-open-btn" class="header-btn" aria-label="Search docs">
+            <span>Search<span class="hide-xs"> docs</span></span>
+            <kbd class="hide-xs" aria-hidden="true">/</kbd>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="header-btn" aria-pressed="false">Light theme</button>
+        </div>
+      </div>
+      <div class="lens-bar" role="group" aria-label="Reading lens filter">
+        <span class="lens-label">Reading lens</span>
+        <div class="lens-group">
+          <button type="button" class="lens-btn" data-lens-choice="complete" aria-pressed="true">Complete Guide</button>
+          <button type="button" class="lens-btn" data-lens-choice="plain" aria-pressed="false">Plain-English Focus</button>
+          <button type="button" class="lens-btn" data-lens-choice="tech" aria-pressed="false">Technical &amp; CLI Focus</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside id="chapter-drawer" class="chapter-drawer" aria-label="Documentation chapters">
+      <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+      <div class="drawer-panel">
+        <div class="drawer-head">
+          <span class="drawer-title">Chapters</span>
+          <button type="button" id="drawer-close-btn" class="header-btn">Close</button>
+        </div>
+        <nav aria-label="Documentation navigation">
+          <ul class="chapter-list">
+            <li><a class="chapter-link" href="index.html">1. Start Here</a></li>
+            <li><a class="chapter-link" href="concepts.html" aria-current="page">2. Core Concepts</a></li>
+            <li><a class="chapter-link" href="desktop-guide.html">3. Desktop App Manual</a></li>
+            <li><a class="chapter-link" href="clearnet-hosting.html">4. Clearnet Hosting</a></li>
+            <li><a class="chapter-link" href="cli-and-airlock.html">5. CLI &amp; Local Airlock</a></li>
+            <li><a class="chapter-link" href="protocol-architecture.html">6. Protocol &amp; Architecture</a></li>
+            <li><a class="chapter-link" href="security-and-troubleshooting.html">7. Security &amp; Troubleshooting</a></li>
+          </ul>
+        </nav>
+        <div class="sidebar-meta">
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
+          <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="doc-main" tabindex="-1">
+      <article class="doc-article">
+        <h1>Core Concepts: Seven Pillars of NMEP/1</h1>
+        <p class="lead">Every security guarantee in AnonMail comes from a concrete cryptographic or systems building block. Each pillar below starts with a plain-English mental model, followed by the exact construction implemented in the Rust workspace.</p>
+
+        <details class="inline-toc">
+          <summary>On this page</summary>
+          <ul class="inline-toc-list">
+            <li><a href="#epochs-and-chaff">1. Fixed epochs and constant-rate chaff</a></li>
+            <li><a href="#vdpf-and-mlock">2. VDPF blind writes and locked RAM</a></li>
+            <li><a href="#verify-cs-anti-poisoning">3. Anti-poisoning with verify_cs</a></li>
+            <li><a href="#two-server-xor-pir">4. 2-server XOR-PIR private reads</a></li>
+            <li><a href="#post-quantum-ratchet">5. Hybrid X25519 + ML-KEM-768 ratchets</a></li>
+            <li><a href="#authorship-deniability">6. Deniability: dv_mac vs PGP signatures</a></li>
+            <li><a href="#vault-and-airlock">7. Dual-passphrase vault and airlock</a></li>
+          </ul>
+        </details>
+
+        <section id="epochs-and-chaff" class="doc-section">
+          <h2>1. Fixed Epochs and Constant-Rate Chaff</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>If your computer stays silent all afternoon and then suddenly transmits 40 kilobytes at 14:03, a network observer watching your ISP connection knows you just sent a message, and can look for someone else receiving 40 kilobytes a moment later.</p>
+                <p>AnonMail runs on a strict bus schedule called an epoch (30 seconds by default). Every 30 seconds, your daemon sends one fixed-size sealed mailbag and pulls one fixed-size bundle of mailboxes, whether you actually wrote an email or not. When your outbox is empty, it sends a blank dummy packet ("chaff") wrapped in the exact same encryption and byte length as a real email. From outside your machine, a busy afternoon looks identical to an idle computer.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>When the outbound queue is empty at epoch tick <code>t</code>, <code>DaemonEngine</code> calls <code>VdpfKey::generate_chaff(domain_bits)</code>, sampling a uniform random index <code>alpha_rand in [0, M)</code> and targeting payload <code>beta = 0^4096</code>. Because root seeds, correction words, and <code>verify_cs</code> are masked by fresh pseudorandom <code>BLAKE3</code> streams, serialized chaff writes (<code>4329 B</code> key, <code>4350 B</code> RPC, padded to <code>CLIENT_WRITE_REQ_FRAME = 4608 B</code>) are computationally indistinguishable from real <code>4096 B</code> PURB writes.</p>
+                <p>Across one Quorum Pair (Peer 0 and Peer 1), every epoch exchanges exactly <code>2 * (4608 + 256 + 1024 + 16896) = 45,568 B</code>, or <code>1.52 KB/s</code> at the default <code>--epoch-ms 30000</code> interval.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="vdpf-and-mlock" class="doc-section">
+          <h2>2. VDPF Blind Writes and Page-Locked Volatile RAM (mlock)</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>Picture two independent escrow clerks sitting in separate offices, each holding a blank ledger with 1,024 numbered slots. You want to drop an encrypted message into slot #742 without telling either clerk the number 742.</p>
+                <p>You split your message into two random-looking instruction slips: one goes to Clerk 0 and one goes to Clerk 1. Each clerk follows their slip and fills all 1,024 rows of their own notepad with random noise. By mathematical design, on every row except #742, Clerk 0's noise and Clerk 1's noise are identical, so when the two clerks combine their ledgers at the end of the 30-second window, those 1,023 rows cancel out to zero. Only row #742 keeps your encrypted message.</p>
+                <p>Neither clerk ever writes a ledger to a hard drive. Both keep the ledgers locked strictly in physical RAM (preventing operating system swap files from saving a copy) and overwrite every byte with zeros as soon as the retention window expires.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p><code>crates/anonmail-crypto/src/vdpf.rs</code> implements the 2-party Boyle-Gilboa-Ishai (BGI16) tree expansion over domain depth <code>d = 10</code> (<code>M = 1024</code> slots of <code>PURB_LEN = 4096 B</code>, <code>4 MiB</code> per epoch slab) using keyed <code>BLAKE3</code> XOF domains:</p>
+                <ul>
+                  <li><code>G_tree(seed)</code> derives <code>(seed_L, t_L, seed_R, t_R)</code> under domain <code>"nmep-v1-bgi16-tree"</code>.</li>
+                  <li><code>G_pay(seed)</code> expands a <code>4096</code>-byte leaf payload mask under <code>"nmep-v1-bgi16-payload"</code>, corrected at leaf <code>alpha</code> by <code>payload_cw = G_pay(s^(0)) XOR G_pay(s^(1)) XOR beta</code>.</li>
+                  <li>Each relay holds at most <code>DEFAULT_RETENTION_EPOCHS = 32</code> sealed slabs (<code>128 MiB</code> max at <code>d = 10</code>) inside <code>LockedEpochSlab</code>, calling <code>libc::mlock</code> (plus <code>madvise(MADV_DONTDUMP)</code> on Linux, or <code>VirtualLock</code> on Windows) and executing <code>zeroize</code> before <code>munlock</code> on drop.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="verify-cs-anti-poisoning" class="doc-section">
+          <h2>3. Zero-Leakage Anti-Poisoning (verify_cs)</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>Blind writes create one obvious sabotage risk: what if a vandal submits broken instruction slips that scribble garbage across all 1,024 slots at once, ruining everyone else's mail in that 30-second window?</p>
+                <p>AnonMail stops this without breaking privacy. Alongside each slip, the sender attaches a small tamper-evident seal. At the 60% mark of every epoch, Clerk 0 and Clerk 1 each hash all 1,024 rows they expanded and compare a single short fingerprint. If the sender behaved honestly and modified at most one slot, both clerks arrive at the exact same fingerprint without learning which slot changed. If a vandal tampered with multiple slots, the fingerprints disagree immediately and both clerks throw that submission away before merging the ledger.</p>
+                <p>Right after merging valid submissions, both clerks fill every remaining unused slot with identical fresh random noise so anyone inspecting RAM later cannot even count how many slots carried real mail.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>Share generation attaches a 32-byte Eurocrypt 2022 zero-leakage verification seed: <code>verify_cs = H_leaf(alpha, s^(0)) XOR H_leaf(alpha, s^(1))</code> using domain <code>"nmep-v1-vdpf-leaf"</code> over <code>x_le_bytes || seed</code>.</p>
+                <p>During full-tree evaluation across <code>x = 0 .. M - 1</code>, Peer <code>b</code> computes <code>pi_tilde_x = H_leaf(x, s_x^(b)) XOR (t_x^(b) * verify_cs)</code> and aggregates <code>pi^(b) = BLAKE3("nmep-v1-vdpf-pi", pi_tilde_0 || ... || pi_tilde_(M-1))</code> plus <code>cw_digest</code>. Because honest BGI16 shares enforce <code>s_x^(0) == s_x^(1)</code> and <code>t_x^(0) == t_x^(1)</code> for all <code>x != alpha</code> and <code>t_alpha^(0) XOR t_alpha^(1) == 1</code>, honest shares satisfy <code>pi^(0) == pi^(1)</code> with zero leakage about <code>alpha</code> or <code>beta</code>. After dropping mismatched writes and computing <code>SealedSlab^(t) = A^(0) XOR A^(1)</code>, <code>SealFinalize</code> fills all-zero empty slots with coordinated OS CSPRNG bytes, holding sealed RAM near <code>~7.99</code> bits/byte Shannon entropy.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="two-server-xor-pir" class="doc-section">
+          <h2>4. Information-Theoretic 2-Server XOR-PIR Reads</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>Once an epoch ledger is sealed, both clerks hold an identical copy of the 1,024 slots. Now you want to pick up your mail from slot #742 without telling either clerk you care about #742.</p>
+                <p>Think of two librarians holding identical shelves of 1,024 books. You flip a coin 1,024 times to create a random checklist (for example: pick books 2, 5, 9, ...). You hand that exact checklist to Librarian 0. For Librarian 1, you hand over the exact same checklist except you flip the yes/no mark on book #742 alone. Each librarian XOR-combines every book on their checklist into one 4,096-byte blob and returns it. When you XOR their two blobs together on your own laptop, every book requested from both librarians cancels out, leaving only book #742.</p>
+                <p>Because each librarian receives a purely random coin-flip checklist, even a future quantum computer with unlimited power cannot deduce which slot you fetched from one librarian's logs.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>In <code>crates/anonmail-crypto/src/pir.rs</code>, the client samples a uniform random bitmask <code>q_0 in {0,1}^M</code> (<code>128 B</code> when <code>M = 1024</code>) and computes <code>q_1 = q_0 XOR e_alpha</code>. Every poll pads to <code>FIXED_PIR_BATCH_SIZE = 4</code> masks using random dummy queries inside <code>CLIENT_PIR_REQ_FRAME = 1024 B</code>.</p>
+                <p>Each peer evaluates <code>R_b = XOR_{i: q_b[i] == 1} SealedSlab^(t)[i]</code> using branchless <code>64</code>-bit word masking (avoiding secret-dependent memory branches) and returns <code>CLIENT_PIR_RESP_FRAME = 16896 B</code> (<code>4 x 4096 B</code> payload). The recipient recovers <code>R_0 XOR R_1 = SealedSlab^(t)[alpha]</code> with unconditional single-server privacy: mutual information <code>I(alpha; q_b) = 0</code>.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="post-quantum-ratchet" class="doc-section">
+          <h2>5. Hybrid X25519 + ML-KEM-768 Ratchets and Slot Hopping</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>If you and a contact always met at slot #742 every 30 seconds, even a brief compromise would link your entire conversation history. Instead, when Alice and Bob connect (either through a one-time <code>nmep1:</code> invite code or Alice's public Clearnet Email URL), they establish a shared secret protected by both classical elliptic-curve cryptography and NIST post-quantum cryptography.</p>
+                <p>From that shared secret, both sides independently compute a fresh secret slot number and fresh encryption key for every 30-second epoch. Slot #742 in Epoch 100 becomes slot #19 in Epoch 101 and slot #884 in Epoch 102. Old epoch keys are wiped from memory once used or after 32 epochs, so stealing a laptop tomorrow cannot decrypt mail from last week.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>An invite URI <code>nmep1:&lt;base64url&gt;</code> bundles <code>(version, alice_x25519_pub [32 B], alice_mlkem768_ek [1184 B], intro_seed [32 B], quorum_hints)</code> (<code>1252 B</code> total). Accepting runs FIPS 203 <code>ML-KEM-768::Encaps</code> (<code>1088 B</code> ciphertext) alongside <code>X25519</code> DH to derive <code>root_key = BLAKE3("nmep-v1-root", dh_ss || pq_ss || intro_seed)</code> and sends a <code>4096 B</code> 1-RTT oblivious Intro PURB to the deterministic intro slot.</p>
+                <p>Directional chain keys <code>chain_ab</code> and <code>chain_ba</code> step forward per epoch <code>e</code> with DH ratcheting, deriving two distinct candidate coordinates (<code>slot_primary_e</code> and <code>slot_secondary_e</code> for collision fallback and multi-quorum striping), <code>purb_key_e</code>, and <code>dv_mac_key_e</code>. Consumed secrets and epochs older than <code>MAX_SKIP_EPOCHS = 32</code> are erased via <code>zeroize</code>.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="authorship-deniability" class="doc-section">
+          <h2>6. Designated-Verifier Authorship Deniability (dv_mac vs PGP Signatures)</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>With OpenPGP, your email carries an asymmetric digital signature created with a private key only you hold. That proves to the recipient that you sent the message, yet it also proves authorship to every journalist, prosecutor, or court that ever sees the file later.</p>
+                <p>AnonMail replaces public signatures with a shared codebook. Bob knows an incoming message genuinely came from Alice because only Alice and Bob share that epoch's secret authentication key. If Bob ever turns around and shows that ciphertext to a judge claiming Alice wrote it, anyone can run a one-command check proving Bob had every key needed to type the exact same message himself and stamp an identical valid tag onto it.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>NMEP/1 embeds zero Ed25519, ECDSA, or ML-DSA signatures. Every <code>4096 B</code> PURB is authenticated exclusively by <code>XChaCha20-Poly1305</code> keyed with <code>purb_key_e</code> and an explicit 32-byte symmetric keyed hash:</p>
+                <p><code>dv_mac = BLAKE3::keyed_hash(dv_mac_key_e, 0x01 || msg_id || chunk_idx || total_chunks || flags || next_dh_pub || merkle_root || payload_len || payload)</code></p>
+                <p>Because the recipient holds identical <code>purb_key_e</code> and <code>dv_mac_key_e</code>, calling <code>BilateralRatchet::forge_incoming_purb_as_recipient</code> (tested live by <code>anonmail verify-deniability</code> and the desktop Settings proof panel) constructs a byte-valid incoming PURB offline in <code>50.79 us</code> median on Apple M4.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Property</th>
+                  <th>OpenPGP / Ed25519 Signature</th>
+                  <th>NMEP/1 Designated-Verifier <code>dv_mac</code></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Recipient verifies sender identity</td>
+                  <td>Yes</td>
+                  <td>Yes (only the bilateral peer holds <code>dv_mac_key_e</code>)</td>
+                </tr>
+                <tr>
+                  <td>Protects against third-party tampering</td>
+                  <td>Yes</td>
+                  <td>Yes (<code>XChaCha20-Poly1305</code> + <code>dv_mac</code> + <code>merkle_root</code>)</td>
+                </tr>
+                <tr>
+                  <td>Recipient can forge a valid transcript offline</td>
+                  <td>No (non-repudiable)</td>
+                  <td>Yes (<code>forge_incoming_purb_as_recipient</code>)</td>
+                </tr>
+                <tr>
+                  <td>Cryptographic proof of authorship in court</td>
+                  <td>Yes (binds signer's public key forever)</td>
+                  <td>No (indistinguishable from recipient self-forgery)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="vault-and-airlock" class="doc-section">
+          <h2>7. Dual-Passphrase Vault, Burn-on-Read, and Loopback Scrubber</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>On your own disk, AnonMail stores everything inside one fixed-size file filled from start to finish with random noise. There is no file header saying "AnonMail Vault" and no table of contents visible from outside. When you create the vault, you set two different passphrases: an Outer decoy passphrase for ordinary benign correspondence, and an Inner real passphrase for sensitive mail. If forced to open the file at a border checkpoint, entering the Outer passphrase opens a real, working inbox while leaving zero statistical hint that an Inner partition contains mail instead of unused random space.</p>
+                <p>Messages flagged <strong>Burn-on-read</strong> show a warning gate before opening; once decrypted and viewed, AnonMail overwrites their disk blocks with fresh random bytes. Meanwhile, whenever you send an attachment or connect Thunderbird, Neomutt, or aerc through the local <code>127.0.0.1</code> airlock, AnonMail strips camera GPS coordinates, EXIF device tags, PNG timestamps, HTML tracking pixels, and local timezone headers before anything enters the network.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p><code>DeniableVault</code> allocates exactly <code>64 + 2 * N * 4096</code> bytes (<code>8,388,672 B</code> = <code>8 MiB + 64 B</code> at default <code>N = 1024</code> blocks/partition): two 32-byte salts (<code>salt_outer</code>, <code>salt_inner</code>) followed by Outer blocks <code>[0..N)</code> and Inner blocks <code>[N..2N)</code>. Keys derive via production <code>Argon2id</code> (<code>65536 KiB</code>, <code>3</code> iterations, domain-separated labels <code>"nmep-v1-vault-outer"</code> and <code>"nmep-v1-vault-inner"</code>). Each <code>4096 B</code> block is a headerless <code>XChaCha20-Poly1305</code> PURB; measured whole-file Shannon entropy is <code>7.999978 bits/byte</code>.</p>
+                <p><code>anonmail-airlock</code> enforces <code>ensure_loopback</code> on SMTP/IMAP binds, strips trace headers and HTML tags, scrubs JPEG <code>APP1..APP15</code> and <code>COM</code> segments, and strips PNG <code>tEXt</code>, <code>zTXt</code>, <code>iTXt</code>, <code>eXIf</code>, <code>tIME</code>, and <code>pHYs</code> chunks. Note the candid APFS/ZFS/SSD FTL overwrite limits detailed in <a href="security-and-troubleshooting.html#troubleshoot-cow-ssd">Security and Troubleshooting</a>.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <nav class="page-pager" aria-label="Chapter pagination">
+          <a class="pager-link" href="index.html">
+            <span class="pager-dir">Previous chapter</span>
+            <span class="pager-title">1. Start Here</span>
+          </a>
+          <a class="pager-link" href="desktop-guide.html">
+            <span class="pager-dir">Next chapter</span>
+            <span class="pager-title">3. Desktop App Manual</span>
+          </a>
+        </nav>
+      </article>
+    </main>
+
+    <aside class="toc-rail" aria-label="On this page">
+      <div class="toc-sticky">
+        <p class="toc-heading">On this page</p>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#epochs-and-chaff">1. Epochs &amp; chaff</a></li>
+          <li><a class="toc-link" href="#vdpf-and-mlock">2. VDPF &amp; mlock RAM</a></li>
+          <li><a class="toc-link" href="#verify-cs-anti-poisoning">3. verify_cs sealing</a></li>
+          <li><a class="toc-link" href="#two-server-xor-pir">4. 2-server XOR-PIR</a></li>
+          <li><a class="toc-link" href="#post-quantum-ratchet">5. PQ ratchets</a></li>
+          <li><a class="toc-link" href="#authorship-deniability">6. dv_mac deniability</a></li>
+          <li><a class="toc-link" href="#vault-and-airlock">7. Vault &amp; airlock</a></li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.1.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
+        <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Whitepaper PDF</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md">SECURITY.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="docs-search-dialog" class="search-dialog" aria-labelledby="docs-search-title">
+    <div class="search-dialog-inner">
+      <div class="search-dialog-head">
+        <h2 id="docs-search-title" class="search-dialog-title">Search documentation</h2>
+        <button type="button" id="search-close-btn" class="dialog-close">Close</button>
+      </div>
+      <div class="search-form-row">
+        <label class="search-input-label" for="docs-search-input">Search AnonMail documentation</label>
+        <input id="docs-search-input" class="search-input" type="search" autocomplete="off" placeholder="Try VDPF, Clearnet URL, Thunderbird, or ulimit -l">
+      </div>
+      <div class="search-results-wrap">
+        <p id="docs-search-status" class="search-status" aria-live="polite"></p>
+        <div id="docs-search-results"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="assets/search-index.js" defer></script>
+  <script src="assets/docs.js" defer></script>
+</body>
+</html>

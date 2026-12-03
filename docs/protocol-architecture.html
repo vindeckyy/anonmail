@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-lens="complete">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Protocol and Architecture | AnonMail Documentation</title>
+  <meta name="description" content="Byte-exact NMEP/1 wire frame sizes, 4096-byte PURB layout, 8 MiB + 64 B dual-partition vault geometry, 6-crate Rust + Tauri v2 + React codebase map, measured Apple M4 microbenchmarks, and bandwidth scaling.">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="docs-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="header-brand-group">
+          <button type="button" id="mobile-menu-btn" class="header-btn menu-toggle" aria-expanded="false" aria-controls="chapter-drawer">Menu</button>
+          <a class="brand-link" href="index.html">
+            <span class="brand-mark" aria-hidden="true">AM</span>
+            <span>AnonMail<span class="hide-xs"> Docs</span></span>
+          </a>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="search-open-btn" class="header-btn" aria-label="Search docs">
+            <span>Search<span class="hide-xs"> docs</span></span>
+            <kbd class="hide-xs" aria-hidden="true">/</kbd>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="header-btn" aria-pressed="false">Light theme</button>
+        </div>
+      </div>
+      <div class="lens-bar" role="group" aria-label="Reading lens filter">
+        <span class="lens-label">Reading lens</span>
+        <div class="lens-group">
+          <button type="button" class="lens-btn" data-lens-choice="complete" aria-pressed="true">Complete Guide</button>
+          <button type="button" class="lens-btn" data-lens-choice="plain" aria-pressed="false">Plain-English Focus</button>
+          <button type="button" class="lens-btn" data-lens-choice="tech" aria-pressed="false">Technical &amp; CLI Focus</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside id="chapter-drawer" class="chapter-drawer" aria-label="Documentation chapters">
+      <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+      <div class="drawer-panel">
+        <div class="drawer-head">
+          <span class="drawer-title">Chapters</span>
+          <button type="button" id="drawer-close-btn" class="header-btn">Close</button>
+        </div>
+        <nav aria-label="Documentation navigation">
+          <ul class="chapter-list">
+            <li><a class="chapter-link" href="index.html">1. Start Here</a></li>
+            <li><a class="chapter-link" href="concepts.html">2. Core Concepts</a></li>
+            <li><a class="chapter-link" href="desktop-guide.html">3. Desktop App Manual</a></li>
+            <li><a class="chapter-link" href="clearnet-hosting.html">4. Clearnet Hosting</a></li>
+            <li><a class="chapter-link" href="cli-and-airlock.html">5. CLI &amp; Local Airlock</a></li>
+            <li><a class="chapter-link" href="protocol-architecture.html" aria-current="page">6. Protocol &amp; Architecture</a></li>
+            <li><a class="chapter-link" href="security-and-troubleshooting.html">7. Security &amp; Troubleshooting</a></li>
+          </ul>
+        </nav>
+        <div class="sidebar-meta">
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
+          <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="doc-main" tabindex="-1">
+      <article class="doc-article">
+        <h1>Protocol Specification and Architecture</h1>
+        <p class="lead">Exact wire frame sizes, byte-for-byte PURB and DeniableVault geometry, the 6-crate Rust plus Tauri v2 and React workspace map, real measured Apple M4 microbenchmarks, and scaling curves.</p>
+
+        <details class="inline-toc">
+          <summary>On this page</summary>
+          <ul class="inline-toc-list">
+            <li><a href="#wire-frame-sizes">Wire handshake and fixed frame sizes</a></li>
+            <li><a href="#purb-byte-layout">Byte-exact 4096 B PURB layout</a></li>
+            <li><a href="#vault-geometry">Headerless 8 MiB + 64 B vault geometry</a></li>
+            <li><a href="#codebase-map">6-crate Rust + Tauri v2 + React map</a></li>
+            <li><a href="#apple-m4-benchmarks">Measured Apple M4 microbenchmarks</a></li>
+            <li><a href="#bandwidth-and-ram-scaling">Bandwidth and locked RAM scaling</a></li>
+            <li><a href="#whitepaper-and-spec">Whitepaper PDF and SPEC.md</a></li>
+          </ul>
+        </details>
+
+        <section id="wire-frame-sizes" class="doc-section">
+          <h2>Headerless Wire Handshake and Fixed Frame Sizes</h2>
+          <div class="lens-pair">
+            <div class="lens-block lens-plain">
+              <div class="lens-head">
+                <span class="lens-tag">[In Plain English]</span>
+              </div>
+              <div class="lens-body">
+                <p>When a daemon talks to a Quorum Peer over raw TCP, it skips standard TLS handshakes (which leak server hostnames and certificate metadata in cleartext) and opens an encrypted channel with a bare 48-byte random-looking key exchange. Every request and response inside that channel is padded to an exact constant byte count so traffic size never betrays what you are doing.</p>
+              </div>
+            </div>
+            <div class="lens-block lens-tech">
+              <div class="lens-head">
+                <span class="lens-tag">[Under the Hood]</span>
+              </div>
+              <div class="lens-body">
+                <p>Defined in <code>crates/anonmail-daemon/src/wire.rs</code>: initiator and responder exchange <code>48 B</code> (<code>X25519_pub [32 B] || salt [16 B]</code>) and derive directional <code>XChaCha20-Poly1305</code> keys via <code>BLAKE3</code> domains <code>"nmep-v1-wire-i2r"</code> and <code>"nmep-v1-wire-r2i"</code> with monotonic sequence nonces. HTTP quorum tunneling (<code>POST /nmep/v1/quorum</code>) carries the identical fixed-size padded Noise frames over HTTP/1.1 or HTTPS.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Wire Constant</th>
+                  <th>Exact Size</th>
+                  <th>Direction</th>
+                  <th>Payload Carried</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Ephemeral Handshake</td>
+                  <td class="num-col">48 B</td>
+                  <td>Bidirectional</td>
+                  <td><code>X25519</code> ephemeral public key (<code>32 B</code>) + random salt (<code>16 B</code>); zero TLS/SNI</td>
+                </tr>
+                <tr>
+                  <td><code>CLIENT_WRITE_REQ_FRAME</code></td>
+                  <td class="num-col">4608 B</td>
+                  <td>Daemon -&gt; Peer</td>
+                  <td><code>SubmitWrite</code> carrying <code>VdpfKey</code> (<code>4329 B</code> at <code>d=10</code>, <code>4350 B</code> serialized RPC) + Noise padding</td>
+                </tr>
+                <tr>
+                  <td><code>CLIENT_WRITE_RESP_FRAME</code></td>
+                  <td class="num-col">256 B</td>
+                  <td>Peer -&gt; Daemon</td>
+                  <td>Fixed-size blind write acknowledgment</td>
+                </tr>
+                <tr>
+                  <td><code>CLIENT_PIR_REQ_FRAME</code></td>
+                  <td class="num-col">1024 B</td>
+                  <td>Daemon -&gt; Peer</td>
+                  <td><code>QueryPirBatch</code> carrying <code>FIXED_PIR_BATCH_SIZE = 4</code> masks (<code>512 B</code> at <code>M=1024</code>) + padding</td>
+                </tr>
+                <tr>
+                  <td><code>CLIENT_PIR_RESP_FRAME</code></td>
+                  <td class="num-col">16896 B</td>
+                  <td>Peer -&gt; Daemon</td>
+                  <td><code>PirBatchResponse</code> carrying <code>4 x 4096 B = 16384 B</code> XOR responses + framing</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="purb-byte-layout" class="doc-section">
+          <h2>Byte-Exact 4096-Byte PURB Layout and Merkle Reassembly</h2>
+          <p>Every slab slot on a Quorum Peer holds one Padded Uniform Random Blob (<code>PURB_LEN = 4096 B</code>, implemented in <code>crates/anonmail-crypto/src/purb.rs</code>). Outside observers see uniform random bytes with zero magic prefixes or unencrypted length headers.</p>
+
+          <h3>Outer Ciphertext Envelope (4096 Bytes)</h3>
+          <div class="byte-map">
+            <div class="byte-seg">
+              <span class="byte-offset">Bytes 0..24</span>
+              <span class="byte-name">Random <code>XChaCha20</code> Extended Nonce</span>
+              <span class="byte-size">24 B</span>
+            </div>
+            <div class="byte-seg byte-seg-accent">
+              <span class="byte-offset">Bytes 24..4080</span>
+              <span class="byte-name">Encrypted Inner Plaintext (<code>PURB_PLAINTEXT_LEN</code>)</span>
+              <span class="byte-size">4056 B</span>
+            </div>
+            <div class="byte-seg">
+              <span class="byte-offset">Bytes 4080..4096</span>
+              <span class="byte-name"><code>Poly1305</code> Authentication Tag</span>
+              <span class="byte-size">16 B</span>
+            </div>
+          </div>
+
+          <h3>Inner AEAD Plaintext Layout (4056 Bytes)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Byte Range</th>
+                  <th>Length</th>
+                  <th>Field</th>
+                  <th>Encoding and Meaning</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="num-col">0..1</td>
+                  <td class="num-col">1 B</td>
+                  <td><code>version</code></td>
+                  <td>Protocol version byte <code>0x01</code></td>
+                </tr>
+                <tr>
+                  <td class="num-col">1..17</td>
+                  <td class="num-col">16 B</td>
+                  <td><code>msg_id</code></td>
+                  <td>Random 128-bit identifier linking chunks of one multi-chunk email</td>
+                </tr>
+                <tr>
+                  <td class="num-col">17..19</td>
+                  <td class="num-col">2 B</td>
+                  <td><code>chunk_idx</code></td>
+                  <td>Zero-based chunk index (<code>u16</code> little-endian)</td>
+                </tr>
+                <tr>
+                  <td class="num-col">19..21</td>
+                  <td class="num-col">2 B</td>
+                  <td><code>total_chunks</code></td>
+                  <td>Total chunks in message (<code>u16</code> little-endian, <code>1..=1024</code>)</td>
+                </tr>
+                <tr>
+                  <td class="num-col">21..22</td>
+                  <td class="num-col">1 B</td>
+                  <td><code>flags</code></td>
+                  <td>Bit <code>0x01</code> = <code>FLAG_BURN_AFTER_READ</code>; bit <code>0x02</code> = <code>FLAG_HAS_DH_ROTATION</code></td>
+                </tr>
+                <tr>
+                  <td class="num-col">22..54</td>
+                  <td class="num-col">32 B</td>
+                  <td><code>next_dh_pub</code></td>
+                  <td>Sender's staged <code>X25519</code> ratchet public key for forward secrecy</td>
+                </tr>
+                <tr>
+                  <td class="num-col">54..86</td>
+                  <td class="num-col">32 B</td>
+                  <td><code>merkle_root</code></td>
+                  <td><code>BLAKE3("nmep-v1-msg-root", full_serialized_envelope)</code> across all chunks</td>
+                </tr>
+                <tr>
+                  <td class="num-col">86..118</td>
+                  <td class="num-col">32 B</td>
+                  <td><code>dv_mac</code></td>
+                  <td>Keyed <code>BLAKE3</code> designated-verifier MAC over canonical header and payload slice</td>
+                </tr>
+                <tr>
+                  <td class="num-col">118..120</td>
+                  <td class="num-col">2 B</td>
+                  <td><code>payload_len</code></td>
+                  <td>Active slice length in bytes (<code>u16</code> little-endian, <code>0..=3936</code>)</td>
+                </tr>
+                <tr>
+                  <td class="num-col">120..(120+len)</td>
+                  <td class="num-col">&lt;= 3936 B</td>
+                  <td><code>payload_slice</code></td>
+                  <td>Serialized sanitized email chunk (<code>PURB_CHUNK_CAPACITY = 3936 B</code>)</td>
+                </tr>
+                <tr>
+                  <td class="num-col">(120+len)..4056</td>
+                  <td class="num-col">Remainder</td>
+                  <td><code>csprng_padding</code></td>
+                  <td>Filled via <code>OsRng</code> so padded blobs convey zero length information</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><code>ChunkAssembler</code> verifies that every chunk belonging to <code>msg_id</code> shares identical <code>total_chunks</code> and <code>merkle_root</code>, and recomputes <code>BLAKE3("nmep-v1-msg-root", reassembled_bytes)</code> in constant time before delivering the assembled envelope to the vault.</p>
+        </section>
+
+        <section id="vault-geometry" class="doc-section">
+          <h2>Headerless 8 MiB + 64 B Dual-Partition Vault Geometry</h2>
+          <p>A default <code>DeniableVault</code> (<code>DEFAULT_BLOCKS_PER_PARTITION = 1024</code>, defined in <code>crates/anonmail-vault/src/lib.rs</code>) occupies exactly <code>64 + 2 * 1024 * 4096 = 8,388,672 B</code> on disk, with measured whole-file Shannon entropy of <code>7.999978 bits/byte</code>.</p>
+
+          <div class="byte-map">
+            <div class="byte-seg">
+              <span class="byte-offset">Bytes 0..32</span>
+              <span class="byte-name"><code>salt_outer</code> (CSPRNG salt for Outer decoy <code>Argon2id</code>)</span>
+              <span class="byte-size">32 B</span>
+            </div>
+            <div class="byte-seg">
+              <span class="byte-offset">Bytes 32..64</span>
+              <span class="byte-name"><code>salt_inner</code> (CSPRNG salt for Inner real <code>Argon2id</code>)</span>
+              <span class="byte-size">32 B</span>
+            </div>
+            <div class="byte-seg byte-seg-accent">
+              <span class="byte-offset">Blocks 0..1024</span>
+              <span class="byte-name">Outer Decoy Partition (16 fixed index blocks + 1008 data blocks, 4096 B PURBs)</span>
+              <span class="byte-size">4,194,304 B (4 MiB)</span>
+            </div>
+            <div class="byte-seg byte-seg-accent">
+              <span class="byte-offset">Blocks 1024..2048</span>
+              <span class="byte-name">Inner Real Partition (16 fixed index blocks + 1008 data blocks, 4096 B PURBs)</span>
+              <span class="byte-size">4,194,304 B (4 MiB)</span>
+            </div>
+          </div>
+
+          <p>Each <code>4096 B</code> vault block uses the same headerless layout (<code>24 B</code> XNonce + <code>4056 B</code> encrypted capacity + <code>16 B</code> Poly1305 tag). Production KDF runs <code>Argon2id</code> at <code>65536 KiB</code> memory, <code>3</code> iterations, parallelism <code>1</code>. Opening the Outer partition performs 1 Argon2id derivation; opening the Inner partition tries Outer first and then derives Inner (2 derivations).</p>
+        </section>
+
+        <section id="codebase-map" class="doc-section">
+          <h2>Six-Crate Rust, Tauri v2, and React Codebase Map</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Crate / Directory</th>
+                  <th>Core Responsibility</th>
+                  <th>Source Path</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>anonmail-crypto</code></td>
+                  <td><code>LockedEpochSlab</code> (<code>mlock</code>/<code>VirtualLock</code>), BLAKE3 BGI16 VDPF + <code>verify_cs</code>, branchless 2-server XOR-PIR, <code>4096 B</code> PURBs, Merkle chunking, <code>X25519 + ML-KEM-768</code> ratchets, and <code>dv_mac</code> forgery</td>
+                  <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-crypto"><code>crates/anonmail-crypto</code></a></td>
+                </tr>
+                <tr>
+                  <td><code>anonmail-vault</code></td>
+                  <td>Headerless <code>DeniableVault</code> (<code>64 B</code> salts + dual <code>Argon2id</code> partitions over <code>XChaCha20-Poly1305</code>), folders, labels, drafts, and OS CSPRNG block wiping on burn</td>
+                  <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-vault"><code>crates/anonmail-vault</code></a></td>
+                </tr>
+                <tr>
+                  <td><code>anonmail-airlock</code></td>
+                  <td>Loopback-only SMTP (<code>127.0.0.1:2525</code>) and IMAP (<code>127.0.0.1:1143</code>) bridges plus RFC 5322 header, HTML, JPEG EXIF, and PNG metadata scrubber</td>
+                  <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-airlock"><code>crates/anonmail-airlock</code></a></td>
+                </tr>
+                <tr>
+                  <td><code>anonmail-daemon</code></td>
+                  <td>Headerless Noise TCP/HTTP transport, SOCKS5 Tor client, volatile <code>QuorumPeerServer</code>, strict-CSP <code>ClearnetGatewayServer</code>, and constant-rate <code>DaemonEngine</code></td>
+                  <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-daemon"><code>crates/anonmail-daemon</code></a></td>
+                </tr>
+                <tr>
+                  <td><code>anonmail-cli</code></td>
+                  <td>Unified <code>anonmail</code> CLI binary (13 subcommands), Ratatui terminal UI, and reproducible <code>examples/paper_bench.rs</code> suite</td>
+                  <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-cli"><code>crates/anonmail-cli</code></a></td>
+                </tr>
+                <tr>
+                  <td><code>anonmail-desktop</code></td>
+                  <td>Tauri v2 desktop binary (<code>org.anonmail.desktop</code>), <code>DesktopController</code> IPC bridge, and loopback <code>--headless-bridge</code> HTTP server</td>
+                  <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-desktop"><code>crates/anonmail-desktop</code></a></td>
+                </tr>
+                <tr>
+                  <td><code>desktop/</code></td>
+                  <td>React 19 + TypeScript + Vite three-pane desktop mail client (Obsidian dark and Archival Paper light themes, Vitest suite)</td>
+                  <td><a href="https://github.com/vindeckyy/anonmail/tree/main/desktop"><code>desktop/</code></a></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="apple-m4-benchmarks" class="doc-section">
+          <h2>Measured Apple M4 Microbenchmarks</h2>
+          <p>All numbers below were measured directly via <code>cargo run --release -p anonmail-cli --example paper_bench</code> using <code>rustc 1.99.1 (58cf8f9c3 2026-10-13)</code> on an Apple M4 host (<code>macos</code> / <code>aarch64</code>, macOS <code>27.2</code>, 8 CPUs) with <code>mlock</code> active (<code>mlocked=true</code>) and <code>KdfPreset::Production</code> (<code>Argon2id</code> <code>65536 KiB</code>, 3 iterations).</p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Subsystem</th>
+                  <th>Operation / Parameter</th>
+                  <th>Exact Size / Metric</th>
+                  <th>Samples (N)</th>
+                  <th>Median</th>
+                  <th>p95</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>VDPF Write</td>
+                  <td><code>VdpfKey::generate_write</code> (<code>d=10, M=1024</code>)</td>
+                  <td><code>4329 B</code> <code>k0</code> (<code>4350 B</code> RPC)</td>
+                  <td class="num-col">100</td>
+                  <td class="num-col">15.62 us</td>
+                  <td class="num-col">15.71 us</td>
+                </tr>
+                <tr>
+                  <td>VDPF Chaff</td>
+                  <td><code>VdpfKey::generate_chaff</code> (<code>d=10, M=1024</code>)</td>
+                  <td><code>4329 B</code> <code>k0</code> (<code>4608 B</code> frame)</td>
+                  <td class="num-col">100</td>
+                  <td class="num-col">16.19 us</td>
+                  <td class="num-col">16.29 us</td>
+                </tr>
+                <tr>
+                  <td>VDPF Eval</td>
+                  <td><code>VdpfKey::eval_and_prove</code> (<code>d=10</code>, <code>4.0 MiB</code> slab)</td>
+                  <td><code>4350 B</code> RPC</td>
+                  <td class="num-col">50</td>
+                  <td class="num-col">4.145 ms</td>
+                  <td class="num-col">4.511 ms</td>
+                </tr>
+                <tr>
+                  <td>VDPF Write</td>
+                  <td><code>VdpfKey::generate_write</code> (<code>d=12, M=4096</code>)</td>
+                  <td><code>4365 B</code> <code>k0</code> (<code>4386 B</code> RPC)</td>
+                  <td class="num-col">100</td>
+                  <td class="num-col">17.17 us</td>
+                  <td class="num-col">17.96 us</td>
+                </tr>
+                <tr>
+                  <td>VDPF Eval</td>
+                  <td><code>VdpfKey::eval_and_prove</code> (<code>d=12</code>, <code>16.0 MiB</code> slab)</td>
+                  <td><code>4386 B</code> RPC</td>
+                  <td class="num-col">30</td>
+                  <td class="num-col">16.509 ms</td>
+                  <td class="num-col">17.316 ms</td>
+                </tr>
+                <tr>
+                  <td>VDPF Write</td>
+                  <td><code>VdpfKey::generate_write</code> (<code>d=14, M=16384</code>)</td>
+                  <td><code>4401 B</code> <code>k0</code> (<code>4422 B</code> RPC)</td>
+                  <td class="num-col">100</td>
+                  <td class="num-col">15.92 us</td>
+                  <td class="num-col">16.04 us</td>
+                </tr>
+                <tr>
+                  <td>VDPF Eval</td>
+                  <td><code>VdpfKey::eval_and_prove</code> (<code>d=14</code>, <code>64.0 MiB</code> slab)</td>
+                  <td><code>4422 B</code> RPC</td>
+                  <td class="num-col">12</td>
+                  <td class="num-col">65.941 ms</td>
+                  <td class="num-col">67.094 ms</td>
+                </tr>
+                <tr>
+                  <td>XOR-PIR</td>
+                  <td><code>PirQueryPair::generate</code> (<code>M=1024</code>)</td>
+                  <td><code>128 B</code> mask (<code>512 B</code> batch-4)</td>
+                  <td class="num-col">200</td>
+                  <td class="num-col">1.00 us</td>
+                  <td class="num-col">1.04 us</td>
+                </tr>
+                <tr>
+                  <td>XOR-PIR</td>
+                  <td><code>eval_pir_batch</code> (<code>batch=4, M=1024</code>)</td>
+                  <td><code>16384 B</code> payload (<code>16896 B</code> frame)</td>
+                  <td class="num-col">100</td>
+                  <td class="num-col">301.98 us</td>
+                  <td class="num-col">402.92 us</td>
+                </tr>
+                <tr>
+                  <td>XOR-PIR</td>
+                  <td><code>recombine_pir</code> (<code>M=1024</code>)</td>
+                  <td><code>4096 B</code> slot</td>
+                  <td class="num-col">1000</td>
+                  <td class="num-col">0.12 us</td>
+                  <td class="num-col">0.17 us</td>
+                </tr>
+                <tr>
+                  <td>XOR-PIR</td>
+                  <td><code>PirQueryPair::generate</code> (<code>M=4096</code>)</td>
+                  <td><code>512 B</code> mask (<code>2048 B</code> batch-4)</td>
+                  <td class="num-col">200</td>
+                  <td class="num-col">1.50 us</td>
+                  <td class="num-col">1.50 us</td>
+                </tr>
+                <tr>
+                  <td>XOR-PIR</td>
+                  <td><code>eval_pir_batch</code> (<code>batch=4, M=4096</code>)</td>
+                  <td><code>16384 B</code> payload</td>
+                  <td class="num-col">60</td>
+                  <td class="num-col">1.357 ms</td>
+                  <td class="num-col">1.479 ms</td>
+                </tr>
+                <tr>
+                  <td>PQ Invite</td>
+                  <td><code>PendingContactInvite::generate</code></td>
+                  <td><code>1252 B</code> bundle (<code>1184 B</code> <code>ek</code>)</td>
+                  <td class="num-col">200</td>
+                  <td class="num-col">46.38 us</td>
+                  <td class="num-col">47.25 us</td>
+                </tr>
+                <tr>
+                  <td>PQ Intro</td>
+                  <td><code>BilateralRatchet::accept_invite</code> (<code>ML-KEM-768</code> + PURB)</td>
+                  <td><code>4096 B</code> Intro PURB</td>
+                  <td class="num-col">200</td>
+                  <td class="num-col">97.71 us</td>
+                  <td class="num-col">100.38 us</td>
+                </tr>
+                <tr>
+                  <td>PQ Decaps</td>
+                  <td><code>PendingContactInvite::complete_from_intro_purb</code></td>
+                  <td><code>168 B</code> <code>BilateralRatchet</code></td>
+                  <td class="num-col">200</td>
+                  <td class="num-col">82.79 us</td>
+                  <td class="num-col">93.29 us</td>
+                </tr>
+                <tr>
+                  <td>Ratchet</td>
+                  <td><code>BilateralRatchet::derive_send_for_epoch</code></td>
+                  <td>2 slots + keys</td>
+                  <td class="num-col">500</td>
+                  <td class="num-col">27.50 us</td>
+                  <td class="num-col">27.79 us</td>
+                </tr>
+                <tr>
+                  <td>Ratchet</td>
+                  <td><code>BilateralRatchet::peek_recv_for_epoch</code> (window)</td>
+                  <td><code>&lt;= 4</code> candidates</td>
+                  <td class="num-col">500</td>
+                  <td class="num-col">33.88 us</td>
+                  <td class="num-col">38.08 us</td>
+                </tr>
+                <tr>
+                  <td>Deniable</td>
+                  <td><code>forge_incoming_purb_as_recipient</code> (<code>3936 B</code> payload)</td>
+                  <td><code>4096 B</code> forged PURB</td>
+                  <td class="num-col">200</td>
+                  <td class="num-col">50.79 us</td>
+                  <td class="num-col">56.04 us</td>
+                </tr>
+                <tr>
+                  <td>PURB AEAD</td>
+                  <td><code>seal_purb_chunk</code> (<code>3936 B</code> payload, <code>XChaCha20</code> + <code>dv_mac</code>)</td>
+                  <td><code>4096 B</code> PURB</td>
+                  <td class="num-col">1000</td>
+                  <td class="num-col">11.96 us</td>
+                  <td class="num-col">13.50 us</td>
+                </tr>
+                <tr>
+                  <td>PURB AEAD</td>
+                  <td><code>open_purb_chunk</code> (<code>3936 B</code> payload, <code>XChaCha20</code> + <code>dv_mac</code>)</td>
+                  <td><code>4096 B</code> PURB</td>
+                  <td class="num-col">1000</td>
+                  <td class="num-col">12.29 us</td>
+                  <td class="num-col">12.46 us</td>
+                </tr>
+                <tr>
+                  <td>Vault</td>
+                  <td><code>DeniableVault::init</code> (<code>KdfPreset::Production</code>)</td>
+                  <td><code>8,388,672 B</code> (<code>8 MiB + 64 B</code>)</td>
+                  <td class="num-col">5</td>
+                  <td class="num-col">199.180 ms</td>
+                  <td class="num-col">205.751 ms</td>
+                </tr>
+                <tr>
+                  <td>Vault</td>
+                  <td><code>DeniableVault::open</code> (<code>Outer</code>, <code>Production</code>)</td>
+                  <td>1x <code>Argon2id</code> (<code>65536 KiB</code>, 3 iters)</td>
+                  <td class="num-col">5</td>
+                  <td class="num-col">78.302 ms</td>
+                  <td class="num-col">80.240 ms</td>
+                </tr>
+                <tr>
+                  <td>Vault</td>
+                  <td><code>DeniableVault::open</code> (<code>Inner</code>, <code>Production</code>)</td>
+                  <td>2x <code>Argon2id</code> (<code>65536 KiB</code>, 3 iters)</td>
+                  <td class="num-col">5</td>
+                  <td class="num-col">160.217 ms</td>
+                  <td class="num-col">162.753 ms</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="bandwidth-and-ram-scaling" class="doc-section">
+          <h2>Bandwidth and Locked RAM Scaling</h2>
+          <p>Each daemon exchanges <code>45,568 B</code> per epoch per Quorum Pair (<code>2 * (4608 + 256 + 1024 + 16896)</code>). Adjusting <code>--epoch-ms</code> trades message delivery latency directly against constant-rate bandwidth:</p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Epoch Interval (<code>--epoch-ms</code>)</th>
+                  <th>Steady Bandwidth (1 Quorum Pair)</th>
+                  <th>32-Epoch Offline Window</th>
+                  <th>Traffic per 24 Hours</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="num-col">10 s (10000 ms)</td>
+                  <td class="num-col">4.56 KB/s</td>
+                  <td class="num-col">5.3 min</td>
+                  <td class="num-col">~375.5 MiB/day</td>
+                </tr>
+                <tr>
+                  <td class="num-col">30 s (30000 ms, default)</td>
+                  <td class="num-col">1.52 KB/s</td>
+                  <td class="num-col">16.0 min</td>
+                  <td class="num-col">~125.2 MiB/day</td>
+                </tr>
+                <tr>
+                  <td class="num-col">60 s (60000 ms)</td>
+                  <td class="num-col">0.76 KB/s</td>
+                  <td class="num-col">32.0 min</td>
+                  <td class="num-col">~62.6 MiB/day</td>
+                </tr>
+                <tr>
+                  <td class="num-col">120 s (120000 ms)</td>
+                  <td class="num-col">0.38 KB/s</td>
+                  <td class="num-col">64.0 min</td>
+                  <td class="num-col">~31.3 MiB/day</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Quorum Peer Locked RAM Footprint by Domain Depth</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Domain Depth (<code>--domain-bits</code>)</th>
+                  <th>Slots per Epoch (<code>M = 2^d</code>)</th>
+                  <th>Single Slab Size</th>
+                  <th>Locked RAM at 32 Epochs</th>
+                  <th>Apple M4 VDPF Eval Median</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="num-col">d = 10 (default)</td>
+                  <td class="num-col">1,024</td>
+                  <td class="num-col">4 MiB</td>
+                  <td class="num-col">128 MiB</td>
+                  <td class="num-col">4.145 ms</td>
+                </tr>
+                <tr>
+                  <td class="num-col">d = 12</td>
+                  <td class="num-col">4,096</td>
+                  <td class="num-col">16 MiB</td>
+                  <td class="num-col">512 MiB</td>
+                  <td class="num-col">16.509 ms</td>
+                </tr>
+                <tr>
+                  <td class="num-col">d = 14 (maximum)</td>
+                  <td class="num-col">16,384</td>
+                  <td class="num-col">64 MiB</td>
+                  <td class="num-col">2,048 MiB</td>
+                  <td class="num-col">65.941 ms</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="whitepaper-and-spec" class="doc-section">
+          <h2>Formal Whitepaper PDF, SPEC.md, and Reproducing Benchmarks</h2>
+          <p>For complete formal security games, proof sketches, TikZ diagrams, and related-work comparisons across 7 systems, inspect the primary repository documents:</p>
+          <ul>
+            <li><a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">22-Page NMEP/1 Technical Whitepaper (<code>paper/nmep-paper.pdf</code>)</a></li>
+            <li><a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.tex">LaTeX Source (<code>paper/nmep-paper.tex</code>)</a></li>
+            <li><a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative Wire and Cryptographic Specification (<code>SPEC.md</code>)</a></li>
+            <li><a href="https://github.com/vindeckyy/anonmail/blob/main/DESIGN.md">UI Contrast and Design Specification (<code>DESIGN.md</code>)</a></li>
+          </ul>
+          <div class="code-block">
+            <div class="code-head">
+              <span class="code-lang">bash (Reproduce benchmarks and build whitepaper PDF)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code># Run the reproducible microbenchmark suite in release mode
+cargo run --release -p anonmail-cli --example paper_bench
+
+# Run workspace verification suite
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -- --nocapture
+npm --prefix desktop test
+
+# Recompile paper/nmep-paper.pdf with Tectonic
+tectonic -X compile paper/nmep-paper.tex</code></pre>
+          </div>
+        </section>
+
+        <nav class="page-pager" aria-label="Chapter pagination">
+          <a class="pager-link" href="cli-and-airlock.html">
+            <span class="pager-dir">Previous chapter</span>
+            <span class="pager-title">5. CLI &amp; Local Airlock</span>
+          </a>
+          <a class="pager-link" href="security-and-troubleshooting.html">
+            <span class="pager-dir">Next chapter</span>
+            <span class="pager-title">7. Security &amp; Troubleshooting</span>
+          </a>
+        </nav>
+      </article>
+    </main>
+
+    <aside class="toc-rail" aria-label="On this page">
+      <div class="toc-sticky">
+        <p class="toc-heading">On this page</p>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#wire-frame-sizes">Wire frame sizes</a></li>
+          <li><a class="toc-link" href="#purb-byte-layout">4096 B PURB layout</a></li>
+          <li><a class="toc-link" href="#vault-geometry">8 MiB + 64 B vault</a></li>
+          <li><a class="toc-link" href="#codebase-map">6-crate codebase map</a></li>
+          <li><a class="toc-link" href="#apple-m4-benchmarks">Apple M4 benchmarks</a></li>
+          <li><a class="toc-link" href="#bandwidth-and-ram-scaling">Bandwidth &amp; RAM scaling</a></li>
+          <li><a class="toc-link" href="#whitepaper-and-spec">Whitepaper &amp; SPEC.md</a></li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.1.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
+        <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Whitepaper PDF</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">SPEC.md</a>
+        <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md">SECURITY.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="docs-search-dialog" class="search-dialog" aria-labelledby="docs-search-title">
+    <div class="search-dialog-inner">
+      <div class="search-dialog-head">
+        <h2 id="docs-search-title" class="search-dialog-title">Search documentation</h2>
+        <button type="button" id="search-close-btn" class="dialog-close">Close</button>
+      </div>
+      <div class="search-form-row">
+        <label class="search-input-label" for="docs-search-input">Search AnonMail documentation</label>
+        <input id="docs-search-input" class="search-input" type="search" autocomplete="off" placeholder="Try VDPF, Clearnet URL, Thunderbird, or ulimit -l">
+      </div>
+      <div class="search-results-wrap">
+        <p id="docs-search-status" class="search-status" aria-live="polite"></p>
+        <div id="docs-search-results"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="assets/search-index.js" defer></script>
+  <script src="assets/docs.js" defer></script>
+</body>
+</html>
