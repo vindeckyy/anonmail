@@ -6,6 +6,7 @@
   <a href="https://github.com/vindeckyy/anonmail/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/vindeckyy/anonmail/ci.yml?branch=main&style=flat-square&label=CI&color=D49B35&labelColor=0F1215" alt="GitHub Actions CI status" width="86" height="20"></a>
   <a href="https://github.com/vindeckyy/anonmail/releases/latest"><img src="https://img.shields.io/github/v/release/vindeckyy/anonmail?style=flat-square&label=Release&color=D49B35&labelColor=0F1215" alt="Latest GitHub Release" width="108" height="20"></a>
   <a href="SPEC.md"><img src="https://img.shields.io/badge/Protocol-NMEP%2F1-D49B35?style=flat-square&labelColor=0F1215" alt="NMEP/1 Protocol Specification" width="120" height="20"></a>
+  <a href="paper/nmep-paper.pdf"><img src="https://img.shields.io/badge/Paper-NMEP%2F1%20PDF-D49B35?style=flat-square&label=Paper&color=D49B35&labelColor=0F1215" alt="NMEP/1 Technical Whitepaper PDF" width="120" height="20"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-ECEFF4?style=flat-square&labelColor=0F1215" alt="MIT or Apache 2.0 License" width="186" height="20"></a>
 </p>
 
@@ -15,7 +16,7 @@
 
 Instead of storing accounts or encrypted blobs in persistent mail queues, NMEP/1 replaces delivery with fixed-size epochs: daemons submit 4096-byte encrypted slots or zero-vector chaff on a steady schedule using Verifiable Distributed Point Functions (VDPF), read their own rendezvous slots via information-theoretic 2-server XOR Private Information Retrieval (XOR-PIR), and commit received messages into a headerless dual-passphrase vault.
 
-Read the formal wire specification in [SPEC.md](SPEC.md), the interface and contrast specification in [DESIGN.md](DESIGN.md), and the threat model in [SECURITY.md](SECURITY.md).
+Read the 22-page formal technical whitepaper in [paper/nmep-paper.pdf](paper/nmep-paper.pdf) ([LaTeX source](paper/nmep-paper.tex)), the normative wire specification in [SPEC.md](SPEC.md), the interface and contrast specification in [DESIGN.md](DESIGN.md), and the threat model in [SECURITY.md](SECURITY.md).
 
 ## Desktop App Preview and Downloads
 
@@ -38,6 +39,80 @@ All installers, standalone archives, and `SHA256SUMS.txt` checksum manifests are
 | **Windows (`x86_64`)** | `.msi`, `-setup.exe` | `anonmail-v0.1.0-x86_64-pc-windows-msvc.zip` | `SHA256SUMS.txt` |
 | **macOS Apple Silicon (`aarch64`)** | `.dmg`, `.app.tar.gz` | `anonmail-v0.1.0-aarch64-apple-darwin.tar.gz` | `SHA256SUMS.txt` |
 | **macOS Intel (`x86_64`)** | `.dmg`, `.app.tar.gz` | `anonmail-v0.1.0-x86_64-apple-darwin.tar.gz` | `SHA256SUMS.txt` |
+
+## Technical Whitepaper: Null-Mailbox Epoch Protocol (NMEP/1)
+
+Access the full `22`-page protocol specification and evaluation: **[Typeset Whitepaper PDF (`paper/nmep-paper.pdf`)](paper/nmep-paper.pdf)**, **[LaTeX Source (`paper/nmep-paper.tex`)](paper/nmep-paper.tex)**, and **[Benchmark Suite (`crates/anonmail-cli/examples/paper_bench.rs`)](crates/anonmail-cli/examples/paper_bench.rs)**.
+
+<p align="center"><a href="paper/nmep-paper.pdf"><img src="assets/paper-page1.png" alt="First page of the AnonMail NMEP/1 LaTeX whitepaper showing title, abstract, and table of contents" width="760" height="984"></a></p>
+
+### Abstract and Plain-Language Intuition
+
+Conventional email standards (SMTP, IMAP) and encrypted overlays (OpenPGP, S/MIME, hosted encrypted webmail) protect message bodies while leaving four metadata surfaces exposed under subpoena or passive surveillance: persistent account rows and MX directories, delivery timing and ciphertext size correlation, server-retained mail stores on disk, and non-repudiable public digital signatures proving authorship. NMEP/1 eliminates server accounts, disk queues, and public sender signatures across five coordinated layers while keeping clearnet discoverability and standard mail-client workflows.
+
+Every technical section of the whitepaper opens with a plain-language analogy before presenting exact wire encodings, security games, proof sketches, and engineering boundaries:
+
+1. **Blind writes and anti-poisoning volatile slabs (`VDPF` + `verify_cs`)**: Picture two escrow clerks holding a `1024`-slot ledger (`4096` B per slot) strictly in locked RAM (`libc::mlock` / `VirtualLock`). Each `30`-second epoch, a client expands two `128`-bit root seeds down a `10`-level `BLAKE3` binary tree so `1023` off-path leaves cancel under XOR and only secret slot `alpha` receives a `4096`-byte Padded Uniform Random Blob (`PURB`); idle daemons send `VdpfKey::generate_chaff` targeting zero (`0^4096`) in identical `4608`-byte Noise frames. At `60%` through each epoch, Peer 0 and Peer 1 compare a `32`-byte Eurocrypt 2022 `verify_cs` digest (`pi`, `cw_digest`) to discard multi-slot Byzantine tampering without learning `alpha`, and fill empty zero slots with coordinated OS CSPRNG bytes so sealed RAM stays near `~7.99` bits/byte entropy.
+2. **Information-theoretic private reads (`2-Server XOR-PIR`)**: Two librarians in separate rooms hold identical copies of the sealed slab. To fetch slot `alpha`, a client sends a coin-flip bitmask `q_0` to Peer 0 and flips only bit `alpha` in `q_1 = q_0 xor e_alpha` for Peer 1, padded into fixed `FIXED_PIR_BATCH_SIZE = 4` batches (`1024` B request, `16896` B response). Branchless `64`-bit word masking cancels all unrequested rows under `R_0 xor R_1`, yielding unconditional single-server read privacy (`I(alpha; q_b) = 0`) against unbounded quantum adversaries.
+3. **Post-quantum ratchets and offline authorship deniability (`X25519 + ML-KEM-768` + `dv_mac`)**: Out-of-band `nmep1:` invites and `1`-RTT oblivious introductions pair `X25519` with NIST FIPS 203 `ML-KEM-768` (`1184` B encapsulation key, `1088` B ciphertext) against retrospective quantum decryption, advancing slot coordinates and secrets across epochs with DH ratcheting bounded to `MAX_SKIP_EPOCHS = 32`. Instead of asymmetric signatures, every `4096`-byte PURB carries a symmetric keyed `BLAKE3` designated-verifier MAC (`dv_mac`), so a recipient can run `forge_incoming_purb_as_recipient` offline to produce an identically distributed incoming PURB.
+4. **Coercion-resistant storage, candid physical caveats, and Clearnet Email URLs**: Accepted mail resides in a headerless fixed-size `DeniableVault` (`64 + 2 * N * 4096` bytes, `8 MiB + 64 B` at `N = 1024`) initialized with OS CSPRNG bytes and isolating `Outer` (decoy) and `Inner` (real) `Argon2id` partitions (`65536 KiB`, `3` iterations) behind a loopback (`127.0.0.1`) airlock scrubbing trace headers, timezones, tracking HTML, and JPEG/PNG EXIF chunks. The whitepaper explicitly documents physical media caveats on APFS/ZFS/Btrfs copy-on-write snapshots, SSD FTL wear-leveling remapping, and multi-snapshot diffs, alongside self-hosted Clearnet Email URLs (`/.well-known/nmep/<handle>`, strict-CSP `/u/<handle>` browser drops, and `/nmep/v1/quorum` HTTP Noise RPC) that operate without central accounts.
+
+### Whitepaper Section Guide
+
+| Section | Focus Question | Formal Construction / Analysis |
+|---|---|---|
+| **1. Introduction: Why Encrypted Email Still Fails Under Compulsion** | Which metadata survives SMTP, IMAP, OpenPGP, S/MIME, and hosted webmail? | Four-surface leakage taxonomy, five-layer NMEP/1 overview, and paper roadmap |
+| **2. Background, Intuitive Building Blocks, and Related Systems** | How do DPFs, XOR-PIR, ML-KEM-768, DV-MACs, and PURBs complement mixnets and DC-nets? | Five-primitive intuition relay and Table 1 comparing 7 systems across 8 axes |
+| **3. System Architecture, Threat Model, and Impossibility Limits** | What can non-colluding volatile quorums guarantee, and where do hard boundaries sit? | TikZ Figure 1 frame lifecycle, four adversary games (`Exp^sub`, `Exp^net`, `Exp^byz`, `Exp^loc`), `2`-of-`2` vs `2k`-of-`2k` collusion, and trilemma limits |
+| **4. Constant-Rate Blind Writes and Anti-Poisoning Volatile Slabs** | How do peers accept single-slot writes while rejecting slab poisoning without leaking slot indices? | Exact `BLAKE3` BGI16 construction, `verify_cs` epoch seal (Prop. 1, Thm. 1), post-seal CSPRNG fill, `mlock` discipline, and collision math |
+| **5. Information-Theoretic Private Reads via Batched Two-Server XOR-PIR** | How do clients poll slots privately against unbounded quantum observers? | `q_1 = q_0 xor e_alpha`, `FIXED_PIR_BATCH_SIZE = 4` padding, branchless `u64` masking, and Thm. 2 (`I(alpha; q_b) = 0`) |
+| **6. Post-Quantum Rendezvous Ratchet, PURB Geometry, and Deniability** | How are forward secrecy, quantum resistance, and non-attribution achieved together? | `1`-RTT `X25519 + ML-KEM-768` intro, `INTRO_BUCKET_SIZE = 4`, TikZ Figure 2 (`4096` B PURB + `merkle_root`), Prop. 2, and Thm. 3 (`Sim_recv`) |
+| **7. Coercion-Resistant Dual-Partition Storage and the Localhost Airlock** | How does local storage isolate decoy vs real mail, and what physical limits remain? | `64 + 2*N*4096` `DeniableVault`, `burn_after_read` overwrite, APFS/ZFS CoW, SSD FTL, multi-snapshot caveats, and `127.0.0.1` scrubbing airlock |
+| **8. Self-Hosted Clearnet Email URLs Without Central Mail Providers** | How can operators publish reachable web and daemon addresses without mail accounts? | `/.well-known/nmep/<handle>` `ClearnetBeacon`, strict-CSP `/u/<handle>` web drops, `/nmep/v1/quorum` HTTP Noise, and TikZ Figure 3 trust boundaries |
+| **9. Reference Implementation and Reproducible Evaluation** | What latency, memory, and wire bandwidth does the Rust + Tauri v2 codebase achieve? | 6-crate LoC summary, Table 2 measured microbenchmarks, Table 3 + TikZ Figure 4 bandwidth/RAM scaling (`1.52 KB/s` at `30 s`) |
+| **10. Limitations, Open Research Problems, and Conclusion** | Which open research problems remain beyond Release `v0.1.0`? | Blind VOPRF/RSA rate-limiting tokens, mobile background wake, multi-device stateless sync, and Tamarin/ProVerif verification |
+
+### Measured Reference Microbenchmarks
+
+Measured directly via `cargo run --release -p anonmail-cli --example paper_bench` (`rustc 1.99.1 (58cf8f9c3 2026-10-13)`) on an `Apple M4` host (`macos` / `aarch64`, macOS `27.2`, `8` CPUs) with `mlock` active (`mlocked=true`) and `KdfPreset::Production` (`Argon2id` `65536 KiB`, `3` iterations; measured whole-file Shannon entropy `7.999978 bits/byte` across `8,388,672` B). Steady-state padded wire traffic totals `45,568` B/epoch (`1.52 KB/s` at default `30 s` cadence).
+
+| Subsystem | Operation / Parameter | Exact Size / Metric | Samples (`N`) | Median | p95 |
+|---|---|---|---|---|---|
+| **VDPF Write** | `VdpfKey::generate_write` (`d=10, M=1024`) | `4329 B` `k0` (`4350 B` RPC) | `100` | `15.62 us` | `15.71 us` |
+| **VDPF Chaff** | `VdpfKey::generate_chaff` (`d=10, M=1024`) | `4329 B` `k0` (`4608 B` frame) | `100` | `16.19 us` | `16.29 us` |
+| **VDPF Eval** | `VdpfKey::eval_and_prove` (`d=10`, `4.0 MiB` slab) | `4350 B` RPC | `50` | `4.145 ms` | `4.511 ms` |
+| **VDPF Write** | `VdpfKey::generate_write` (`d=12, M=4096`) | `4365 B` `k0` (`4386 B` RPC) | `100` | `17.17 us` | `17.96 us` |
+| **VDPF Eval** | `VdpfKey::eval_and_prove` (`d=12`, `16.0 MiB` slab) | `4386 B` RPC | `30` | `16.509 ms` | `17.316 ms` |
+| **VDPF Write** | `VdpfKey::generate_write` (`d=14, M=16384`) | `4401 B` `k0` (`4422 B` RPC) | `100` | `15.92 us` | `16.04 us` |
+| **VDPF Eval** | `VdpfKey::eval_and_prove` (`d=14`, `64.0 MiB` slab) | `4422 B` RPC | `12` | `65.941 ms` | `67.094 ms` |
+| **XOR-PIR** | `PirQueryPair::generate` (`M=1024`) | `128 B` mask (`512 B` batch-4) | `200` | `1.00 us` | `1.04 us` |
+| **XOR-PIR** | `eval_pir_batch` (`batch=4, M=1024`) | `16384 B` payload (`16896 B` frame) | `100` | `301.98 us` | `402.92 us` |
+| **XOR-PIR** | `recombine_pir` (`M=1024`) | `4096 B` slot | `1000` | `0.12 us` | `0.17 us` |
+| **XOR-PIR** | `PirQueryPair::generate` (`M=4096`) | `512 B` mask (`2048 B` batch-4) | `200` | `1.50 us` | `1.50 us` |
+| **XOR-PIR** | `eval_pir_batch` (`batch=4, M=4096`) | `16384 B` payload | `60` | `1.357 ms` | `1.479 ms` |
+| **PQ Invite** | `PendingContactInvite::generate` | `1252 B` bundle (`1184 B` `ek`) | `200` | `46.38 us` | `47.25 us` |
+| **PQ Intro** | `BilateralRatchet::accept_invite` (`ML-KEM-768` + PURB) | `4096 B` Intro PURB | `200` | `97.71 us` | `100.38 us` |
+| **PQ Decaps** | `PendingContactInvite::complete_from_intro_purb` | `168 B` `BilateralRatchet` | `200` | `82.79 us` | `93.29 us` |
+| **Ratchet** | `BilateralRatchet::derive_send_for_epoch` | `2` slots + keys | `500` | `27.50 us` | `27.79 us` |
+| **Ratchet** | `BilateralRatchet::peek_recv_for_epoch` (window) | `<= 4` candidates | `500` | `33.88 us` | `38.08 us` |
+| **Deniable** | `forge_incoming_purb_as_recipient` (`3936 B` payload) | `4096 B` forged PURB | `200` | `50.79 us` | `56.04 us` |
+| **PURB AEAD** | `seal_purb_chunk` (`3936 B` payload, `XChaCha20` + `dv_mac`) | `4096 B` PURB | `1000` | `11.96 us` | `13.50 us` |
+| **PURB AEAD** | `open_purb_chunk` (`3936 B` payload, `XChaCha20` + `dv_mac`) | `4096 B` PURB | `1000` | `12.29 us` | `12.46 us` |
+| **Vault** | `DeniableVault::init` (`KdfPreset::Production`) | `8388672 B` (`8 MiB + 64 B`) | `5` | `199.180 ms` | `205.751 ms` |
+| **Vault** | `DeniableVault::open` (`Outer`, `Production`) | `1x` `Argon2id` (`65536 KiB`, `3` iters) | `5` | `78.302 ms` | `80.240 ms` |
+| **Vault** | `DeniableVault::open` (`Inner`, `Production`) | `2x` `Argon2id` (`65536 KiB`, `3` iters) | `5` | `160.217 ms` | `162.753 ms` |
+
+### Build the PDF and Reproduce Benchmarks
+
+```bash
+# Build paper/nmep-paper.pdf directly with Tectonic (tested on Tectonic 0.17.0)
+tectonic -X compile paper/nmep-paper.tex
+# Or using the Makefile inside paper/
+make -C paper
+
+# Run the reproducible microbenchmark suite in release mode
+cargo run --release -p anonmail-cli --example paper_bench
+```
 
 ## Protocol Comparison
 
@@ -115,6 +190,7 @@ For single-command local setup, `anonmail host` spawns an embedded Quorum Pair a
 | `SPEC.md` | Normative `NMEP/1` wire format, constants, cryptography, and threat limits | [SPEC.md](SPEC.md) |
 | `DESIGN.md` | TUI, Clearnet Web Drop, and Desktop design rationale and verified WCAG AA contrast tables | [DESIGN.md](DESIGN.md) |
 | `SECURITY.md` | Vulnerability reporting policy, primitive inventory, and explicit threat boundaries | [SECURITY.md](SECURITY.md) |
+| `paper/` | `22`-page `NMEP/1` technical whitepaper (`nmep-paper.tex`, compiled `nmep-paper.pdf`, `Makefile`) | [paper/nmep-paper.pdf](paper/nmep-paper.pdf) |
 
 ## Quick Start
 

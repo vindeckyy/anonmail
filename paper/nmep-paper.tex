@@ -1,0 +1,1070 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,array,tabularx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[
+  colorlinks=true,
+  linkcolor=nmepnavy,
+  citecolor=nmepnavy,
+  urlcolor=nmepnavy,
+  pdftitle={NMEP/1: Null-Mailbox Epoch Protocol Specification and Reference Analysis},
+  pdfauthor={AnonMail Project}
+]{hyperref}
+
+% Scholarly archival color palette harmonized with AnonMail Archival Paper theme
+\definecolor{nmepnavy}{HTML}{16324F}
+\definecolor{nmepbronze}{HTML}{8A5600}
+\definecolor{nmepbg}{HTML}{F7F5F0}
+\definecolor{nmepborder}{HTML}{B89352}
+\definecolor{nmepfill}{HTML}{EDF2F7}
+\definecolor{nmepalert}{HTML}{B42318}
+\definecolor{nmepmuted}{HTML}{4A5568}
+\definecolor{nmepgreen}{HTML}{1B5E20}
+
+% Safe flag macro immune to TeX en-dash ligatures
+\newcommand{\flag}[1]{\texttt{-{}-#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\xor}{\oplus}
+\newcommand{\bits}{\{0,1\}}
+\newcommand{\uniform}{\xleftarrow{\$}}
+\newcommand{\NMEP}{\text{NMEP/1}}
+\newcommand{\BLAKE}{\text{BLAKE3}}
+\newcommand{\XChaCha}{\text{XChaCha20-Poly1305}}
+\newcommand{\MLKEM}{\text{ML-KEM-768}}
+
+% Theorem environments (IACR ePrint style)
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem{remark}{Remark}
+
+% Clean, dependency-free framed box for plain-language intuition sections
+\newsavebox{\intuitionboxsave}
+\newenvironment{intuitionbox}[1][Conceptual Overview]{%
+  \par\smallskip\noindent
+  \begin{lrbox}{\intuitionboxsave}%
+  \begin{minipage}{\dimexpr\textwidth-2\fboxsep-2\fboxrule-8pt\relax}%
+  \small\setlength{\parskip}{2.5pt}%
+  \noindent\textbf{\textcolor{nmepbronze}{Plain-Language Intuition: #1.}}\par\vspace{2pt}
+}{%
+  \end{minipage}%
+  \end{lrbox}%
+  \fcolorbox{nmepborder}{nmepbg}{%
+    \hspace{2pt}\usebox{\intuitionboxsave}\hspace{2pt}%
+  }%
+  \par\smallskip
+}
+
+\setlist{nosep, leftmargin=1.5em}
+\setlength{\emergencystretch}{2.5em}
+\setlength{\intextsep}{7pt plus 2pt minus 2pt}
+\setcounter{tocdepth}{1}
+
+\title{%
+  \vspace{-3.2em}
+  {\small\textcolor{nmepmuted}{\textsc{Technical Whitepaper and Protocol Specification}}}\\[0.3em]
+  \textbf{\Large NMEP/1: Null-Mailbox Email Without Server State,\\
+  Traffic Leakage, or Cryptographic Proof of Authorship}%
+}
+\author{%
+  AnonMail Project\\[-0.15em]
+  \small\texttt{https://github.com/vindeckyy/anonmail}%
+}
+\date{\vspace{-0.3em}December 2026 (Protocol Version NMEP/1, Release v0.1.0)}
+
+\begin{document}
+
+\maketitle
+\vspace{-1.6em}
+
+\begin{abstract}
+\vspace{-0.5em}
+\noindent Conventional email protocols (SMTP, IMAP) and encrypted overlays (OpenPGP, S/MIME, hosted encrypted webmail) protect payload bytes while exposing four metadata surfaces under surveillance or subpoena: persistent server account tables, durable ciphertext mailboxes on disk, correlated message timing and size spikes, and non-repudiable public digital signatures proving authorship. We present \textbf{NMEP/1} (Null-Mailbox Epoch Protocol v1) and its reference implementation \textbf{AnonMail}, eliminating server accounts, mail queues, and asymmetric sender signatures while retaining clearnet discovery and standard mail-client compatibility.
+
+NMEP/1 replaces mail servers with pairs of non-colluding relays holding fixed-size, page-locked (\code{mlock}) volatile RAM slabs across discrete epochs ($M = 2^d = 1024$ slots of $4096$~B by default). Every online daemon emits one fixed-length ($4608$~B inner frame) Verifiable Distributed Point Function (VDPF) write per epoch carrying a $4096$~B Padded Uniform Random Blob (PURB) or zero-vector chaff, guarded against multi-slot slab poisoning by a $32$-byte Eurocrypt~2022 \code{verify\_cs} proof at epoch seal. Recipients retrieve messages with information-theoretic single-server privacy via fixed $4$-mask batches of two-server XOR-PIR. Bilateral rendezvous combines \code{X25519} and NIST FIPS~203 \MLKEM{} in a 1-RTT oblivious introduction, advances slot coordinates and keys via a Diffie-Hellman ratchet bounded to $32$ skipped epochs, and authenticates chunks solely via designated-verifier \BLAKE{} MACs so recipients can forge identical transcripts locally. Accepted mail resides in a dual-passphrase \code{DeniableVault} (\code{Argon2id} + \XChaCha{}) behind a loopback SMTP/IMAP airlock. We formalize privacy, anti-poisoning, and offline deniability, document storage and collusion limits, evaluate our $6$-crate Rust and Tauri~v2 implementation, and verify a $1.52\text{ KB/s}$ steady-state client wire rate at $30\text{ s}$ cadence.
+\end{abstract}
+
+\vspace{-0.4em}
+{\small\setlength{\parskip}{0pt}\tableofcontents}
+\newpage
+
+% ============================================================================
+\section{Introduction: Why Encrypted Email Still Fails Under Compulsion}
+\label{sec:intro}
+% ============================================================================
+
+\begin{intuitionbox}[The Locked-Briefcase Postal Analogy]
+Imagine mailing a report inside an unbreakable titanium briefcase. A postal inspector cannot open the briefcase, yet its exterior still exposes four incriminating facts: the sender's return address, the recipient's mailbox number, the postmark weight and timestamp at each sorting hub, and a notarized public wax seal proving who mailed it. Even if the briefcase stays locked forever, subpoenaing the post office recovers the social graph, send cadence, and sender identity. Encrypted email over SMTP and IMAP resembles that briefcase: cryptography protects prose while the postal infrastructure leaks nearly everything else.
+\end{intuitionbox}
+
+Electronic mail separates body confidentiality from transport privacy. Standards such as SMTP~(RFC~5321~\cite{rfc5321}), IMF~(RFC~5322~\cite{rfc5322}), and IMAP~(RFC~9051~\cite{rfc9051}) rely on store-and-forward relays; OpenPGP~\cite{rfc9580}, S/MIME, and hosted webmail leave four metadata surfaces intact under subpoena or passive wire observation:
+
+\begin{enumerate}
+  \item \textbf{Persistent account directories and DNS footprints.} Mail addresses bind user handles to MX records and server account rows, immediately revealing account existence, creation times, and quotas upon compulsion.
+  \item \textbf{Social graph and delivery-cadence correlation.} Unencrypted \code{MAIL FROM} and \code{RCPT TO} envelopes, \code{Received} trace headers, and variable ciphertext sizes expose communication pairs, local timezones, and burst correlation across links.
+  \item \textbf{Server-retained ciphertext stores.} Mail servers persist encrypted envelopes on disk, backups, and replication logs across months or years, enabling retrospective seizure.
+  \item \textbf{Non-repudiable cryptographic signatures.} OpenPGP, S/MIME, and DKIM attach asymmetric signatures (\code{Ed25519}, \code{RSA}, \code{ECDSA}) that transform leaked ciphertexts into third-party courtroom proof of authorship.
+\end{enumerate}
+
+\paragraph{The NMEP/1 Approach.}
+This paper specifies \textbf{NMEP/1} (Null-Mailbox Epoch Protocol v1) and its reference implementation \textbf{AnonMail} (Release~v0.1.0). Rather than patching headers onto SMTP relays, NMEP/1 replaces persistent mail providers with pairs of non-colluding volatile relays (\emph{Quorum Pairs}) holding page-locked (\code{mlock}) RAM matrices across a $32$-epoch sliding window ($4\text{ MiB}$ per epoch, $128\text{ MiB}$ total at default parameters), writing zero disk files and storing zero user accounts. Five coordinated mechanisms eliminate the four metadata surfaces above: constant-rate \BLAKE{} VDPF blind writes~\cite{bgi16} with Eurocrypt~2022 \code{verify\_cs} anti-poisoning proofs~\cite{vdpf22} and post-seal CSPRNG slot randomization; constant-time batched two-server XOR-PIR reads~\cite{chor95}; a hybrid post-quantum (\code{X25519 + ML-KEM-768}~\cite{fips203}) bilateral ratchet using designated-verifier \BLAKE{} MACs inside headerless $4096$-byte PURBs~\cite{purb19}; a fixed-size dual-passphrase \code{DeniableVault} behind a loopback (\code{127.0.0.1}) sanitizing SMTP/IMAP airlock; and optional self-hosted clearnet URL beacons (\code{/.well-known/nmep/<handle>}) with strict-CSP browser drop endpoints and fixed-frame HTTP Noise quorum RPC.
+
+\paragraph{Paper Roadmap.}
+Section~\ref{sec:background} reviews building blocks and contrasts NMEP/1 against six systems (Table~\ref{tab:comparison}). Section~\ref{sec:arch} defines the architecture (Figure~\ref{fig:arch}), formal threat games, and impossibility boundaries. Sections~\ref{sec:vdpf}\mbox{-}\ref{sec:ratchet} specify VDPF blind writes, two-server XOR-PIR, and the post-quantum deniable ratchet (Figure~\ref{fig:purb}). Sections~\ref{sec:vault} and~\ref{sec:clearnet} detail the dual-partition vault, storage forensics, localhost airlock, and clearnet beacons (Figure~\ref{fig:clearnet}). Sections~\ref{sec:eval} and~\ref{sec:conclusion} evaluate the $6$-crate Rust and Tauri~v2 implementation (Tables~\ref{tab:bench}\mbox{-}\ref{tab:scaling}, Figure~\ref{fig:scaling}) and outline open research problems.
+
+% ============================================================================
+\section{Background, Intuitive Building Blocks, and Related Systems}
+\label{sec:background}
+% ============================================================================
+
+\begin{intuitionbox}[Five Primitives Working in Relay]
+Each layer of NMEP/1 solves one narrow failure mode of traditional email using a specialized cryptographic primitive. (1)~A \emph{Distributed Point Function (VDPF)} gives two blind clerks coded instruction sheets that sum across a $1024$-row ledger so $1023$ rows cancel to zero and one secret row updates by the sender's ciphertext, while a $32$-byte checksum verifies no extra rows were tampered with. (2)~\emph{Two-Server XOR-PIR} lets two librarians holding identical ledgers evaluate a coin-flip checklist differing at only one target row~$\alpha$, canceling all other rows under XOR. (3)~A \emph{Hybrid Post-Quantum KEM} locks each intro capsule with both an elliptic-curve padlock (\code{X25519}) and a lattice padlock (\MLKEM{}) against retrospective quantum decryption. (4)~A \emph{Designated-Verifier MAC} acts like a symmetric shared stamp rather than a personal seal, letting either partner generate identical transcripts locally. (5)~\emph{PURBs} pack headers, payload chunks, and random padding inside uniform $4096$-byte envelopes lacking cleartext magic bytes or size markers.
+\end{intuitionbox}
+
+\subsection{Cryptographic Building Blocks}
+
+\paragraph{Function Secret Sharing and Verifiable DPFs.}
+A $2$-party Distributed Point Function (DPF), formalized efficiently by Boyle, Gilboa, and Ishai (BGI16)~\cite{bgi16}, splits a point function $f_{\alpha,\beta}: [0, M) \to \bits^{8L}$ satisfying $f_{\alpha,\beta}(\alpha) = \beta$ and $f_{\alpha,\beta}(x) = 0^{8L}$ for $x \neq \alpha$ into two compact keys $(k_0, k_1)$ of size $O(\lambda \log M + L)$. Each party expands a binary Pseudorandom Generator (PRG) tree of depth $d = \log_2 M$ in $O(M)$ symmetric operations so their leaf vectors XOR to $f_{\alpha,\beta}$, while a single key $k_b$ is computationally indistinguishable from a uniform string hiding both $\alpha$ and $\beta$. Because bare BGI16 keys allow a malicious client to craft asymmetric correction words writing non-zero values into many slots simultaneously, de Castro and Polychroniadou~\cite{vdpf22} introduced Verifiable DPFs (VDPFs) that append a single hash-based verification check (\code{verify\_cs}) verifying single-point support across all $M$ leaves without leaking $\alpha$.
+
+\paragraph{Two-Server Information-Theoretic XOR-PIR.}
+Chor, Goldreich, Kushilevitz, and Sudan~\cite{chor95} showed that when a public database $D \in (\bits^{8L})^M$ is replicated identically across two non-colluding servers, a client can retrieve $D[\alpha]$ with $O(M)$ communication bits (specifically $M$~bits up, $L$~bytes down) and zero computational assumptions. Unlike single-server lattice or homomorphic PIR, two-server XOR-PIR requires only bitwise XOR over $64$-bit CPU words, executes in microseconds for $M \le 16384$, and resists quantum adversaries unconditionally because each query string is marginally uniform over $\bits^M$.
+
+\paragraph{Hybrid Post-Quantum Key Encapsulation.}
+With large-scale fault-tolerant quantum computers threatening discrete logarithms via Shor's algorithm, adversaries today can harvest encrypted traffic for retrospective decryption ("harvest now, decrypt later"). NIST standardized Module-Lattice-Based Key-Encapsulation Mechanism (\MLKEM{}, FIPS~203~\cite{fips203}) to provide IND-CCA2 security under Module Learning With Errors (MLWE). Combining \MLKEM{} with classical \code{X25519}~\cite{bernstein06} via a domain-separated key-derivation combiner (\BLAKE{}~\cite{blake3}) preserves confidentiality whenever either primitive holds.
+
+\paragraph{Designated-Verifier Authentication and PURBs.}
+Public signatures bind a document globally to a verifying key, conflicting with plausible authorship deniability~\cite{otr04}. Message Authentication Codes (MACs) keyed with symmetric session secrets (designated-verifier MACs) authenticate the peer while allowing the recipient's simulator to fabricate indistinguishable transcripts. Complementarily, Padded Uniform Random Blobs (PURBs)~\cite{purb19} pack encrypted headers, payloads, and padding without cleartext magic numbers or framing lengths so ciphertexts resemble uniform random strings.
+
+\subsection{Comparison with Related Systems}
+
+Table~\ref{tab:comparison} contrasts NMEP/1 with six deployed and academic systems. Chaumian mixnets~\cite{chaum81} and Loopix~\cite{loopix17} delay and permute onion packets across mix cascades with low bandwidth cost, yet Loopix providers still retain per-user identities and persistent mailbox queues on disk without PIR reads or deniable local storage. Riposte~\cite{riposte15} pioneered DPF blind writes into epoch tables for anonymous broadcast; NMEP/1 adapts that epoch-write paradigm to bilateral email by replacing audit roundtrips with Eurocrypt~2022 \code{verify\_cs} checks, pairing writes with two-server XOR-PIR reads, and enforcing strictly volatile RAM slabs. Pung~\cite{pung16} achieves single-server computational PIR over a key-value store, whereas NMEP/1 hides write positions from servers via VDPF and uses information-theoretic two-server XOR-PIR with PQ ratchets. Finally, DIME~\cite{dime13} and hosted encrypted webmail (Proton Mail, Tuta) retain account rows, durable server ciphertexts, and arrival timing, whereas NMEP/1 removes persistent server state while keeping clearnet URLs and loopback SMTP/IMAP bridging.
+
+\begin{table}[t]
+\centering
+\caption{Comparison of email and metadata-private messaging systems across eight security and operational axes. ``DV-MAC'' denotes symmetric designated-verifier authentication; ``IT'' denotes information-theoretic single-server privacy.}
+\label{tab:comparison}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.82cm} *{8}{>{\raggedright\arraybackslash}X}@{}}
+\toprule
+\textbf{System} & \textbf{Server Accts} & \textbf{Server Disk} & \textbf{Timing Hiding} & \textbf{Blind Write} & \textbf{Private Read} & \textbf{Deniable Author} & \textbf{Local Vault} & \textbf{Clearnet Drop} \\
+\midrule
+SMTP + PGP & Persistent & Persistent & None & None & None & No (Sig.) & Plain/Pass & MX relay \\
+Proton / Tuta & Persistent & Persistent & None & None & None & Optional & Passphrase & Webmail \\
+DIME~\cite{dime13} & Minimized & Persistent & Limited & None & None & Optional & Client-side & Federated \\
+Loopix~\cite{loopix17} & Provider ID & Per-user Q & Poisson cover & Onion mix & Provider fetch & No & Unspecified & No \\
+Riposte~\cite{riposte15} & None & Epoch DB & Epoch rate & DPF + audit & Broadcast & N/A (Anon.) & None & No \\
+Pung~\cite{pung16} & None & KV store & Epoch sync & Direct tuple & Comp. PIR & Shared MAC & None & No \\
+\textbf{NMEP/1} & \textbf{None} & \textbf{0 (RAM)} & \textbf{Constant} & \textbf{VDPF} & \textbf{\mbox{2-Srv} IT PIR} & \textbf{\mbox{DV-MAC}} & \textbf{\mbox{Dual-Part.}} & \textbf{URL + HTTP} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ============================================================================
+\section{System Architecture, Threat Model, and Impossibility Limits}
+\label{sec:arch}
+% ============================================================================
+
+\begin{intuitionbox}[Separation of Powers Across Volatile Relays]
+Think of a Quorum Pair as two escrow clerks in separate legal jurisdictions who never share raw client envelopes. Every thirty seconds, every online daemon hands Clerk~0 one half of a cryptographic puzzle and Clerk~1 the other half, and poses a randomized subset question over the preceding epoch. Neither clerk writes to disk or keeps a user directory; slabs exist only in locked volatile memory for $32$ epochs ($16$~minutes) before erasure. Seizing either clerk yields random-looking noise with zero usernames, timestamps, or communication links.
+\end{intuitionbox}
+
+\subsection{Architecture and Fixed-Frame Epoch Lifecycle}
+
+Figure~\ref{fig:arch} illustrates the complete NMEP/1 architecture spanning the local client node, fixed-frame wire transports, and Quorum Pair relays. On the client host, mail enters either through the desktop GUI (\code{anonmail-desktop}), the terminal UI or CLI (\code{anonmail-cli}), or the loopback-only SMTP airlock (\code{127.0.0.1:2525}) managed by \code{anonmail-airlock}. After stripping headers, tracking HTML, and image metadata, \code{DaemonEngine} serializes the \code{SanitizedEnvelope} using \code{postcard}, splits it into up to $1024$ chunks of capacity $\le 3936$~B, seals each chunk into a $4096$-byte PURB under the recipient contact's active \code{BilateralRatchet}, and enqueues chunks into a FIFO work queue.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw=nmepnavy, rounded corners=2pt, fill=nmepfill, align=center, inner sep=4pt, line width=0.6pt, text width=4.65cm},
+  peer/.style={draw=nmepbronze, rounded corners=2pt, fill=nmepbg, align=center, inner sep=4pt, line width=0.7pt, text width=4.35cm},
+  arr/.style={-{Stealth[length=2.0mm]}, line width=0.65pt, draw=nmepnavy},
+  biarr/.style={{Stealth[length=1.9mm]}-{Stealth[length=1.9mm]}, line width=0.65pt, draw=nmepbronze}
+]
+  % Left column anchored relative to daemon so boxes NEVER touch or wrap mid-word
+  \node[box] (daemon) at (2.45, 3.85)
+    {\textbf{DaemonEngine}\\FIFO Queue + \code{ChunkAssembler}\\\code{BilateralRatchet} (\code{X25519+ML-KEM})\\Constant-Rate Tick ($T_{\text{epoch}} = 30\text{ s}$)};
+  \node[box, above=0.58cm of daemon] (airlock)
+    {\textbf{Localhost Airlock \& UIs}\\SMTP \code{127.0.0.1:2525}, IMAP \code{:1143}\\Tauri v2 Desktop / Ratatui TUI};
+  \node[box, below=0.58cm of daemon] (vault)
+    {\textbf{DeniableVault}\\Fixed $64 + 2N\cdot 4096$~B on disk\\Outer Decoy / Inner (\code{Argon2id})};
+
+  \draw[arr] (airlock) -- node[right, font=\scriptsize]{\code{SanitizedEnvelope}} (daemon);
+  \draw[biarr] (daemon) -- node[right, font=\scriptsize]{Sealed PURBs / Keys} (vault);
+
+  % Right column: Quorum Pair
+  \node[peer] (peer0) at (12.40, 5.95)
+    {\textbf{Quorum Peer 0 (Leader)}\\Jurisdiction A, RAM only (\code{mlock})\\\code{LockedEpochSlab}: $1024 \times 4096$~B\\Window: $32$ epochs ($128\text{ MiB}$)};
+  \node[peer] (peer1) at (12.40, 1.90)
+    {\textbf{Quorum Peer 1 (Partner)}\\Jurisdiction B, RAM only (\code{mlock})\\\code{LockedEpochSlab}: $1024 \times 4096$~B\\Zero disk files / Zero user IDs};
+
+  % Top wire bundle: routed cleanly onto horizontal spans with centered labels
+  \coordinate (dTopOut) at ($(daemon.east)+(0, 0.44)$);
+  \coordinate (dTopIn)  at ($(daemon.east)+(0, 0.16)$);
+  \coordinate (p0In)    at ($(peer0.west)+(0, 0.28)$);
+  \coordinate (p0Out)   at ($(peer0.west)+(0, -0.28)$);
+  \draw[arr] (dTopOut) -- (6.20, 6.23) --
+    node[above, font=\scriptsize]{Write \code{4608 B} / PIR \code{1024 B}} (p0In);
+  \draw[arr] (p0Out) --
+    node[below, font=\scriptsize]{Ack \code{256 B} / PIR \code{16896 B}} (6.20, 5.67) -- (dTopIn);
+
+  % Wire transport annotation box centered in open corridor
+  \node[draw=nmepmuted, dashed, rounded corners=2pt, fill=white, font=\scriptsize, align=center,
+        inner sep=4pt] at (7.50, 3.85)
+        {Headerless \code{X25519} Noise TCP\\(\code{48 B} hello) / optional \code{SOCKS5}\\or HTTPS \code{/nmep/v1/quorum}};
+
+  % Bottom wire bundle: routed cleanly onto horizontal spans with centered labels
+  \coordinate (dBotOut) at ($(daemon.east)+(0, -0.16)$);
+  \coordinate (dBotIn)  at ($(daemon.east)+(0, -0.44)$);
+  \coordinate (p1In)    at ($(peer1.west)+(0, 0.28)$);
+  \coordinate (p1Out)   at ($(peer1.west)+(0, -0.28)$);
+  \draw[arr] (dBotOut) -- (6.20, 2.18) --
+    node[above, font=\scriptsize]{Share $k_1$ \code{4608 B} / $q_1$ \code{1024 B}} (p1In);
+  \draw[arr] (p1Out) --
+    node[below, font=\scriptsize]{Ack \code{256 B} / $R_1$ \code{16896 B}} (6.20, 1.62) -- (dBotIn);
+
+  % Peer-to-peer seal exchange
+  \draw[biarr] (peer0.south) --
+    node[right, align=left, font=\scriptsize]{$60\%$ Epoch Seal:\\\code{SealExchange} $(\pi, \text{cw})$\\+\,\code{SealFinalize} (CSPRNG)}
+    (peer1.north);
+
+  % Bottom Epoch Timeline Strip (ample margin below vault and peer1)
+  \draw[line width=0.9pt, nmepnavy] (0.0, -0.15) -- (14.70, -0.15);
+  \draw[line width=0.9pt, nmepbronze] (0.0, -0.03) -- (0.0, -0.27);
+  \node[above right, font=\scriptsize\bfseries, text=nmepnavy] at (0.0, 0.00) {0\%};
+  \node[below right, font=\scriptsize, text=nmepmuted, align=left] at (0.0, -0.30) {Epoch $e$ starts};
+
+  \draw[line width=0.9pt, nmepbronze] (4.35, -0.03) -- (4.35, -0.27);
+  \node[above, font=\scriptsize\bfseries, text=nmepnavy] at (4.35, 0.00) {10\%};
+  \node[below, font=\scriptsize, text=nmepmuted] at (4.35, -0.30) {Client writes $e$, PIR-reads $e-1$};
+
+  \draw[line width=0.9pt, nmepbronze] (9.65, -0.03) -- (9.65, -0.27);
+  \node[above, font=\scriptsize\bfseries, text=nmepnavy] at (9.65, 0.00) {60\%};
+  \node[below, font=\scriptsize, text=nmepmuted] at (9.65, -0.30) {Peer 0/1 seal $e$ + CSPRNG fill};
+
+  \draw[line width=0.9pt, nmepbronze] (14.70, -0.03) -- (14.70, -0.27);
+  \node[above left, font=\scriptsize\bfseries, text=nmepnavy] at (14.70, 0.00) {100\%};
+  \node[below left, font=\scriptsize, text=nmepmuted] at (14.70, -0.30) {Epoch $e+1$ begins};
+\end{tikzpicture}
+\caption{System architecture and fixed-frame epoch lifecycle of NMEP/1. Clients exchange constant-size padded frames over headerless \code{X25519} Noise streams or HTTPS \code{/nmep/v1/quorum} RPCs with independent Quorum Pairs whose state remains strictly in page-locked volatile memory.}
+\label{fig:arch}
+\end{figure}
+
+Time is quantized globally into integer epoch numbers derived from Unix millisecond timestamps $t_{\text{ms}}$ and epoch duration $T_{\text{epoch}} \ge 50\text{ ms}$ (default $30{,}000\text{ ms}$):
+\begin{equation}
+  e = \left\lfloor \frac{t_{\text{ms}}}{T_{\text{epoch}}} \right\rfloor.
+\end{equation}
+When intra-epoch progress reaches $10\%$ ($t_{\text{ms}} \bmod T_{\text{epoch}} \ge 0.1 \cdot T_{\text{epoch}}$), each client emits exactly one VDPF write per Quorum Pair targeting epoch $e$ (real PURB if queued, zero-vector chaff otherwise) and executes batched XOR-PIR reads against the newly sealed slab for epoch $e - 1$. At $60\%$ of the epoch window, Peer~0 initiates \code{SealExchange} with Peer~1 to cross-check zero-leakage proofs, eliminate poisoned writes, combine their shares, and fill empty slots with uniform CSPRNG noise before answering PIR queries in epoch $e + 1$.
+
+\subsection{Formal Adversary Games}
+
+Let $\lambda = 128$ denote the symmetric security parameter ($\XChaCha{}$, \BLAKE{}, and $128$-bit BGI16 tree seeds). We define four explicit adversary classes modeling legal compulsion, network surveillance, and protocol abuse.
+
+\begin{definition}[Subpoenaed Quorum Operator Game $\mathsf{Exp}^{\text{sub}}_{\mathcal{A}_{\text{sub}}}(\lambda)$]
+An adversary $\mathcal{A}_{\text{sub}}$ controls at most one peer $b \in \bits$ in each Quorum Pair (or seizes cold disk storage of both peers after shutdown) across epochs $e_1, \dots, e_T$. $\mathcal{A}_{\text{sub}}$ adaptively receives every \code{SubmitWrite}, \code{QueryPirBatch}, and \code{SealExchange} message delivered to peer $b$, plus full RAM snapshots of peer $b$'s \code{LockedEpochSlab} structures and all filesystem artifacts. The adversary chooses two communication schedules $\mathcal{S}_0, \mathcal{S}_1$ with equal client online sets and total active client counts per epoch; the challenger executes $\mathcal{S}_\beta$ ($\beta \uniform \bits$) and $\mathcal{A}_{\text{sub}}$ outputs $\beta'$. The protocol is \emph{subpoena-indistinguishable} if $\lvert \Pr[\beta' = \beta] - \frac{1}{2} \rvert \le \mathsf{negl}(\lambda)$.
+\end{definition}
+
+\begin{definition}[Global Passive Wire Observer Game $\mathsf{Exp}^{\text{net}}_{\mathcal{A}_{\text{net}}}(\lambda)$]
+An adversary $\mathcal{A}_{\text{net}}$ records the exact sequence of directed frame byte lengths $\{(d_i, \ell_i)\}$ and timestamps on every TCP or HTTPS connection entering and leaving all online clients and Quorum Peers across epochs $e_1, \dots, e_T$. Given any two schedules $\mathcal{S}_0, \mathcal{S}_1$ in which client~$u$ sends $c_0$ vs.\ $c_1$ real messages while remaining online with at most $4$ monitored contacts per single-batch schedule, $\mathcal{A}_{\text{net}}$ cannot distinguish $\mathcal{S}_0$ from $\mathcal{S}_1$ beyond negligible probability.
+\end{definition}
+
+\begin{definition}[Byzantine Slab Poisoner Game $\mathsf{Exp}^{\text{byz}}_{\mathcal{A}_{\text{byz}}}(\lambda)$]
+A PPT adversary $\mathcal{A}_{\text{byz}}$ interacts with an honest Quorum Pair $(P_0, P_1)$ and submits arbitrary keys $(k_0^*, k_1^*)$ under a fresh \code{write\_id}. $\mathcal{A}_{\text{byz}}$ wins if both peers accept $(k_0^*, k_1^*)$ during \code{SealExchange} (matching \code{pi\_digest} and \code{cw\_digest}) yet the reconstructed vector $\Delta^{(0)} \xor \Delta^{(1)} \in (\bits^{8 \cdot 4096})^M$ has Hamming weight strictly greater than $1$ in slot units (i.e., modifies two or more distinct $4096$-byte slots).
+\end{definition}
+
+\begin{definition}[Coerced Local Operator Game $\mathsf{Exp}^{\text{loc}}_{\mathcal{A}_{\text{loc}}}(\lambda)$]
+We model two compulsion capabilities at rest: (i)~\emph{vault coercion}, where $\mathcal{A}_{\text{loc}}$ receives a single disk snapshot of \code{DeniableVault} along with the Outer decoy passphrase and attempts to distinguish a vault containing Inner real messages from an identically sized vault whose Inner partition holds untouched CSPRNG initialization bytes; and (ii)~\emph{authorship attribution}, where a dishonest recipient $R$ presents any collection of received PURBs, \code{dv\_mac} tags, and derived epoch keys to a third-party judge $\mathcal{J}$ to prove sender $S$ authored a target message $m$.
+\end{definition}
+
+\subsection{Candid Boundaries and Impossibility Limits}
+
+A transparent protocol specification states explicitly what cryptography cannot defeat. NMEP/1 enforces strong isolation within four irreducible boundaries documented in \code{SECURITY.md}:
+
+\paragraph{1. Live $2$-of-$2$ vs.\ $2k$-of-$2k$ Quorum Collusion.}
+Single-pair VDPF write privacy and two-server XOR-PIR read privacy hold under the \emph{any-one-honest} quorum assumption: at least one peer in a chosen pair does not share raw per-client \code{VdpfKey} shares or PIR query masks with its partner during the active epoch window. If both Peer~0 and Peer~1 in a single pair actively collude in real time, they compute $\Delta^{(0)} \xor \Delta^{(1)}$ and $q_0 \xor q_1 = e_\alpha$, correlating which circuit wrote or read slot $\alpha$ in epoch $e$. Configuring $k \ge 2$ independent Quorum Pairs across distinct jurisdictions (\flag{quorum-pair}) and striping multi-chunk messages or dual slots across them raises the live collusion threshold to all $2k$-of-$2k$ peers simultaneously. Even under total $2k$-of-$2k$ live collusion, colluding servers still cannot decrypt the hybrid post-quantum PURB payload or link slot $\alpha_e$ to slot $\alpha_{e+1}$ without the bilateral ratchet keys.
+
+\paragraph{2. Active Endpoint Kernel Compromise.}
+Once a user opens the Inner vault on a host infected with kernel rootkits, privileged debuggers, or hardware keyloggers, no transport or storage encryption prevents plaintext capture from process memory.
+
+\paragraph{3. Coarse Daemon Uptime Telemetry.}
+Constant-rate VDPF writes and PIR batches conceal whether an online daemon is sending real mail or emitting chaff. Shutting the daemon process down altogether halts epoch traffic, exposing coarse online versus offline uptime windows to local ISP observers. Continuous execution on a dedicated always-on workstation or low-power node eliminates uptime transitions.
+
+\paragraph{4. The Latency, Bandwidth, and Anonymity-Set Trilemma.}
+Any fixed-schedule anonymous broadcast system faces a three-way trade-off among delivery latency $T_{\text{epoch}}$, client bandwidth $B_{\text{pair}} / T_{\text{epoch}}$, and per-epoch slot collision capacity $M = 2^d$. Halving latency doubles continuous bandwidth; doubling $d$ cuts slot collisions quadratically for a fixed user count at the expense of doubling peer VDPF expansion, PIR XOR scanning work, and \code{mlock} RAM consumption ($4\text{ MiB} \to 8\text{ MiB} \to 16\text{ MiB}$ per epoch). Section~\ref{sec:eval} quantifies this surface exactly.
+
+% ============================================================================
+\section{Constant-Rate Blind Writes and Anti-Poisoning Volatile Slabs}
+\label{sec:vdpf}
+% ============================================================================
+
+\begin{intuitionbox}[Two Synchronized Coin-Flip Trees]
+Suppose Alice wants to place a $4096$-byte parcel into slot $\alpha = 317$ of a $1024$-slot shared ledger held by Clerk~0 and Clerk~1, without letting either clerk learn $\alpha$ or whether she wrote real mail or zero chaff. She splits two random $128$-bit root seeds down a $10$-level binary tree using shared $16$-byte correction slips conditioned on a $1$-bit control tag ($t^{(0)} \xor t^{(1)} = 1$ on path, $t^{(0)} = t^{(1)}$ off path). Off path, identical leaf seeds cancel under XOR; at leaf $317$ alone, their masks differ by $\beta$. A $32$-byte tag \code{verify\_cs} lets both clerks compare one aggregate hash over all leaves at epoch seal, rejecting multi-slot tampering while revealing zero bits about~$\alpha$.
+\end{intuitionbox}
+
+\subsection{Exact BLAKE3 BGI16 Construction}
+
+Let $d \in [3, 14]$ be \code{domain\_bits} (default $d = 10$, yielding $M = 2^d = 1024$ slots) and let $L = \text{PURB\_LEN} = 4096$ bytes. Target slot index $\alpha \in [0, M)$ has binary expansion $\alpha_0 \alpha_1 \cdots \alpha_{d-1}$ from most-significant to least-significant bit. NMEP/1 instantiates BGI16~\cite{bgi16} with Eurocrypt~2022 \code{verify\_cs} verification~\cite{vdpf22} using three domain-separated \BLAKE{} primitives (\code{crates/\allowbreak anonmail-crypto/\allowbreak src/\allowbreak vdpf.rs}):
+
+\begin{itemize}
+  \item $G_{\text{tree}}(s \in \bits^{128}) \to (s_L, t_L, s_R, t_R)$: derives $34$~XOF bytes via \code{new\_derive\_key(\allowbreak "nmep-v1-bgi16-tree")}, extracting $s_L = \text{buf}[0..16]$, $s_R = \text{buf}[16..32]$, $t_L = \text{buf}[32] \land 1$, and $t_R = \text{buf}[33] \land 1$.
+  \item $G_{\text{pay}}(s \in \bits^{128}) \to \bits^{8L}$: derives a $4096$-byte XOF payload pad via \code{new\_derive\_key(\allowbreak "nmep-v1-bgi16-payload")}.
+  \item $H_{\text{leaf}}(x \in [0, M), s \in \bits^{128}) \to \bits^{256}$: hashes $\text{le\_u64}(x) \parallel s$ via \code{new\_derive\_key(\allowbreak "nmep-v1-vdpf-leaf")} into a $32$-byte tag.
+\end{itemize}
+
+\paragraph{Share Generation (\code{VdpfKey::generate\_write}).}
+Given target $(\alpha, d, \beta)$ with $\beta \in \bits^{8L}$, the sender samples uniform root seeds $s_0^{(0)}, s_0^{(1)} \uniform \bits^{128}$ and $t_0^{(0)} \uniform \bits$, setting $t_0^{(1)} = t_0^{(0)} \xor 1$. For each level $\ell = 0, \dots, d-1$ with bit $a = (\alpha \gg (d - 1 - \ell)) \land 1$, let $\text{keep} = a$ and $\text{lose} = 1 - a$:
+\begin{align}
+  (s_L^{(b)}, t_L^{(b)}, s_R^{(b)}, t_R^{(b)}) &= G_{\text{tree}}(s^{(b)}) \quad \text{for } b \in \bits, \\
+  \text{seed\_cw}_\ell &= s_{\text{lose}}^{(0)} \xor s_{\text{lose}}^{(1)}, \\
+  t_{\text{cw}, L, \ell} &= t_L^{(0)} \xor t_L^{(1)} \xor a \xor 1, \qquad
+  t_{\text{cw}, R, \ell} = t_R^{(0)} \xor t_R^{(1)} \xor a, \\
+  s^{(b)} &\leftarrow s_{\text{keep}}^{(b)} \xor \bigl(t^{(b)} \cdot \text{seed\_cw}_\ell\bigr), \qquad
+  t^{(b)} \leftarrow t_{\text{keep}}^{(b)} \xor \bigl(t^{(b)} \land t_{\text{cw}, \text{keep}, \ell}\bigr).
+\end{align}
+At leaf $\alpha$, the sender derives payload correction word $\text{payload\_cw} \in \bits^{8L}$ and the $32$-byte Eurocrypt~2022 zero-leakage verification seed $\text{verify\_cs} \in \bits^{256}$:
+\begin{align}
+  \text{payload\_cw} &= G_{\text{pay}}(s^{(0)}) \xor G_{\text{pay}}(s^{(1)}) \xor \beta, \\
+  \text{verify\_cs} &= H_{\text{leaf}}(\alpha, s^{(0)}) \xor H_{\text{leaf}}(\alpha, s^{(1)}),
+\end{align}
+and zeroizes intermediate leaf seeds $(s^{(0)}, s^{(1)})$. Each share
+\[
+  k_b = \bigl(d,\, s_0^{(b)},\, t_0^{(b)},\, \{\text{cw}_\ell\}_{\ell=0}^{d-1},\, \text{payload\_cw},\, \text{verify\_cs}\bigr)
+\]
+encodes $18$~bytes per \code{TreeCorrectionWord} ($16$~B seed + $2$~B control bits), totaling $4149 + 18d$ serialized \code{postcard} bytes ($4329$~B at $d = 10$, $4365$~B at $d = 12$, $4401$~B at $d = 14$), fitting cleanly within the fixed $4608$-byte \code{CLIENT\_\hspace{0pt}WRITE\_\hspace{0pt}REQ\_\hspace{0pt}FRAME} Noise envelope.
+
+\paragraph{Chaff Invariant (\code{VdpfKey::generate\_chaff}).}
+When a daemon tick has no queued mail chunk, it invokes \code{generate\_chaff(d)}, which samples $\alpha_{\text{rand}} \uniform [0, M)$ from \code{OsRng} and executes \code{generate\_write}($\alpha_{\text{rand}}, d, 0^{4096}$). Both real PURB shares and chaff shares share identical field structure, exact serialized length, and uniform byte entropy.
+
+\paragraph{Full-Tree Expansion and Epoch Seal (\code{eval\_and\_prove} and \code{quorum\_server}).}
+Upon receiving \code{SubmitWrite}$(e, \text{write\_id}, k_b)$ for an unsealed epoch $e > \text{latest\_sealed\_epoch}$, peer $b \in \bits$ allocates a page-locked vector $\Delta^{(b)}$ of $M$ slots and recursively evaluates the binary tree from $(s_0^{(b)}, t_0^{(b)})$: at internal level $\ell$, if $t^{(b)} = 1$, both child seeds are XORed with $\text{seed\_cw}_\ell$ and child control bits with $(t_{\text{cw}, L, \ell}, t_{\text{cw}, R, \ell})$. At every leaf $x \in [0, M)$, peer $b$ computes:
+\begin{align}
+  \Delta^{(b)}[x] &= G_{\text{pay}}(s_x^{(b)}) \xor \bigl(t_x^{(b)} \cdot \text{payload\_cw}\bigr), \\
+  \tilde{\pi}_x^{(b)} &= H_{\text{leaf}}(x, s_x^{(b)}) \xor \bigl(t_x^{(b)} \cdot \text{verify\_cs}\bigr).
+\end{align}
+Peer~$b$ aggregates all $M$ leaf tags and the correction-word commitment:
+\begin{align}
+  \pi^{(b)} &= \BLAKE{}\bigl(\text{``nmep-v1-vdpf-pi''},\; \tilde{\pi}_0^{(b)} \parallel \dots \parallel \tilde{\pi}_{M-1}^{(b)}\bigr), \\
+  \text{cw\_digest}^{(b)} &= \BLAKE{}\bigl(\text{``nmep-v1-vdpf-cw''},\; d \parallel \{\text{cw}_\ell\}_{\ell=0}^{d-1} \parallel \text{payload\_cw} \parallel \text{verify\_cs}\bigr).
+\end{align}
+
+At $60\%$ epoch time, Peer~0 and Peer~1 execute \code{SealExchange}. For each \code{write\_id}, peer $b$ admits $\Delta^{(b)}$ into its epoch accumulator $A^{(b)}$ if and only if both $(\pi^{(0)}, \text{cw\_digest}^{(0)}) = (\pi^{(1)}, \text{cw\_digest}^{(1)})$; mismatched or malformed entries increment \code{rejected\_poison\_writes} and are zeroized without touching $A^{(b)}$. Both peers then combine $A^{(0)} \xor A^{(1)}$ during \code{SealFinalize} while filling all-zero unpopulated slots using fresh OS CSPRNG bytes.
+
+\subsection{Security Analysis of Blind Writes}
+
+\begin{proposition}[VDPF Correctness and Single-Share Indistinguishability]
+\label{prop:vdpf}
+Modeling $G_{\text{tree}}$ and $G_{\text{pay}}$ as pseudorandom generators over $\bits^{128}$, honestly generated shares $(k_0, k_1) \leftarrow \mathsf{generate\_write}(\alpha, d, \beta)$ satisfy $\Delta^{(0)} \xor \Delta^{(1)} = f_{\alpha,\beta}$ everywhere on $[0, M)$ and $\pi^{(0)} = \pi^{(1)}$. Furthermore, for any single server $b \in \bits$ and any two choices $(\alpha_0, \beta_0)$ and $(\alpha_1, \beta_1)$ in $[0, M) \times \bits^{8L}$ (including $\beta_1 = 0^{4096}$ chaff), $k_b$ for $(\alpha_0, \beta_0)$ is computationally indistinguishable from $k_b$ for $(\alpha_1, \beta_1)$.
+\end{proposition}
+
+\begin{proof}[Proof Sketch]
+Correctness follows by induction on depth $\ell \in \{0, \dots, d\}$. Initially $t_0^{(0)} \xor t_0^{(1)} = 1$ and $s_0^{(0)} \neq s_0^{(1)}$. Assume at depth $\ell$ along the target prefix of $\alpha$ that $t^{(0)} \xor t^{(1)} = 1$, while every off-path node holds $s^{(0)} = s^{(1)}$ and $t^{(0)} = t^{(1)}$. Off-path nodes expand identically through $G_{\text{tree}}$ to the leaves. Along the target prefix, exactly one party has $t^{(b)} = 1$ and XORs $\text{seed\_cw}_\ell = s_{\text{lose}}^{(0)} \xor s_{\text{lose}}^{(1)}$, equating both off-path child seeds and control bits while preserving $t_{\text{keep}}^{(0)} \xor t_{\text{keep}}^{(1)} = 1$. At leaf $x \neq \alpha$, equality of $(s_x^{(b)}, t_x^{(b)})$ gives $\Delta^{(0)}[x] = \Delta^{(1)}[x]$ and $\tilde{\pi}_x^{(0)} = \tilde{\pi}_x^{(1)}$; at leaf $\alpha$, $t_\alpha^{(0)} \xor t_\alpha^{(1)} = 1$ cancels the PRG pads with $\text{payload\_cw}$ to $\beta$ and cancels $H_{\text{leaf}}$ tags with $\text{verify\_cs}$ to $0$, yielding $\pi^{(0)} = \pi^{(1)}$.
+
+Single-share privacy follows from BGI16~\cite{bgi16}: a $d+1$ hybrid sequence replacing the PRG expansion of the inactive party's secret child along the active path with uniform bits renders $\text{seed\_cw}_\ell$ and $\text{payload\_cw}$ independent of $(\alpha, \beta)$, while $\text{verify\_cs}$ is blinded by $H_{\text{leaf}}(\alpha, s_\alpha^{(1-b)})$ in the Random Oracle Model~\cite{vdpf22}.
+\end{proof}
+
+\begin{theorem}[Eurocrypt 2022 Zero-Leakage Anti-Poisoning Soundness]
+\label{thm:antipoison}
+Modeling $H_{\text{leaf}}$, $\BLAKE{}(\text{``nmep-v1-vdpf-pi''}, \cdot)$, and $\BLAKE{}(\text{``nmep-v1-vdpf-cw''}, \cdot)$ as collision-resistant random oracles, no PPT adversary $\mathcal{A}_{\text{byz}}$ wins $\mathsf{Exp}^{\text{byz}}$ with probability better than $O(q^2 / 2^{256})$ for $q$ oracle queries, and comparing $(\pi^{(b)}, \text{cw\_digest}^{(b)})$ discloses zero bits about $(\alpha, \beta)$ for honest shares.
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+If $(k_0^*, k_1^*)$ passes \code{SealExchange}, collision resistance of the $256$-bit \BLAKE{} digests implies identical correction words, identical $\text{verify\_cs}$, and $\tilde{\pi}_x^{(0)} = \tilde{\pi}_x^{(1)}$ for all $x \in [0, M)$. At any two distinct corrupted slots $x_1 \neq x_2$ where $\Delta^{(0)}[x_i] \neq \Delta^{(1)}[x_i]$, identical $\text{payload\_cw}$ forces $(s_{x_i}^{(0)}, t_{x_i}^{(0)}) \neq (s_{x_i}^{(1)}, t_{x_i}^{(1)})$. Equality of $\tilde{\pi}_{x_i}^{(b)}$ then forces either a direct collision $H_{\text{leaf}}(x_i, s_{x_i}^{(0)}) = H_{\text{leaf}}(x_i, s_{x_i}^{(1)})$ (if $t_{x_i}^{(0)} = t_{x_i}^{(1)}$) or two distinct index-separated pairs $(x_1, \dots), (x_2, \dots)$ summing to the same $256$-bit $\text{verify\_cs}$ (a $4$-XOR / fixed-target collision of complexity $\Omega(2^{256/3})$ or $q^2/2^{256}$)~\cite{vdpf22}. Checking $\text{cw\_digest}$ precludes asymmetric $\text{verify\_cs}$ tampering, while honest shares deterministically yield $\pi^{(0)} = \pi^{(1)}$, revealing only a $1$-bit validity verdict.
+\end{proof}
+
+\subsection{Post-Seal Forensic Entropy, Memory Locking, and Slot Collisions}
+
+\paragraph{Post-Seal CSPRNG Empty-Slot Fill.}
+Without post-seal randomization, an epoch slab carrying $k \ll M$ messages retains $M - k$ all-zero slots: a subpoenaed idle RAM dump would measure $0.0\text{ bits/byte}$ entropy against higher entropy during active traffic. During \code{SealFinalize} (\code{crates/\hspace{0pt}anonmail-daemon/\hspace{0pt}src/\hspace{0pt}quorum\_\hspace{0pt}server.rs}), Peer~0 scans $A^{(0)} \xor A^{(1)}$ across $x \in [0, M)$, writes a fresh $4096$-byte CSPRNG mask $\text{pad}_x$ into every zero slot, and XORs $\text{pad}_x$ into \code{flat\_0} sent to Peer~1. Peer~1 reconstructs the byte-identical \code{SealedSlab} without learning idle slot coordinates, raising both idle and populated RAM snapshots to $\approx 7.99\text{ bits/byte}$ ($> 7.95\text{ bits/byte}$ verified in \code{e2e\_\hspace{0pt}subpoena\_\hspace{0pt}sim.rs}).
+
+\paragraph{Page-Locked Volatile Memory Discipline.}
+Every slab allocation uses \code{LockedEpochSlab} (\code{locked\_mem.rs} in \code{anonmail-crypto}), pinning physical pages via \code{libc::mlock} (with \code{MADV\_\allowbreak DONTDUMP} on Linux) or Windows \code{VirtualLock} and zeroizing on drop. Operators set \code{RLIMIT\_\allowbreak MEMLOCK} above the retained window ($128\text{ MiB}$ at $d = 10$ plus transient \code{PendingWriteEntry} buffers) to prevent swap fallback.
+
+\paragraph{Exact Collision Math and DoS Saturation Nuance.}
+Because \code{generate\_chaff} places $0^{4096}$, idle clients cause \emph{zero} XOR interference; only non-zero real writes occupy slots. When $k$ independent real writes choose uniform slots in $[0, M)$, the probability a target write collides with at least one other is:
+\begin{equation}
+  p_{\text{coll}}(k, M) = 1 - \left(1 - \frac{1}{M}\right)^{k - 1} \approx 1 - \exp\!\left(-\frac{k-1}{M}\right).
+  \label{eq:collision}
+\end{equation}
+At $k = 32$ concurrent real writes per $30\text{ s}$ epoch, $p_{\text{coll}}$ drops from $2.98\%$ ($d = 10$) to $0.75\%$ ($d = 12$) and $0.19\%$ ($d = 14$). NMEP/1 mitigates isolated collisions using two distinct candidate slots (\code{slot\_primary}, \code{slot\_secondary}) per contact per epoch and multi-pair striping, though unauthenticated flooding at $k \gg M$ remains bounded only by anonymous rate-limiting tokens (Section~\ref{sec:conclusion}).
+
+% ============================================================================
+\section{Information-Theoretic Private Reads via Batched Two-Server XOR-PIR}
+\label{sec:pir}
+% ============================================================================
+
+\begin{intuitionbox}[Two Librarians Answering Random Subset Sums]
+Imagine two librarians standing in separate soundproof rooms, each holding an identical shelf of $1024$ sealed $4096$-byte boxes. To fetch Box~$317$ without telling either librarian which box you care about, you flip $1024$ fair coins to write a $1024$-bit checklist $q_0$ for Librarian~0. You make an almost identical copy $q_1$ for Librarian~1, flipping only bit~$317$. Each librarian computes the byte-by-byte XOR of every box checked on their list and returns one $4096$-byte sum. Alone, each librarian sees an unremarkable $50/50$ coin-flip checklist and learns nothing about Box~$317$; together, XORing the two sums cancels every box listed on both checklists and leaves Box~$317$ intact.
+\end{intuitionbox}
+
+\subsection{Constant-Time Batched XOR-PIR Protocol}
+
+Once Peer~0 and Peer~1 seal epoch $e$, both hold identical copies of $S^{(e)} = \text{SealedSlab}^{(e)} \in (\bits^{8L})^M$ ($L = 4096\text{ B}$). Retrieval of slot $\alpha \in [0, M)$ in \code{crates/anonmail-crypto/src/pir.rs} proceeds through four fixed-shape stages.
+
+\paragraph{Query Generation.}
+The recipient calls \code{PirQueryPair::generate}($\alpha, M$), drawing uniform bitmask $q_0 \uniform \bits^M$ ($128$~B at $M = 1024$, $512$~B at $M = 4096$) via \code{OsRng} and setting $q_1 = q_0 \xor e_\alpha$, where $e_\alpha$ is the unit bit-vector with $1$ at index $\alpha$ (\code{q1[alpha/8] \^{}= 1 << (alpha \% 8)}).
+
+\paragraph{Fixed-Batch Dummy Padding.}
+Each \code{QueryPirBatch} request carries exactly \code{FIXED\_\hspace{0pt}PIR\_\hspace{0pt}BATCH\_\hspace{0pt}SIZE = 4} masks inside the $1024$-byte \code{CLIENT\_\hspace{0pt}PIR\_\hspace{0pt}REQ\_\hspace{0pt}FRAME}. When polling fewer than $4$ candidate slots in epoch $e$ (including $0$ when idle), \code{DaemonEngine} fills remaining entries with \code{PirQueryPair::\hspace{0pt}generate\_\hspace{0pt}chaff}$(M)$, emitting $\lceil s / 4 \rceil$ full batches for $s > 4$ slots.
+
+\paragraph{Branchless Server Evaluation.}
+Each server evaluates \code{eval\_pir\_mask}$(S^{(e)}, q_b)$ over $512$ little-endian \code{u64} words per slot:
+\begin{equation}
+  \text{word\_mask}_i = \texttt{0u64.wrapping\_sub}\bigl((q_b[i] \land 1)\bigr), \qquad
+  \text{acc}[w] \leftarrow \text{acc}[w] \xor \bigl(S^{(e)}[i][w] \land \text{word\_mask}_i\bigr).
+\end{equation}
+Zero secret-dependent branches or secret-indexed reads execute, eliminating cache-timing leaks over $q_b$.
+
+\paragraph{Response Recombination.}
+Receiving fixed-size \code{PirBatchResponse} frames (\code{CLIENT\_\hspace{0pt}PIR\_\hspace{0pt}RESP\_\hspace{0pt}FRAME = 16896}~B), the client computes $R_0 \xor R_1 = S^{(e)}[\alpha]$.
+
+\begin{theorem}[Unconditional Single-Server Read Privacy]
+\label{thm:pir}
+For any slot $\alpha \in [0, M)$, any sealed slab $S^{(e)}$, and either peer $b \in \bits$, the query mask $q_b$ produced by \code{PirQueryPair::\hspace{0pt}generate}$(\alpha, M)$ is uniform over $\bits^M$. Thus $I(\alpha; q_b) = 0$ against unbounded quantum adversaries, and each single-server reply $R_b$ leaks zero bits about $S^{(e)}[\alpha]$ whenever at least one unqueried slot holds uniform cryptographic or CSPRNG entropy.
+\end{theorem}
+
+\begin{proof}
+For $b = 0$, $q_0 \uniform \bits^M$ directly by construction, independent of $\alpha$. For $b = 1$, $q_1 = q_0 \xor e_\alpha$; since translation by a fixed vector $e_\alpha$ over $\mathbb{F}_2^M$ is a bijection on $\bits^M$, for every $m \in \bits^M$ we have $\Pr[q_1 = m \mid \alpha] = \Pr[q_0 = m \xor e_\alpha] = 2^{-M}$. Hence $\Pr[q_b = m \mid \alpha] = \Pr[q_b = m]$ identically for all $\alpha$, giving $I(\alpha; q_b) = 0$ unconditionally. Furthermore, every non-empty slot in $S^{(e)}$ is either an \XChaCha{} PURB or a CSPRNG mask (Section~\ref{sec:vdpf}), and with $q_b[i] = 1$ occurring with probability $\frac{1}{2}$ per slot, $R_b$ is masked by $\frac{M}{2}$ independent pseudorandom or CSPRNG slots with overwhelming probability $1 - 2^{-(M-1)}$.
+\end{proof}
+
+% ============================================================================
+\section{Post-Quantum Rendezvous Ratchet, PURB Geometry, and Deniability}
+\label{sec:ratchet}
+% ============================================================================
+
+\begin{intuitionbox}[Quantum-Resistant Padlocks and Shared Rubber Stamps]
+Two long-term threats confront whistleblower email even if the transport layer hides every packet. First, intelligence agencies routinely archive encrypted traffic today hoping future quantum computers will crack Diffie-Hellman key exchanges retroactively ("harvest now, decrypt later"). NMEP/1 locks the very first handshake with both \code{X25519} and the lattice-based \MLKEM{} padlock so an adversary must break both mathematical assumptions to recover session keys. Second, if a whistleblower signs emails with a personal Ed25519 key, a seized inbox becomes courtroom proof that the whistleblower wrote the message. NMEP/1 replaces public signatures with a shared symmetric rubber stamp (\code{dv\_mac}): Bob trusts a message while keeping his keys private, yet Bob possesses the exact same stamp and can fabricate a byte-identical encrypted email from Alice offline whenever he chooses.
+\end{intuitionbox}
+
+\subsection{1-RTT Oblivious Introduction and Reusable Intro Buckets}
+
+In \code{crates/\allowbreak anonmail-crypto/\allowbreak src/\allowbreak pq\_ratchet.rs}, Alice initiates out-of-band contact by generating \code{PendingContactInvite}, publishing an \code{nmep1:<base64url>} \code{postcard}-encoded \code{InviteBundle} containing:
+\[
+  \bigl(\text{version}=1,\; \text{pk}_A^{\text{X25519}} \in \bits^{256},\; \text{ek}_A^{\text{ML-KEM}} \in \text{bytes}^{1184},\; \text{intro\_seed} \in \bits^{256},\; \text{quorum\_hints}\bigr).
+\]
+To accept at target epoch $e_0$, Bob runs \code{ML-KEM-768::Encaps}$(\text{ek}_A^{\text{ML-KEM}}) \to (\text{pq\_ss}, \text{pq\_ct})$ ($\text{CT\_LEN} = 1088$~B) and ephemeral \code{X25519} against $\text{pk}_A^{\text{X25519}}$ to obtain $\text{dh\_ss}$, erasing his ephemeral secret key immediately and deriving the bilateral root key and directional chains:
+\begin{align}
+  \text{root\_key} &= \BLAKE{}(\text{``nmep-v1-root''},\; \text{dh\_ss} \parallel \text{pq\_ss} \parallel \text{intro\_seed}), \\
+  \text{chain}_{A \to B} &= \BLAKE{}(\text{``nmep-v1-chain-a2b''},\; \text{root\_key}), \\
+  \text{chain}_{B \to A} &= \BLAKE{}(\text{``nmep-v1-chain-b2a''},\; \text{root\_key}).
+\end{align}
+Bob encapsulates his ephemeral \code{bob\_x25519\_pub} ($32$~B), $\text{pq\_ct}$ ($1088$~B), his initial ratchet key \code{bob\_next\_dh\_pub} ($32$~B), an authenticated $32$-byte \code{intro\_mac}, and an optional sanitized $32$-byte \code{sender\_alias} into a $4096$-byte Intro PURB (\code{INTRO\_HEADER\_MIN} $= 1226$~B plus CSPRNG padding to $4056$~B under key \code{intro\_purb\_key}), keyed deterministically from $(\text{intro\_seed}, e_0)$.
+
+Crucially, \code{derive\_\hspace{0pt}intro\_\hspace{0pt}slot\_\hspace{0pt}material} computes a $4$-slot bucket per epoch (\code{INTRO\_\hspace{0pt}BUCKET\_\hspace{0pt}SIZE = 4}). Private $1:1$ invites use $(\text{slots}[0], \text{slots}[1])$, whereas public Clearnet Beacons randomize across two distinct indices within the bucket while Alice polls all $4$ slots in one fixed PIR batch, absorbing uncoordinated clearnet cold sends without extra wire frames.
+
+\subsection{Per-Epoch Hopping, DH Ratchet, and Bounded Skip Window}
+
+For every subsequent epoch $e > e_0$, the sender advances its directional chain monotonically via \code{step\_chain\_kdf}:
+\begin{align}
+  \text{next\_chain}_e &= \BLAKE{}(\text{``nmep-v1-chain-next''},\; c_{e-1} \parallel \text{le\_u64}(e)), \\
+  \text{epoch\_secret}_e &= \BLAKE{}(\text{``nmep-v1-epoch-secret''},\; c_{e-1} \parallel \text{le\_u64}(e)).
+\end{align}
+From $\text{epoch\_secret}_e$, \code{slot\_material\_from\_secret} derives two distinct slot coordinates $(\text{slot\_primary}, \allowbreak \text{slot\_secondary}) \in [0, M)^2$, base AEAD key, and base MAC key, and then mixes the current \code{X25519} ratchet shared secret $Z = \text{X25519}(\text{my\_dh\_sec}, \text{peer\_dh\_pub})$ via \code{mix\_dh\_keys}:
+\begin{align}
+  \text{purb\_key}_e &= \BLAKE{}(\text{``nmep-v1-dh-purb-mix''},\; \text{base\_purb} \parallel Z), \\
+  \text{dv\_mac\_key}_e &= \BLAKE{}(\text{``nmep-v1-dh-dv-mix''},\; \text{base\_dv} \parallel Z).
+\end{align}
+Each outgoing PURB carries an advertised staged public key \code{next\_dh\_pub}; when the peer replies, \code{mark\_recv\_consumed} promotes \code{staged\_dh\_sec} to \code{my\_dh\_sec} and updates \code{peer\_dh\_pub} (retaining \code{prev\_peer\_dh\_pub} briefly for concurrent multi-chunk flights). Receive chains permit out-of-order delivery only within \code{MAX\_SKIP\_EPOCHS = 32} behind \code{latest\_epoch} (capped at \code{MAX\_CHAIN\_STEP\_JUMP = 4096} per scan), zeroizing consumed and expired secrets immediately.
+
+\subsection{Byte-Exact 4096-Byte PURB Layout and Merkle Chunk Assembly}
+
+Figure~\ref{fig:purb} depicts the byte-exact structure of every $4096$-byte PURB (\code{purb.rs} in \code{anonmail-crypto}) alongside multi-chunk assembly: a $24$-byte random \code{XNonce}, $4056$~B of \XChaCha{} ciphertext, and a $16$-byte \code{Poly1305} tag. Inside plaintext, a $120$-byte magic-free header precedes up to $3936$~B (\code{PURB\_\allowbreak CHUNK\_\allowbreak CAPACITY}) of payload slice and OS CSPRNG padding. Every chunk embeds \code{merkle\_root} $= \BLAKE{}(\text{``nmep-v1-msg-root''}, E)$ across serialized \code{SanitizedEnvelope}~$E$ (up to $1024$ chunks, $\approx 3.84\text{ MiB}$ ceiling; \code{MAX\_\allowbreak CHUNKS\_\allowbreak PER\_\allowbreak MSG}). \code{ChunkAssembler} groups slices by \code{msg\_id}, checks counts and \code{merkle\_root} via \code{constant\_time\_eq\_32}, and rejects reordered or spliced streams deterministically.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, >=Stealth]
+  % Outer 4096-byte PURB bar (15.6 cm total width)
+  \node[anchor=west, font=\footnotesize\bfseries, text=nmepnavy] at (0, 3.65)
+    {(a) Outer \code{4096 B} PURB Frame (\code{PURB\_LEN = 4096})};
+
+  \draw[fill=nmepbg, draw=nmepbronze, line width=0.7pt] (0, 2.75) rectangle (1.7, 3.35);
+  \node[align=center] at (0.85, 3.05) {\textbf{XNonce}\\24 B (\code{0..24})};
+
+  \draw[fill=nmepfill, draw=nmepnavy, line width=0.7pt] (1.7, 2.75) rectangle (14.1, 3.35);
+  \node[align=center] at (7.90, 3.05) {\textbf{\XChaCha{} Ciphertext}: \code{PURB\_PLAINTEXT\_LEN = 4056 B} (\code{24..4080})};
+
+  \draw[fill=nmepbg, draw=nmepbronze, line width=0.7pt] (14.1, 2.75) rectangle (15.6, 3.35);
+  \node[align=center] at (14.85, 3.05) {\textbf{Tag}\\16 B};
+
+  % Zoom connectors cleanly framing centered header (b)
+  \draw[dashed, nmepmuted] (1.7, 2.75) -- (0.0, 2.05);
+  \draw[dashed, nmepmuted] (14.1, 2.75) -- (15.6, 2.05);
+
+  % Inner 4056-byte plaintext layout title centered cleanly between zoom connectors
+  \node[anchor=center, font=\footnotesize\bfseries, text=nmepnavy] at (7.80, 2.40)
+    {(b) Inner \code{4056 B} Plaintext (\code{120 B} Header + $\le 3936\text{ B}$ Chunk + CSPRNG Pad)};
+
+  \draw[fill=white, draw=nmepnavy, line width=0.6pt] (0.00, 1.45) rectangle (0.68, 2.05);
+  \node[align=center] at (0.34, 1.75) {\code{0x01}\\1B};
+
+  \draw[fill=white, draw=nmepnavy, line width=0.6pt] (0.68, 1.45) rectangle (2.30, 2.05);
+  \node[align=center] at (1.49, 1.75) {\code{msg\_id}\\16B (\code{1..17})};
+
+  \draw[fill=white, draw=nmepnavy, line width=0.6pt] (2.30, 1.45) rectangle (3.95, 2.05);
+  \node[align=center] at (3.125, 1.75) {\code{idx/tot/flg}\\5B (\code{17..22})};
+
+  \draw[fill=nmepfill, draw=nmepnavy, line width=0.6pt] (3.95, 1.45) rectangle (5.88, 2.05);
+  \node[align=center] at (4.915, 1.75) {\code{next\_dh\_pub}\\32B (\code{22..54})};
+
+  \draw[fill=nmepfill, draw=nmepnavy, line width=0.6pt] (5.88, 1.45) rectangle (7.80, 2.05);
+  \node[align=center] at (6.84, 1.75) {\code{merkle\_root}\\32B (\code{54..86})};
+
+  \draw[fill=nmepbg, draw=nmepbronze, line width=0.6pt] (7.80, 1.45) rectangle (9.72, 2.05);
+  \node[align=center] at (8.76, 1.75) {\code{dv\_mac}\\32B (\code{86..118})};
+
+  \draw[fill=white, draw=nmepnavy, line width=0.6pt] (9.72, 1.45) rectangle (10.45, 2.05);
+  \node[align=center] at (10.085, 1.75) {\code{len}\\2B};
+
+  \draw[fill=white, draw=nmepnavy, line width=0.6pt] (10.45, 1.45) rectangle (13.35, 2.05);
+  \node[align=center] at (11.90, 1.75) {\code{payload\_slice}\\$0 \dots 3936\text{ B}$};
+
+  \draw[fill=nmepbg, draw=nmepmuted, line width=0.6pt] (13.35, 1.45) rectangle (15.60, 2.05);
+  \node[align=center] at (14.475, 1.75) {OS CSPRNG\\Pad to 4056B};
+
+  % Bottom: Multi-chunk Merkle reassembly flow
+  \node[anchor=west, font=\footnotesize\bfseries, text=nmepnavy] at (0, 0.95)
+    {(c) Multi-Chunk \code{merkle\_root} Integrity Pipeline (\code{MAX\_CHUNKS\_PER\_MSG = 1024})};
+
+  \node[draw=nmepnavy, rounded corners=2pt, fill=nmepfill, align=center, inner sep=4pt] (env) at (1.70, 0.05)
+    {\code{SanitizedEnvelope}\\\code{postcard} bytes $E$};
+  \node[draw=nmepnavy, rounded corners=2pt, fill=white, align=center, inner sep=4pt] (plan) at (5.50, 0.05)
+    {\code{plan\_purb\_chunks}\\$R = \BLAKE{}(\text{root}, E)$\\Split $\le 3936$~B slices};
+  \node[draw=nmepbronze, rounded corners=2pt, fill=nmepbg, align=center, inner sep=4pt] (slots) at (9.65, 0.05)
+    {Epochs $e \dots e+c-1$\\Each PURB carries $R$\\and keyed \code{dv\_mac}};
+  \node[draw=nmepnavy, rounded corners=2pt, fill=nmepfill, align=center, inner sep=4pt] (asm) at (13.85, 0.05)
+    {\code{ChunkAssembler}\\Collect $0..c-1$, verify\\$\BLAKE{}(\text{root}, \hat{E}) \stackrel{?}{=} R$};
+
+  \draw[->, nmepnavy, line width=0.7pt] (env) -- (plan);
+  \draw[->, nmepnavy, line width=0.7pt] (plan) -- (slots);
+  \draw[->, nmepnavy, line width=0.7pt] (slots) -- (asm);
+\end{tikzpicture}
+\caption{Byte-exact $4096$-byte PURB wire layout (top and middle) and cross-chunk \code{merkle\_root} reassembly pipeline (bottom). Fixed padding removes envelope length variance while \code{dv\_mac} and \code{merkle\_root} enforce bilateral authentication and whole-message integrity.}
+\label{fig:purb}
+\end{figure}
+
+\subsection{Confidentiality, Forward Secrecy, and Authorship Deniability}
+
+\begin{proposition}[Hybrid Post-Quantum Confidentiality and Bounded Forward Secrecy]
+\label{prop:pq}
+Under the IND-CCA2 security of \MLKEM{} or the Gap-CDH hardness of \code{X25519} in the Random Oracle Model for \BLAKE{}, no adversary observing the public \code{InviteBundle}, the $4096$-byte Intro PURB, and subsequent epoch slabs distinguishes encrypted payloads from random strings unless it compromises either endpoint. Furthermore, state compromise at epoch $e^*$ reveals no keys for previously consumed epochs or any epoch $e < e^* - \text{\code{MAX\_SKIP\_EPOCHS}}$ ($32$), and post-compromise security recovers once a clean DH ratchet exchange completes.
+\end{proposition}
+
+\begin{proof}[Proof Sketch]
+In the bilateral intro, \code{root\_key} hashes $\text{dh\_ss} \parallel \text{pq\_ss} \parallel \text{intro\_seed}$ under domain-separated \BLAKE{}. Modeling \BLAKE{} as a dual-PRF / random oracle, an adversary lacking the secret key for \emph{either} \code{X25519} or \MLKEM{} cannot query the exact preimage $(\text{dh\_ss}, \text{pq\_ss}, \text{intro\_seed})$, leaving \code{root\_key} and directional chains $(\text{chain}_{A \to B}, \text{chain}_{B \to A})$ indistinguishable from uniform $256$-bit strings. One-way iteration of \code{step\_chain\_kdf} combined with immediate \code{zeroize} on consumed secrets and window-floor pruning at $e^* - 32$ guarantees that an endpoint memory dump at epoch $e^*$ cannot invert prior $\text{chain}_e$ states, while mixing fresh \code{staged\_dh\_sec} secrets heals confidentiality after passive compromise.
+\end{proof}
+
+\begin{theorem}[Perfect Offline Transcript Deniability]
+\label{thm:deniable}
+Let $\mathcal{V}_{\text{recv}}$ be a recipient Bob's local view after receiving a valid message $m$ from sender Alice at epoch $e$ using shared \code{BilateralRatchet} state $R_B$. There exists a probabilistic polynomial-time simulator $\mathsf{Sim}_{\text{recv}}(R_B, e, m)$ (implemented in \code{BilateralRatchet::forge\_incoming\_purb\_as\_recipient}) that runs locally with zero interaction from Alice and outputs a candidate PURB $P^* \in \bits^{8 \cdot 4096}$ whose distribution conditioned on $(R_B, e, m)$ is identical to the genuine incoming PURB $P$ produced by Alice.
+\end{theorem}
+
+\begin{proof}
+Construct $\mathsf{Sim}_{\text{recv}}(R_B, e, m)$ as follows:
+\begin{enumerate}
+  \item Invoke \code{peek\_recv\_for\_epoch}$(e, e, M)$ on $R_B$ to obtain $(k_{\text{purb}}, k_{\text{dv}})$ corresponding to the active DH epoch key pair (identically derived by Alice in \code{derive\_send\_for\_epoch}).
+  \item Sample uniform \code{msg\_id}${} \uniform \bits^{128}$, compute $R_m = \BLAKE{}(\text{``nmep-v1-msg-root''}, E_m)$ over the serialized envelope $E_m$, and compute $\text{dv\_mac} = \BLAKE{}_{\text{keyed}}(k_{\text{dv}}, \text{hdr} \parallel \text{slice})$ identical to Alice's \code{compute\_chunk\_dv\_mac}.
+  \item Fill trailing bytes with \code{OsRng}, sample uniform \code{nonce}${} \uniform \bits^{192}$, and return $P^* = \text{nonce} \parallel \XChaCha{}.\mathsf{Enc}(k_{\text{purb}}, \text{nonce}, \text{plain})$.
+\end{enumerate}
+Because NMEP/1 includes zero asymmetric signatures in PURB headers or payloads, every secret key used in Alice's \code{seal\_purb\_chunk} ($k_{\text{purb}}$ and $k_{\text{dv}}$) is held symmetrically by Bob in $R_B$, and all fresh randomness (\code{msg\_id}, \code{nonce}, tail padding) is drawn from identical uniform distributions. Therefore $(R_B, P^*)$ is distributed identically to $(R_B, P)$, and every verification routine (\code{open\_purb\_chunk}, \code{dv\_mac}) returns \code{true} on both.
+\end{proof}
+
+\paragraph{Nuance on Interactive Collusion and Stylometry.}
+Theorem~\ref{thm:deniable} establishes \emph{offline transcript deniability}: neither a seized vault nor leaked ciphertexts constitute cryptographic proof of authorship. Two limits remain: in \emph{online interactive collusion}, a recipient sharing live memory and network traffic with a judge while receiving mail removes static client certificates (stronger than mTLS), yet live timing between sender and Quorum Peer can corroborate presence; orthogonally, cryptography cannot mask \emph{non-cryptographic stylometry} or unstripped application data in custom attachments.
+
+% ============================================================================
+\section{Coercion-Resistant Dual-Partition Storage and the Localhost Airlock}
+\label{sec:vault}
+% ============================================================================
+
+\begin{intuitionbox}[Two Drawers Behind One Undivided Door]
+Network anonymity collapses if an adversary seizing your laptop reads plain emails on disk or proves that hidden encrypted files occupy half your storage. Imagine a steel safe filled to capacity with $2048$ sealed, unlabeled envelopes of identical thickness, all initially stuffed with random confetti. Opening the safe with an ``outer'' combination decrypts only the left thousand envelopes, revealing harmless lunch plans and routine invoices. Opening it with an ``inner'' combination decrypts the right thousand envelopes containing confidential dispatches. Because unallocated envelopes stay stuffed with random confetti and both halves share the exact same fixed outer geometry, inspecting the locked safe gives zero statistical evidence whether the right half holds real mail or untouched noise.
+\end{intuitionbox}
+
+\subsection{Headerless Dual-Passphrase DeniableVault Construction}
+
+In \code{crates/anonmail-vault/src/lib.rs}, \code{DeniableVault} implements fixed-size dual-partition storage occupying exactly
+\begin{equation}
+  |\text{Vault}| = 64 + 2 \cdot N \cdot 4096\text{ bytes}
+\end{equation}
+for $N \ge \text{\code{MIN\_BLOCKS\_PER\_PARTITION}} = 32$ blocks per partition. At the default $N = 1024$ (\code{DEFAULT\_BLOCKS\_PER\_PARTITION}), every vault occupies exactly $8{,}388{,}672$~B ($8\text{ MiB} + 64\text{ B}$):
+\begin{itemize}
+  \item Bytes $[0..64)$ hold two $32$-byte CSPRNG salts: \code{salt\_outer} ($[0..32)$) and \code{salt\_inner} ($[32..64)$).
+  \item Blocks $[0..N)$ hold the Outer (decoy) partition under \code{Argon2id}$(\text{pass}_{\text{out}}, \text{salt\_outer} \parallel \text{``nmep-v1-\allowbreak vault-outer''})$~\cite{argon2}.
+  \item Blocks $[N..2N)$ hold the Inner (real) partition under \code{Argon2id}$(\text{pass}_{\text{in}}, \text{salt\_inner} \parallel \text{``nmep-v1-\allowbreak vault-inner''})$.
+\end{itemize}
+In production (\code{KdfPreset::Production}), \code{Argon2id}~v0x13 uses $m = 65{,}536\text{ KiB}$ ($64\text{ MiB}$), $t = 3$ iterations, and $p = 1$ lane, requiring that $\text{pass}_{\text{out}} \neq \text{pass}_{\text{in}}$. During \code{DeniableVault::init}, the daemon writes the $64$-byte salt header and fills all $2N$ blocks completely with \code{OsRng} noise before encrypting the empty \code{PartitionIndex} into slots $[0..\text{\code{INDEX\_SLOTS}})$ ($\text{\code{INDEX\_SLOTS}} = 16$, providing $64{,}896$~B of encrypted contact, beacon, and folder metadata capacity) of each partition.
+
+Every $4096$-byte disk block uses the identical headerless \XChaCha{} layout as wire PURBs ($24$-byte random \code{XNonce} + $4056$~B ciphertext + $16$-byte \code{Poly1305} tag), bound via $9$-byte associated data:
+\begin{equation}
+  \text{AAD}(\text{part}, b) = \bigl(\text{tag}_{\text{part}} \parallel \text{le\_u64}(b)\bigr), \qquad
+  \text{tag}_{\text{part}} = \begin{cases} \texttt{0x0A} & \text{Outer}, \\ \texttt{0x0B} & \text{Inner}, \end{cases}
+\end{equation}
+preventing cross-partition block-swapping attacks or replay across block offsets. When a user reads a \code{burn\_after\_read} message with confirmation, invokes \code{burn\_message}, or overwrites an encrypted draft in \code{save\_or\_update\_draft}, \code{shred\_blocks} overwrites every freed block offset with fresh \code{OsRng} bytes followed by \code{file.sync\_all()}, eliminating both plaintext indices and old ciphertext blocks from user-space file view while maintaining near-$8.0\text{ bits/byte}$ file entropy (\code{tests/vault\_forensics.rs}).
+
+\subsection{Candid Forensic Nuances on Physical Storage Media}
+
+While \code{DeniableVault} achieves single-snapshot cryptographic indistinguishability at the POSIX file abstraction layer, plausible deniability on modern consumer hardware carries three well-documented physical limitations~\cite{czeskis08,steganofs98} that operators must understand explicitly:
+
+\paragraph{1. Copy-on-Write (CoW) Filesystems and OS Snapshots.}
+Filesystems such as Apple APFS, ZFS, and Btrfs allocate fresh extents instead of overwriting in place, and may retain stale blocks inside local OS snapshots (e.g., macOS Time Machine snapshots). Thus \code{shred\_blocks} clears the active POSIX byte stream, not historical filesystem snapshots.
+
+\paragraph{2. SSD Wear-Leveling and Flash Translation Layer (FTL) Remapping.}
+SSD FTL controllers spread erase cycles by remapping logical block writes to new physical NAND pages while leaving prior pages queued for garbage collection or TRIM. Raw NAND chip-off extraction before garbage collection can recover superseded ciphertext blocks.
+
+\paragraph{3. Multi-Snapshot Differential Forensics.}
+While single snapshots match uniform noise, comparing \emph{two} disk images captured at $t_1 < t_2$ reveals mutations exclusively inside $[N..2N)$ whenever the Inner partition changed while Outer stayed static. High-risk users facing repeated inspection should refresh plausible Outer decoy state, host vaults inside \code{tmpfs} or removable volumes, and disable OS snapshotting.
+
+\subsection{The Localhost Sanitizing Airlock}
+
+Mainstream mail clients (Thunderbird, mutt, Apple Mail) embed identifying headers before leaving the host. \code{anonmail-airlock} enforces strict loopback sockets (\code{127.0.0.1:2525} SMTP and \code{127.0.0.1:1143} IMAP), returning \code{AirlockError::NonLoopbackBind} on any routable address via \code{ensure\_loopback}. On SMTP \code{DATA}, \code{sanitize\_rfc5322} reconstructs a minimal \code{SanitizedEnvelope} dropping \code{Received}, \code{Message-ID}, \code{User-Agent}, \code{X-Mailer}, \code{DKIM-Signature}, \code{Originating-IP}, and \code{Date} timezone offsets (quantizing IMAP \code{FETCH} dates solely to \code{coarse\_epoch\_utc * epoch\_secs} UTC). It strips \code{<script>}, \code{<style>}, remote tracking pixels, and HTML tags (\code{strip\_html\_artifacts}), normalizes attachment names (\code{sanitize\_filename}), excises JPEG \code{APP1..APP15} (\code{0xE1}\mbox{-}\code{0xEF}, including EXIF/GPS/XMP/ICC) and \code{COM} (\code{0xFE}) segments (\code{scrub\_jpeg\_metadata}), and drops PNG \code{tEXt}, \code{zTXt}, \code{iTXt}, \code{eXIf}, \code{tIME}, and \code{pHYs} chunks (\code{scrub\_png\_metadata}).
+
+% ============================================================================
+\section{Self-Hosted Clearnet Email URLs Without Central Mail Providers}
+\label{sec:clearnet}
+% ============================================================================
+
+\begin{intuitionbox}[A Storefront Business Card With Neutral Couriers]
+Public whistleblowing desks and independent operators often need a clickable address such as \code{https://mail.example.org/u/alice}. NMEP/1 serves a static JSON card at \code{/.well-known/nmep/alice} carrying Alice's post-quantum padlocks alongside a zero-log drop page at \code{/u/alice}. Browsers can drop encrypted mail directly at the gateway, while NMEP/1 daemons read the card and deliver blind VDPF shares over Tor to external Quorum Peers so even Alice's web server learns neither sender IP nor slot index.
+\end{intuitionbox}
+
+\subsection{Canonical Discovery and Reusable Post-Quantum Beacons}
+
+Running \code{anonmail host} binds an HTTP listener (either directly or behind Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel TLS termination) and maps both URL forms (\code{https://<host>/u/<handle>}) and familiar email aliases (\code{<handle>@<host[:port]>}) deterministically (\code{parse\_clearnet\_recipient} in \code{crates/anonmail-daemon/src/clearnet.rs}) to the canonical discovery endpoint:
+\[
+  \texttt{GET /.well-known/nmep/<handle>} \longrightarrow \text{\code{ClearnetBeacon} (JSON)}.
+\]
+The beacon advertises \code{version}, \code{handle}, \code{public\_url}, \code{email\_alias}, an immutable \code{invite\_uri} (\code{nmep1:...} containing \code{X25519 + ML-KEM-768} public keys and \code{intro\_seed}), \code{pq\_fingerprint} (truncated formatted \BLAKE{} digest of \code{invite\_uri}), \code{quorum\_urls}, \code{epoch\_ms}, and \code{domain\_bits}. Unlike single-use private invites, the host retains \code{HandleBeaconRecord} inside its \code{DeniableVault} without retiring it after contact: each distinct clearnet sender derives fresh ephemeral \code{X25519 + ML-KEM-768} keys, embeds an optional sanitized $32$-byte \code{sender\_alias} into the Intro PURB, and lands across the $4$-slot \code{INTRO\_BUCKET\_SIZE} window. On receipt, \code{DaemonEngine} creates an isolated \code{BilateralRatchet} instance per sender while keeping the public beacon immutable.
+
+\subsection{Browser Zero-Log Web Drop and Fixed-Frame HTTP Quorum RPC}
+
+NMEP/1 exposes two complementary HTTP interfaces without persistent server databases or cookies:
+
+\paragraph{Strict-CSP Zero-Log Browser Drop (\code{/u/<handle>}).}
+Serving \code{GET /u/<handle>} emits a self-contained HTML5 page enforcing strict headers:
+\begin{verbatim}
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
+  script-src 'unsafe-inline'; form-action 'self'; base-uri 'none'
+Referrer-Policy: no-referrer
+Cache-Control: no-store
+\end{verbatim}
+Zero external fonts, third-party scripts, or analytics assets load. Upon \code{POST /u/<handle>/drop}, the gateway discards the client socket address (\code{\_peer\_ip\_discarded}), performs \code{X25519 + ML-KEM-768} encapsulation in volatile RAM against \code{ClearnetBeacon}, plans multi-chunk PURBs, submits VDPF shares across all configured Quorum Pairs, and discards all HTTP state immediately.
+
+\paragraph{Fixed-Frame HTTP Noise Quorum (\code{/nmep/v1/quorum}).}
+To traverse corporate firewalls, CDNs, and TLS reverse proxies over standard ports, \code{/nmep/v1/quorum} exposes the exact same padded \code{QuorumWireMessage} RPCs over HTTP/1.1 or HTTPS (\code{rustls} + \code{webpki-roots}, optionally dialed via \code{SOCKS5}). A \code{GET} fetches the peer's $32$-byte ephemeral \code{transport\_pub}; each \code{POST} sends a single-shot Noise packet:
+\[
+  c_{\text{pub}}\;[32\text{ B}] \;\parallel\; \text{salt}\;[16\text{ B}] \;\parallel\; \text{len}\;[4\text{ B}] \;\parallel\; \XChaCha{}\bigl(k_{\text{req}},\, 0^{24},\, \text{padded\_frame}\bigr),
+\]
+where $(k_{\text{req}}, k_{\text{resp}})$ derive from $\BLAKE{}(\text{``nmep-v1-http-req'' / ``nmep-v1-http-resp''}, \text{dh\_ss} \parallel \text{salt})$. Because request ciphertexts match \code{CLIENT\_WRITE\_REQ\_FRAME} and \code{CLIENT\_PIR\_REQ\_FRAME} padding, even a TLS-terminating reverse proxy learns neither plaintext contents nor whether a client write carries a real message or chaff.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  box/.style={draw=nmepnavy, rounded corners=2pt, fill=nmepfill, align=center, inner sep=4pt, line width=0.6pt},
+  warn/.style={draw=nmepalert, dashed, rounded corners=3pt, inner sep=5pt, line width=0.7pt, text width=7.1cm, align=left},
+  trust/.style={draw=nmepgreen, dashed, rounded corners=3pt, inner sep=5pt, line width=0.7pt, text width=7.2cm, align=left},
+  arr/.style={-{Stealth[length=2mm]}, line width=0.65pt, draw=nmepnavy}
+]
+  % Top panel: Browser Web Drop
+  \node[anchor=west, font=\footnotesize\bfseries, text=nmepnavy] at (0, 5.55)
+    {(a) Browser Web Drop (\code{GET/POST /u/<handle>}): Transient Gateway RAM Trust};
+  \node[box, minimum width=2.45cm] (br) at (1.25, 4.55) {Standard Browser\\(No NMEP daemon)};
+  \node[box, minimum width=3.1cm, fill=nmepbg, draw=nmepbronze] (gw1) at (6.15, 4.55)
+    {Clearnet Gateway HTTP\\Encapsulates in RAM,\\zero IP/body logs};
+  \node[box, minimum width=2.55cm] (p0a) at (10.35, 4.98) {Quorum Peer 0\\(Remote Jurisd. A)};
+  \node[box, minimum width=2.55cm] (p1a) at (10.35, 4.10) {Quorum Peer 1\\(Remote Jurisd. B)};
+  \draw[arr] (br) -- node[above, font=\scriptsize]{HTTPS form} (gw1);
+  \draw[arr] (gw1.east) -- (p0a.west);
+  \draw[arr] (gw1.east) -- (p1a.west);
+  \node[anchor=west, align=left, font=\scriptsize, text=nmepmuted] at (12.0, 4.55)
+    {Gateway sees plaintext\\only in RAM during POST;\\Quorums see blind VDPF};
+
+  % Middle panel: Daemon-to-Daemon Cold Clearnet Send
+  \node[anchor=west, font=\footnotesize\bfseries, text=nmepnavy] at (0, 3.30)
+    {(b) Daemon-to-Daemon Cold Clearnet Send: End-to-End PQ + Optional Tor \code{SOCKS5}};
+  \node[box, minimum width=2.6cm] (sd) at (1.35, 1.90) {Sender Daemon\\Encapsulates locally};
+  \node[box, minimum width=2.5cm, fill=white] (tor) at (4.95, 1.90) {Tor \code{SOCKS5}\\(\code{127.0.0.1:9050})};
+  \node[box, minimum width=3.0cm, fill=nmepbg, draw=nmepbronze] (p0b) at (9.00, 2.35) {Peer 0 (\code{/nmep/v1/quorum})};
+  \node[box, minimum width=3.0cm, fill=nmepbg, draw=nmepbronze] (p1b) at (9.00, 1.45) {Peer 1 (Remote Jurisd. B)};
+  \node[box, minimum width=2.7cm] (gw2) at (13.45, 1.90) {Gateway serves only\\\code{/.well-known/nmep}};
+  \draw[arr] (sd) -- (tor);
+  \draw[arr] (tor.east) -- (p0b.west);
+  \draw[arr] (tor.east) -- (p1b.west);
+  \draw[arr, dashed, nmepmuted] (sd.north) .. controls (3.0, 2.95) and (11.5, 2.95) ..
+    node[above, font=\scriptsize]{Fetch \code{ClearnetBeacon} JSON} (gw2.north);
+
+  % Bottom comparison strip: Embedded vs Cross-Jurisdiction
+  \node[anchor=west, font=\footnotesize\bfseries, text=nmepnavy] at (0, 0.72)
+    {(c) Embedded Quorum vs.\ Cross-Jurisdiction \flag{quorum-pair} Trust Boundaries};
+  \node[warn, anchor=north west] (emb) at (0.0, 0.45)
+    {\textbf{\textcolor{nmepalert}{Embedded Local Quorum (\code{anonmail host}):}}\\
+     Peer~0 + Peer~1 share one host OS. Convenient for single-command URLs,
+     but a single host seizure observes both VDPF shares live.};
+  \node[trust, anchor=north west] (sep) at (7.90, 0.45)
+    {\textbf{\textcolor{nmepgreen}{Cross-Jurisdiction Pairs (\flag{quorum-pair}):}}\\
+     Gateway holds zero unblinded shares; Peer~0 and Peer~1 run on separate
+     operators, requiring $2k$-of-$2k$ live collusion to correlate slots.};
+\end{tikzpicture}
+\caption{Trust-boundary comparison across Clearnet Email URL modes. Browser web drops sacrifice sender-to-gateway confidentiality transiently for universal browser accessibility, whereas daemon-to-daemon sends combined with \flag{quorum-pair} separation keep plaintext and slot coordinates hidden from the gateway entirely.}
+\label{fig:clearnet}
+\end{figure}
+
+Figure~\ref{fig:clearnet} contrasts these trust boundaries explicitly. While \code{anonmail host} launches an embedded Quorum Pair automatically for zero-configuration deployment, operators seeking full judicial subpoena separation against compulsion of the web gateway itself must specify \flag{quorum-pair} pointing to at least two independent remote \code{anonmail quorum-node} hosts across distinct jurisdictions.
+
+% ============================================================================
+\section{Reference Implementation and Reproducible Evaluation}
+\label{sec:eval}
+% ============================================================================
+
+\begin{intuitionbox}[Why Milliseconds of Cryptography Enable Constant-Rate Silence]
+A constant-rate protocol only stays practical if generating chaff, evaluating full $1024$-slot trees, and answering PIR batches consume a tiny fraction of a $30$-second epoch budget on ordinary consumer hardware. At the same time, password derivation on disk (\code{Argon2id}) must stay deliberately slow enough (tens to hundreds of milliseconds) to frustrate offline GPU cracking without stalling interactive mail reading. Separating fast symmetric epoch operations (\BLAKE{} and \XChaCha{}) from slow memory-hard vault opening achieves both goals cleanly.
+\end{intuitionbox}
+
+\subsection{Workspace Architecture}
+
+The AnonMail reference implementation comprises $24{,}167$ lines across six Rust workspace crates and a cross-platform TypeScript/React frontend verified by $15$ Rust integration/unit test targets and $9$ React UI tests:
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l r X@{}}
+\toprule
+\textbf{Crate / Package} & \textbf{LoC} & \textbf{Core Responsibilities} \\
+\midrule
+\code{anonmail-crypto} & $1{,}636$ & \code{LockedEpochSlab} (\code{mlock}/\code{MADV\_DONTDUMP}/\code{VirtualLock}), \BLAKE{} BGI16 VDPF with \code{verify\_cs}, XOR-PIR, $4096$~B PURBs, Merkle assembly, \code{X25519 + ML-KEM-768} ratchets, and \code{forge\_incoming\_purb\_as\_recipient}. \\
+\code{anonmail-vault} & $1{,}495$ & Dual-partition \code{DeniableVault}, \code{Argon2id} KDF, folder/label indexing, draft shredding, and burn-on-read CSPRNG block erasure. \\
+\code{anonmail-airlock} & $1{,}270$ & Strict loopback validation, RFC~5322/MIME sanitizer, HTML tracking removal, JPEG/PNG scrubbers, and localhost SMTP/IMAP servers. \\
+\code{anonmail-daemon} & $4{,}710$ & Headerless Noise TCP, single-shot HTTP Noise RPC (\code{/nmep/v1/quorum}), \code{SOCKS5}, \code{QuorumPeerServer}, \code{ClearnetGatewayServer}, and \code{DaemonEngine}. \\
+\code{anonmail-cli} & $2{,}125$ & Unified \code{anonmail} CLI (\code{init}, \code{host}, \code{quorum-node}, \code{daemon}, \code{send}, \code{tui}, etc.), Ratatui TUI, and \code{paper\_bench} suite. \\
+\code{anonmail-desktop} + UI & $12{,}931$ & Tauri~v2 binary, \code{DesktopController} RPC, \flag{headless-bridge}, and three-pane React~19 workspace (Linux, Windows, macOS). \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Measured Cryptographic and Storage Microbenchmarks}
+
+All measurements in Table~\ref{tab:bench} were generated reproducibly by \code{crates/\allowbreak anonmail-cli/\allowbreak examples/\allowbreak paper\_bench.rs} compiled under Cargo \flag{release} (\code{rustc 1.99.1 (58cf8f9c3 2026-10-13)}) on an Apple~M4 host (\code{macos}/\code{aarch64}, macOS~27.2, $8$~CPUs) with \code{mlock} page locking active (\code{mlocked=true}). Warmup passes precede timed iterations measured via \code{std::time::Instant}; we report median and $95$th-percentile (p95) latencies alongside exact \code{postcard} serialized sizes and measured whole-file Shannon entropy ($7.999978\text{ bits/byte}$ across the $8{,}388{,}672$-byte production vault).
+
+\begin{table}[t]
+\centering
+\caption{Measured release-mode microbenchmarks from \code{paper\_bench.rs} on Apple~M4 (macOS~27.2, \code{aarch64}, \code{rustc 1.99.1}). Vault benchmarks use \code{KdfPreset::Production} (\code{Argon2id}, $65{,}536\text{ KiB}$, $3$~iterations).}
+\label{tab:bench}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l l r r r r@{}}
+\toprule
+\textbf{Subsystem} & \textbf{Operation / Parameter} & \textbf{Size / Metric} & \textbf{$N$} & \textbf{Median} & \textbf{p95} \\
+\midrule
+VDPF Write & \code{generate\_write} ($d=10, M=1024$) & $4{,}329$~B \code{k0} & $100$ & $15.62\,\mu\text{s}$ & $15.71\,\mu\text{s}$ \\
+VDPF Chaff & \code{generate\_chaff} ($d=10, M=1024$) & $4{,}329$~B \code{k0} & $100$ & $16.19\,\mu\text{s}$ & $16.29\,\mu\text{s}$ \\
+VDPF Eval  & \code{eval\_and\_prove} ($d=10$, $4.0\text{ MiB}$) & $4{,}350$~B RPC & $50$  & $4.145\text{ ms}$ & $4.511\text{ ms}$ \\
+VDPF Write & \code{generate\_write} ($d=12, M=4096$) & $4{,}365$~B \code{k0} & $100$ & $17.17\,\mu\text{s}$ & $17.96\,\mu\text{s}$ \\
+VDPF Eval  & \code{eval\_and\_prove} ($d=12$, $16.0\text{ MiB}$) & $4{,}386$~B RPC & $30$ & $16.509\text{ ms}$ & $17.316\text{ ms}$ \\
+VDPF Write & \code{generate\_write} ($d=14, M=16384$) & $4{,}401$~B \code{k0} & $100$ & $15.92\,\mu\text{s}$ & $16.04\,\mu\text{s}$ \\
+VDPF Eval  & \code{eval\_and\_prove} ($d=14$, $64.0\text{ MiB}$) & $4{,}422$~B RPC & $12$ & $65.941\text{ ms}$ & $67.094\text{ ms}$ \\
+\midrule
+XOR-PIR    & \code{PirQueryPair::generate} ($M=1024$) & $128$~B mask & $200$ & $1.00\,\mu\text{s}$ & $1.04\,\mu\text{s}$ \\
+XOR-PIR    & \code{eval\_pir\_batch} ($4\times$, $M=1024$) & $16{,}384$~B out & $100$ & $301.98\,\mu\text{s}$ & $402.92\,\mu\text{s}$ \\
+XOR-PIR    & \code{recombine\_pir} ($M=1024$) & $4{,}096$~B slot & $1000$ & $0.12\,\mu\text{s}$ & $0.17\,\mu\text{s}$ \\
+XOR-PIR    & \code{PirQueryPair::generate} ($M=4096$) & $512$~B mask & $200$ & $1.50\,\mu\text{s}$ & $1.50\,\mu\text{s}$ \\
+XOR-PIR    & \code{eval\_pir\_batch} ($4\times$, $M=4096$) & $16{,}384$~B out & $60$ & $1.357\text{ ms}$ & $1.479\text{ ms}$ \\
+\midrule
+PQ Invite  & \code{PendingContactInvite::generate} & $1{,}252$~B bundle & $200$ & $46.38\,\mu\text{s}$ & $47.25\,\mu\text{s}$ \\
+PQ Intro   & \code{accept\_invite} (\MLKEM{}+PURB) & $4{,}096$~B PURB & $200$ & $97.71\,\mu\text{s}$ & $100.38\,\mu\text{s}$ \\
+PQ Decaps  & \code{complete\_from\_intro\_purb} & $168$~B ratchet & $200$ & $82.79\,\mu\text{s}$ & $93.29\,\mu\text{s}$ \\
+Ratchet    & \code{derive\_send\_for\_epoch} & $2$ slots + keys & $500$ & $27.50\,\mu\text{s}$ & $27.79\,\mu\text{s}$ \\
+Ratchet    & \code{peek\_recv\_for\_epoch} (window) & $\le 4$ cands. & $500$ & $33.88\,\mu\text{s}$ & $38.08\,\mu\text{s}$ \\
+Deniable   & \code{forge\_incoming\_purb\_as\_recipient} & $3{,}936$~B payload & $200$ & $50.79\,\mu\text{s}$ & $56.04\,\mu\text{s}$ \\
+\midrule
+PURB AEAD  & \code{seal\_purb\_chunk} (AEAD + MAC) & $4{,}096$~B PURB & $1000$ & $11.96\,\mu\text{s}$ & $13.50\,\mu\text{s}$ \\
+PURB AEAD  & \code{open\_purb\_chunk} (AEAD + MAC) & $4{,}096$~B PURB & $1000$ & $12.29\,\mu\text{s}$ & $12.46\,\mu\text{s}$ \\
+\midrule
+Vault      & \code{DeniableVault::init} (Prod.) & $8\text{ MiB}+64\text{ B}$ & $5$ & $199.180\text{ ms}$ & $205.751\text{ ms}$ \\
+Vault      & \code{DeniableVault::open} (Outer) & $1 \times$ \code{Argon2id} & $5$ & $78.302\text{ ms}$ & $80.240\text{ ms}$ \\
+Vault      & \code{DeniableVault::open} (Inner) & $2 \times$ \code{Argon2id} & $5$ & $160.217\text{ ms}$ & $162.753\text{ ms}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three empirical takeaways emerge from Table~\ref{tab:bench}. First, client-side cryptographic overhead per epoch tick is sub-millisecond: generating a VDPF key ($15.62\,\mu\text{s}$ real vs.\ $16.19\,\mu\text{s}$ chaff at $d=10$), advancing the ratchet ($27.50\,\mu\text{s}$), sealing a $4096$-byte PURB ($11.96\,\mu\text{s}$), and creating a PIR query ($1.00\,\mu\text{s}$) total under $100\,\mu\text{s}$. Second, server-side \code{eval\_and\_prove} scales linearly with $M$ ($4.145\text{ ms}$ at $M=1024$, $16.509\text{ ms}$ at $M=4096$, $65.941\text{ ms}$ at $M=16384$), enabling one Apple~M4 core to absorb over $7{,}200$ client VDPF writes per $30\text{ s}$ epoch at default $d = 10$ alongside $301.98\,\mu\text{s}$ per $4$-mask PIR batch. Third, \code{DeniableVault} initialization ($199.18\text{ ms}$) yields $7.999978\text{ bits/byte}$ whole-file entropy across $8{,}388{,}672$~B, while opening the Inner partition ($160.22\text{ ms}$) takes twice as long as opening Outer ($78.30\text{ ms}$) because \code{DeniableVault::open} derives and verifies Outer \code{Argon2id} first.
+
+\subsection{Analytical Bandwidth and Volatile Memory Scaling}
+
+Each epoch tick against a single Quorum Pair transmits two fixed-size request/response exchanges to Peer~0 and two to Peer~1. Summing the four inner padded frame sizes from \code{crates/\allowbreak anonmail-daemon/\allowbreak src/\allowbreak wire.rs} yields the exact inner payload volume per Quorum Pair per epoch:
+\begin{align}
+  B_{\text{pair}} &= 2 \cdot \bigl(F_{\text{wreq}} + F_{\text{wack}} + F_{\text{preq}} + F_{\text{presp}}\bigr) \\
+  &= 2 \cdot (4608 + 256 + 1024 + 16896) = 2 \cdot 22{,}784 = 45{,}568\text{ B/epoch},
+\end{align}
+where $F_{\text{wreq}} = 4608$, $F_{\text{wack}} = 256$, $F_{\text{preq}} = 1024$, and $F_{\text{presp}} = 16896$ correspond to \code{CLIENT\_WRITE\_\allowbreak REQ\_FRAME}, \code{CLIENT\_WRITE\_\allowbreak RESP\_FRAME}, \code{CLIENT\_PIR\_\allowbreak REQ\_FRAME}, and \code{CLIENT\_PIR\_\allowbreak RESP\_FRAME}. At the default cadence $T_{\text{epoch}} = 30\text{ s}$, the steady-state padded client wire rate is:
+\begin{equation}
+  R_{\text{client}} = \frac{45{,}568\text{ B}}{30\text{ s}} = 1{,}518.93\text{ B/s} \approx \mathbf{1.52\text{ KB/s}} \quad (1.48\text{ KiB/s}),
+\end{equation}
+or roughly $3.94\text{ GB}$ per month of continuous operation per Quorum Pair. Over single-shot raw Noise TCP (\code{NoiseStream::connect}), each of the $8$ RPC exchanges adds $96$~B of X25519/salt handshake plus $2 \times 20$~B of length-prefix and Poly1305 framing ($+1{,}088$~B total, yielding $46{,}656\text{ B/epoch}$ or $1.56\text{ KB/s}$).
+
+\begin{table}[t]
+\centering
+\caption{Analytical bandwidth, quorum volatile RAM, and uniform slot collision probabilities across epoch durations $T_{\text{epoch}}$ and domain depths $d$ ($M = 2^d$, $R = 32$ retained epochs, $L = 4096\text{ B}$).}
+\label{tab:scaling}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}r r r r r r r@{}}
+\toprule
+\textbf{Depth $d$} & \textbf{Slots $M$} & \textbf{VDPF Key} & \textbf{Peer RAM ($32$ ep.)} & \textbf{PIR Mask} & \textbf{Coll.\ ($k=32$)} & \textbf{Coll.\ ($k=128$)} \\
+\midrule
+$10$ (def.) & $1{,}024$ & $4{,}329$~B & $128\text{ MiB}$ & $128$~B & $2.98\%$ & $11.67\%$ \\
+$12$ & $4{,}096$ & $4{,}365$~B & $512\text{ MiB}$ & $512$~B & $0.75\%$ & $3.05\%$ \\
+$14$ & $16{,}384$ & $4{,}401$~B & $2{,}048\text{ MiB}$ & $2{,}048$~B & $0.19\%$ & $0.77\%$ \\
+\midrule
+\textbf{Cadence} & \textbf{1-Hop Lat.} & \textbf{1-Pair Rate} & \textbf{2-Pair Rate} & \textbf{4-Pair Rate} & \textbf{1-Pair / Mo.} & \textbf{Floor / Tick} \\
+\midrule
+$5\text{ s}$ & $5\text{ s}$ & $9.11\text{ KB/s}$ & $18.23\text{ KB/s}$ & $36.45\text{ KB/s}$ & $23.62\text{ GB}$ & $45.57\text{ KB}$ \\
+$10\text{ s}$ & $10\text{ s}$ & $4.56\text{ KB/s}$ & $9.11\text{ KB/s}$ & $18.23\text{ KB/s}$ & $11.81\text{ GB}$ & $45.57\text{ KB}$ \\
+$\mathbf{30\text{ s}}$ \textbf{(def.)} & $\mathbf{30\text{ s}}$ & $\mathbf{1.52\text{ KB/s}}$ & $3.04\text{ KB/s}$ & $6.08\text{ KB/s}$ & $3.94\text{ GB}$ & $45.57\text{ KB}$ \\
+$60\text{ s}$ & $60\text{ s}$ & $0.76\text{ KB/s}$ & $1.52\text{ KB/s}$ & $3.04\text{ KB/s}$ & $1.97\text{ GB}$ & $45.57\text{ KB}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:scaling} and Figure~\ref{fig:scaling} quantify the trilemma trade-off directly. Because \code{VdpfKey} grows by only $18$~bytes per binary tree level ($4{,}329$~B at $d = 10$ to $4{,}401$~B at $d = 14$), client write framing stays constant at $4608$~B across all supported depths up to $d = 14$ ($16{,}384$ slots), while the $512$-byte PIR mask at $d = 12$ ($4$ masks $= 2048$~B) exceeds the default $1024$-byte PIR request frame and requires sizing the PIR request frame to $2304$~B or $8448$~B ($d = 14$). Meanwhile, peer volatile \code{mlock} memory scales linearly in $M$, consuming $128\text{ MiB}$ ($d = 10$), $512\text{ MiB}$ ($d = 12$), or $2\text{ GiB}$ ($d = 14$) for $32$ sealed epochs.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize]
+  % Left plot: Client Wire Bandwidth vs Epoch Duration
+  \begin{scope}[xshift=0cm]
+    \node[anchor=west, font=\footnotesize\bfseries, text=nmepnavy] at (0, 4.75)
+      {(a) Steady-State Wire Rate vs.\ Cadence};
+    % Axes
+    \draw[->, line width=0.7pt, nmepnavy] (0.65, 0.5) -- (6.35, 0.5) node[below, pos=0.5, yshift=-0.34cm]{Epoch Duration $T_{\text{epoch}}$ (seconds)};
+    \draw[->, line width=0.7pt, nmepnavy] (0.65, 0.5) -- (0.65, 3.95) node[above, yshift=0.04cm]{Rate (KB/s)};
+    % Grid and y ticks (0 to 20 KB/s -> y = 0.5 + val*0.165)
+    \foreach \yval/\ylbl in {0/0, 5/5, 10/10, 15/15, 20/20} {
+      \pgfmathsetmacro{\ypos}{0.5 + \yval * 0.165}
+      \draw[gray!25] (0.65, \ypos) -- (6.20, \ypos);
+      \node[left] at (0.60, \ypos) {\ylbl};
+    }
+    % X ticks: 5s..60s mapped x = 0.80 + (T - 5)*0.096
+    \foreach \tval in {5, 10, 20, 30, 45, 60} {
+      \pgfmathsetmacro{\xpos}{0.80 + (\tval - 5) * 0.096}
+      \draw[gray!25] (\xpos, 0.5) -- (\xpos, 3.85);
+      \node[below] at (\xpos, 0.45) {\tval};
+    }
+    % 1 Quorum Pair: 45.568 / T
+    \draw[line width=1.1pt, nmepnavy, smooth] plot coordinates {
+      (0.80, 2.004) (1.28, 1.252) (1.76, 1.002) (2.24, 0.876) (3.20, 0.751) (4.64, 0.667) (6.08, 0.625)
+    };
+    % 2 Quorum Pairs: 91.136 / T
+    \draw[line width=1.0pt, nmepbronze, dashed, smooth] plot coordinates {
+      (0.80, 3.507) (1.28, 2.004) (1.76, 1.503) (2.24, 1.252) (3.20, 1.002) (4.64, 0.834) (6.08, 0.751)
+    };
+    % Highlight default (30s, 1.52 KB/s)
+    \filldraw[nmepalert] (3.20, 0.751) circle (2.2pt);
+    \node[above right, font=\scriptsize\bfseries, text=nmepalert, align=left] at (3.27, 0.82)
+      {Default: $30\text{ s}$\\$\mathbf{1.52\text{ KB/s}}$ (1 pair)};
+    % Legend
+    \draw[line width=1.1pt, nmepnavy] (3.95, 3.55) -- (4.50, 3.55) node[right, text=black]{1 Pair};
+    \draw[line width=1.0pt, nmepbronze, dashed] (3.95, 3.20) -- (4.50, 3.20) node[right, text=black]{2 Pairs};
+  \end{scope}
+
+  % Right plot: Peer Locked RAM (32 epochs) & Collision @ k=128
+  \begin{scope}[xshift=8.10cm]
+    \node[anchor=west, font=\footnotesize\bfseries, text=nmepnavy] at (0, 4.75)
+      {(b) Quorum RAM ($32$ ep.) \& Collisions};
+    \draw[->, line width=0.7pt, nmepnavy] (0.65, 0.5) -- (6.10, 0.5) node[below, pos=0.5, yshift=-0.82cm]{Domain Depth $d$ ($M = 2^d$ slots)};
+    \draw[->, line width=0.7pt, nmepnavy] (0.65, 0.5) -- (0.65, 3.95) node[above, yshift=0.04cm]{RAM (MiB)};
+    \foreach \yval/\ylbl in {0/0, 512/512, 1024/1024, 1536/1536, 2048/2048} {
+      \pgfmathsetmacro{\ypos}{0.5 + \yval * 0.00152}
+      \draw[gray!25] (0.65, \ypos) -- (5.95, \ypos);
+      \node[left] at (0.60, \ypos) {\ylbl};
+    }
+    % Bars at x = 1.50 (d=10), 3.35 (d=12), 5.20 (d=14)
+    \fill[nmepfill, draw=nmepnavy, line width=0.6pt] (1.13, 0.5) rectangle (1.87, 0.695);
+    \node[above, font=\scriptsize\bfseries, text=nmepnavy] at (1.50, 0.72) {$128$ MiB};
+    \node[above, font=\scriptsize, text=nmepalert] at (1.50, 1.05) {coll.\ $11.7\%$};
+    \node[below, align=center] at (1.50, 0.45) {$d=10$\\($1024$)};
+
+    \fill[nmepfill, draw=nmepnavy, line width=0.6pt] (2.98, 0.5) rectangle (3.72, 1.278);
+    \node[above, font=\scriptsize\bfseries, text=nmepnavy] at (3.35, 1.30) {$512$ MiB};
+    \node[above, font=\scriptsize, text=nmepalert] at (3.35, 1.63) {coll.\ $3.1\%$};
+    \node[below, align=center] at (3.35, 0.45) {$d=12$\\($4096$)};
+
+    \fill[nmepbg, draw=nmepbronze, line width=0.7pt] (4.83, 0.5) rectangle (5.57, 3.613);
+    \node[above, font=\scriptsize\bfseries, text=nmepbronze] at (5.20, 3.63) {$2048$ MiB};
+    \node[font=\scriptsize\bfseries, text=nmepgreen, fill=nmepbg, inner sep=1.5pt] at (5.20, 2.45) {coll.\ $0.77\%$};
+    \node[below, align=center] at (5.20, 0.45) {$d=14$\\($16384$)};
+  \end{scope}
+\end{tikzpicture}
+\caption{Analytical scaling across epoch cadence and domain depth. Panel~(a) plots continuous client traffic verifying the $1.52\text{ KB/s}$ operating point at $T_{\text{epoch}} = 30\text{ s}$. Panel~(b) contrasts $32$-epoch page-locked quorum RAM against primary-slot collision rate under $k = 128$ concurrent real writes.}
+\label{fig:scaling}
+\end{figure}
+
+% ============================================================================
+\section{Limitations, Open Research Problems, and Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+
+NMEP/1 removes persistent server directories, disk-backed queues, bursty timing signatures, and non-repudiable sender keys from electronic mail. Four open problems define the frontier beyond Release~v0.1.0:
+
+\paragraph{1. Blind Rate-Limiting Tokens Against Write Saturation.}
+Because \code{verify\_cs} verifies single-slot support without sender authentication, high-rate flooding of valid random noise ($k \gg M$) can saturate epochs via birthday collisions. Anonymous per-epoch tokens via blind RSA signatures or Verifiable Oblivious Pseudorandom Functions (VOPRF) per Quorum Pair would bound per-client writes without creating persistent server accounts or cross-epoch linkability.
+
+\paragraph{2. Mobile Background Wake Constraints.}
+Constant-rate $30\text{ s}$ polling suits desktops and always-on home servers, whereas iOS and Android restrict background sockets. Privacy-preserving wake proxies or batched PIR retrieval across the $32$-epoch window upon foreground wake without timing leakage remain open engineering challenges.
+
+\paragraph{3. Multi-Device Stateless Synchronization.}
+\code{BilateralRatchet} chains and \code{DeniableVault} state currently reside on one device. Synchronizing consumed epochs, staged DH keys, and \code{burn\_after\_read} erasures across laptops and phones without central accounts requires device-to-device Noise sync or blind quorum-mediated replication.
+
+\paragraph{4. Mechanized Formal Verification.}
+Encoding the $1$-RTT hybrid intro, bounded $32$-epoch skip ratchet, and designated-verifier simulation in Tamarin, ProVerif, or CryptoVerif would mechanically verify concurrency edge cases around \code{prev\_peer\_dh\_pub} rotations.
+
+\paragraph{Conclusion.}
+Unifying Eurocrypt~2022 \BLAKE{} VDPF blind writes, post-seal CSPRNG slot randomization, constant-time two-server XOR-PIR, hybrid \code{X25519 + ML-KEM-768} ratchets with designated-verifier MACs, dual-partition \code{Argon2id} storage, and strict-CSP clearnet gateways at a steady $1.52\text{ KB/s}$ eliminates the four principal metadata and authorship-proof surfaces of traditional encrypted email.
+
+% ============================================================================
+\begin{thebibliography}{99}
+\setlength{\itemsep}{1pt}
+\small
+% ============================================================================
+
+\bibitem{pung16}
+S.~Angel and S.~Setty.
+\newblock Unobservable communication over fully untrusted infrastructure.
+\newblock In \emph{Proc.\ 12th USENIX Symposium on Operating Systems Design and Implementation (OSDI~16)}, pp.~551\mbox{-}569, 2016.
+
+\bibitem{steganofs98}
+R.~Anderson, R.~Needham, and A.~Shamir.
+\newblock The steganographic file system.
+\newblock In \emph{Information Hiding (IH~1998)}, LNCS~1525, pp.~73\mbox{-}82, Springer, 1998.
+
+\bibitem{bernstein06}
+D.~J.~Bernstein.
+\newblock Curve25519: New Diffie-Hellman speed records.
+\newblock In \emph{Public Key Cryptography (PKC~2006)}, LNCS~3958, pp.~207\mbox{-}228, Springer, 2006.
+
+\bibitem{chacha08}
+D.~J.~Bernstein.
+\newblock ChaCha, a variant of Salsa20.
+\newblock In \emph{Workshop Record of SASC 2008: The State of the Art of Stream Ciphers}, 2008.
+
+\bibitem{argon2}
+A.~Biryukov, D.~Dinu, and D.~Khovratovich.
+\newblock Argon2: New generation of memory-hard functions for password hashing and other applications.
+\newblock In \emph{Proc.\ IEEE European Symposium on Security and Privacy (EuroS\&P~2016)}, pp.~292\mbox{-}302, 2016.
+
+\bibitem{otr04}
+N.~Borisov, I.~Goldberg, and E.~Brewer.
+\newblock Off-the-record communication, or, why not to use PGP.
+\newblock In \emph{Proc.\ ACM Workshop on Privacy in the Electronic Society (WPES~2004)}, pp.~77\mbox{-}84, 2004.
+
+\bibitem{bgi16}
+E.~Boyle, N.~Gilboa, and Y.~Ishai.
+\newblock Function secret sharing: Improvements and extensions.
+\newblock In \emph{Proc.\ ACM SIGSAC Conference on Computer and Communications Security (CCS~2016)}, pp.~1292\mbox{-}1303, 2016.
+
+\bibitem{chaum81}
+D.~L.~Chaum.
+\newblock Untraceable electronic mail, return addresses, and digital pseudonyms.
+\newblock \emph{Communications of the ACM}, 24(2):84\mbox{-}90, 1981.
+
+\bibitem{chor95}
+B.~Chor, O.~Goldreich, E.~Kushilevitz, and M.~Sudan.
+\newblock Private information retrieval.
+\newblock In \emph{Proc.\ IEEE 36th Annual Foundations of Computer Science (FOCS~1995)}, pp.~41\mbox{-}50, 1995.
+
+\bibitem{riposte15}
+H.~Corrigan-Gibbs, D.~Boneh, and D.~Mazi\`{e}res.
+\newblock Riposte: An anonymous messaging system handling millions of users.
+\newblock In \emph{Proc.\ IEEE Symposium on Security and Privacy (S\&P~2015)}, pp.~321\mbox{-}338, 2015.
+
+\bibitem{czeskis08}
+A.~Czeskis, D.~J.~St.~Hilaire, K.~Koscher, S.~D.~Gribble, T.~Kohno, and B.~Schneier.
+\newblock Defeating encrypted and deniable file systems: TrueCrypt v5.1a and the case of the tattling OS and applications.
+\newblock In \emph{Proc.\ 3rd USENIX Workshop on Hot Topics in Security (HotSec~2008)}, 2008.
+
+\bibitem{vdpf22}
+L.~de~Castro and A.~Polychroniadou.
+\newblock Lightweight, maliciously secure verifiable function secret sharing.
+\newblock In \emph{Advances in Cryptology (EUROCRYPT~2022)}, LNCS~13275, pp.~150\mbox{-}179, Springer, 2022.
+
+\bibitem{tor04}
+R.~Dingledine, N.~Mathewson, and P.~Syverson.
+\newblock Tor: The second-generation onion router.
+\newblock In \emph{Proc.\ 13th USENIX Security Symposium}, pp.~303\mbox{-}320, 2004.
+
+\bibitem{rfc5321}
+J.~Klensin.
+\newblock Simple Mail Transfer Protocol.
+\newblock IETF RFC~5321, October 2008.
+
+\bibitem{rfc9580}
+W.~Koch, P.~Wouters, D.~Kahn~Gillmor, A.~Gallagher, and R.~Hanson.
+\newblock OpenPGP.
+\newblock IETF RFC~9580, July 2024.
+
+\bibitem{pqxdh23}
+E.~Kret and R.~Schmidt.
+\newblock The PQXDH key agreement protocol.
+\newblock Signal Messenger Technical Specification, Revision~3, 2023.
+
+\bibitem{dime13}
+L.~Levison.
+\newblock Dark Mail Technical Alliance: Dark Internet Mail Environment (DIME) Architecture Specification.
+\newblock Technical Report, 2013.
+
+\bibitem{ratchet16}
+M.~Marlinspike and T.~Perrin.
+\newblock The Double Ratchet algorithm.
+\newblock Open Whisper Systems Specification, November 2016.
+
+\bibitem{rfc9051}
+A.~Melnikov and B.~Leiba.
+\newblock Internet Message Access Protocol (IMAP) Version 4rev2.
+\newblock IETF RFC~9051, August 2021.
+
+\bibitem{fips203}
+National Institute of Standards and Technology (NIST).
+\newblock Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM).
+\newblock Federal Information Processing Standards Publication FIPS~203, August 2024.
+
+\bibitem{purb19}
+K.~Nikitin, L.~Barman, W.~Zand, E.~Kokoris-Kogias, and B.~Ford.
+\newblock Reducing metadata leakage from encrypted files and communication with PURBs.
+\newblock In \emph{Proc.\ 28th USENIX Security Symposium}, pp.~1007\mbox{-}1024, 2019.
+
+\bibitem{blake3}
+J.~O'Connor, J.-P.~Aumasson, S.~Neves, and Z.~Wilcox-O'Hearn.
+\newblock BLAKE3: One function, fast everywhere.
+\newblock Specification and Design Document, 2020.
+
+\bibitem{noise18}
+T.~Perrin.
+\newblock The Noise Protocol Framework.
+\newblock Specification, Revision~34, July 2018.
+
+\bibitem{loopix17}
+A.~M.~Piotrowska, J.~Hayes, T.~Elahi, S.~Meiser, I.~Goldberg, and G.~Danezis.
+\newblock The Loopix anonymity system.
+\newblock In \emph{Proc.\ 26th USENIX Security Symposium}, pp.~1199\mbox{-}1216, 2017.
+
+\bibitem{rfc5322}
+P.~Resnick.
+\newblock Internet Message Format.
+\newblock IETF RFC~5322, October 2008.
+
+\bibitem{sok15}
+N.~Unger, S.~Dechand, J.~Bonneau, S.~Fahl, H.~Perl, I.~Goldberg, and M.~Smith.
+\newblock SoK: Secure messaging.
+\newblock In \emph{Proc.\ IEEE Symposium on Security and Privacy (S\&P~2015)}, pp.~232\mbox{-}249, 2015.
+
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,20 @@
+# LaTeX build artifacts (keep tracked nmep-paper.tex and nmep-paper.pdf only)
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.idx
+*.ilg
+*.ind
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.run.xml
+*.snm
+*.synctex.gz
+*.toc
+*.xdv

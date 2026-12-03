@@ -184,7 +184,9 @@ Standard `Tab` and `Shift+Tab` traversal moves through all interactive controls 
 | README Element | One-Line Purpose Reason (R-09, R-31) |
 |---|---|
 | `Release` status badge (`R-09`, `R-31`) | Gives operators a direct status check and one-click path to prebuilt installers in the `#0F1215` and `#D49B35` Obsidian Slate palette with explicit `width` and `height="20"` attributes (`R-40`). |
+| `Paper` whitepaper badge (`R-09`, `R-31`) | Links directly to `paper/nmep-paper.pdf` in matching `#0F1215` and `#D49B35` Obsidian Slate badge styling with explicit `width="120"` and `height="20"` attributes (`R-40`). |
 | Full-width hero shot (`02-inbox-compose-dark.png`) | Leads the README with the primary three-pane `Inbox`, `MessageReader`, and EXIF-scrubbing `FloatingCompose` dock in `Obsidian` dark mode so core triage and sanitization appear immediately (`R-31`, `R-40`). |
+| Whitepaper page-1 preview (`assets/paper-page1.png`) | Displays a clickable `760x984` (`R-40`) first-page thumbnail inside the README whitepaper section so readers inspect the title, abstract, and table of contents before opening the full `22`-page PDF (`R-09`, `R-31`). |
 | `2x2` comparison grid (`03`, `01`, `04`, `06`) | Pairs `Archival Paper` light mode, dual-partition vault onboarding, `Contacts & Beacons`, and the `Authorship Deniability Proof` `PASS` state at `700x438` (`R-40`) with concise captions (`R-09`) instead of verbose prose stacks. |
 | `Network & Airlock` architecture shot (`05-network-airlock.png`) | Placed inside the desktop client section to link Tauri v2 build setup directly to live `Epoch Heartbeat` telemetry, quorum pair status, and `127.0.0.1` SMTP/IMAP airlock bindings (`R-31`). |
 
