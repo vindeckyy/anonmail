@@ -610,7 +610,7 @@
 
         <section id="bandwidth-and-ram-scaling" class="doc-section">
           <h2>Bandwidth and Locked RAM Scaling</h2>
-          <p>With the default constant schedule <code>DEFAULT_PIR_BATCHES_PER_EPOCH = 2</code> at <code>d = 10</code>, each daemon exchanges <code>81,408 B</code> of inner RPC payloads plus <code>6 * 200 B = 1,200 B</code> of Noise-NK handshake and framing overhead, totaling <code>82,608 B</code> TCP wire bytes per epoch per Quorum Pair (<code>B = 1</code> sends <code>45,568 B</code> inner / <code>46,368 B</code> TCP wire = <code>1.55 KB/s</code> at 30 s). Adjusting <code>--epoch-ms</code> trades message delivery latency directly against constant-rate bandwidth:</p>
+          <p>With the default constant client schedule <code>DEFAULT_PIR_BATCHES_PER_EPOCH = 2</code> at <code>d = 10</code>, each daemon exchanges <code>81,408 B</code> of inner RPC payloads plus <code>6 * 200 B = 1,200 B</code> of Noise-NK handshake and framing overhead, totaling <code>82,608 B</code> TCP wire bytes per epoch per Quorum Pair (<code>B = 1</code> sends <code>45,568 B</code> inner / <code>46,368 B</code> TCP wire = <code>1.55 KB/s</code> at 30 s; clearnet gateway nodes with <code>--handle</code> / <code>anonmail host</code> automatically default to <code>B = 4</code> batches, polling 16 slots per tick at <code>153,088 B</code> inner / <code>155,088 B</code> TCP wire = <code>5.17 KB/s</code> at 30 s). Adjusting <code>--epoch-ms</code> trades message delivery latency directly against constant-rate bandwidth:</p>
 
           <div class="table-wrap">
             <table>

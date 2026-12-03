@@ -91,7 +91,7 @@
 
         <section id="cli-conventions" class="doc-section">
           <h2>Control Files, Safe Passphrase Input, and Loopback Safety</h2>
-          <p>When you run <code>anonmail host</code> or <code>anonmail daemon</code>, the background engine creates a local <code>0o600</code> (owner-only, created with <code>O_NOFOLLOW</code> on Unix) control descriptor file (defaulting to <code>~/.anonmail/daemon.ctl</code>) containing the loopback RPC socket address and session token. Client commands (<code>invite</code>, <code>accept</code>, <code>intros</code>, <code>approve-intro</code>, <code>reject-intro</code>, <code>airlock-creds</code>, <code>send</code>, <code>inbox</code>, <code>read</code>, <code>burn</code>, <code>status</code>, and <code>tui</code>) talk to that running daemon via <code>--control-file</code> without asking for your vault passphrase again.</p>
+          <p>When you run <code>anonmail host</code> or <code>anonmail daemon</code>, the background engine writes a local <code>0o600</code> (owner-only, created with <code>O_NOFOLLOW</code> on Unix inside a <code>0o700</code> directory) control descriptor file (defaulting to <code>~/.anonmail/daemon.ctl</code>) containing the control endpoint and a 48-character hex session token. On Unix (Linux and macOS), the daemon binds an owner-only <code>0o600</code> Unix domain socket (<code>unix://~/.anonmail/daemon.sock</code>, falling back to a <code>0o700</code> <code>/tmp/nmep-ctl-&lt;uid&gt;/</code> path if the socket path approaches <code>SUN_LEN</code>); on Windows (or when no control file path is supplied), it binds a loopback TCP socket at <code>--control-bind</code>. Client commands (<code>invite</code>, <code>accept</code>, <code>intros</code>, <code>approve-intro</code>, <code>reject-intro</code>, <code>airlock-creds</code>, <code>send</code>, <code>inbox</code>, <code>read</code>, <code>burn</code>, <code>status</code>, and <code>tui</code>) talk to that running daemon via <code>--control-file</code> without asking for your vault passphrase again.</p>
           <p>AnonMail never accepts raw passphrases as command-line arguments (preventing leakage via <code>ps</code>, <code>/proc/*/cmdline</code>, and shell history). Supply passphrases via hidden interactive TTY prompts (default), <code>0o600</code> files (<code>--passphrase-file</code>, <code>--outer-pass-file</code>, <code>--inner-pass-file</code>), <code>--passphrase-stdin</code>, or environment variables (<code>ANONMAIL_PASSPHRASE</code>, <code>ANONMAIL_OUTER_PASSPHRASE</code>, <code>ANONMAIL_INNER_PASSPHRASE</code>).</p>
           <p>To build the CLI binary from source, run:</p>
           <div class="code-block">
@@ -159,7 +159,7 @@
               <dt>--socks5 &lt;SOCKET_ADDR&gt; (optional)</dt>
               <dd>Routes outbound quorum and clearnet discovery connections through a SOCKS5 proxy (IPv4/IPv6 + Tor <code>IsolateSOCKSAuth</code>) such as Tor at <code>127.0.0.1:9050</code>.</dd>
               <dt>--control-bind &lt;SOCKET_ADDR&gt; (default: 127.0.0.1:0)</dt>
-              <dd>Loopback address for the local CLI/TUI control listener (<code>:0</code> picks an ephemeral OS port).</dd>
+              <dd>Loopback TCP control listener address used on Windows (or programmatic configs without a control file); on Unix, <code>--control-file</code> binds a <code>0o600</code> Unix domain socket (<code>unix://...</code>) instead.</dd>
               <dt>--control-file &lt;PATH&gt; (default: ~/.anonmail/daemon.ctl)</dt>
               <dd>Path where the <code>0o600</code> running control socket metadata is stored.</dd>
             </dl>
@@ -308,7 +308,17 @@
 
           <div class="cmd-card">
             <h3><code>anonmail airlock-creds</code></h3>
-            <p>Queries the running daemon over <code>--control-file</code> and prints the per-session generated username and secret authentication token required by the opt-in loopback SMTP and IMAP airlocks (when started with <code>--smtp</code> or <code>--imap</code>).</p>
+            <p>Queries the running daemon over <code>--control-file</code> and prints the two distinct per-session authentication tokens (<code>SMTP Token</code> and <code>IMAP Token</code>, paired with username <code>anonmail</code>) required by the opt-in loopback SMTP and IMAP airlocks when started with <code>--smtp</code> or <code>--imap</code>:</p>
+            <div class="code-block">
+              <div class="code-head">
+                <span class="code-lang">text (Sample anonmail airlock-creds output)</span>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <pre><code>SMTP Airlock : 127.0.0.1:2525
+SMTP Token   : &lt;random_smtp_session_token&gt;
+IMAP Airlock : 127.0.0.1:1143
+IMAP Token   : &lt;random_imap_session_token&gt;</code></pre>
+            </div>
           </div>
 
           <div class="cmd-card">
@@ -384,7 +394,7 @@
                 <span class="lens-tag">[In Plain English]</span>
               </div>
               <div class="lens-body">
-                <p>If you prefer using Mozilla Thunderbird, Neomutt, or aerc, opt into the airlocks by passing <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code> to <code>anonmail host</code> or <code>anonmail daemon</code>. Those ports are disabled by default, listen strictly on your loopback interface (<code>127.0.0.1</code>), require a per-session random authentication token (retrieved via <code>anonmail airlock-creds</code>), and immediately disconnect cross-protocol HTTP browser smuggling attempts.</p>
+                <p>If you prefer using Mozilla Thunderbird, Neomutt, or aerc, opt into the airlocks by passing <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code> to <code>anonmail host</code> or <code>anonmail daemon</code>. Those ports are disabled by default, listen strictly on your loopback interface (<code>127.0.0.1</code>), generate two separate per-session random authentication tokens (an <code>SMTP Token</code> and an <code>IMAP Token</code>, retrieved via <code>anonmail airlock-creds</code>, both using username <code>anonmail</code>), and immediately disconnect cross-protocol HTTP browser smuggling attempts.</p>
                 <p>To send to a paired contact named <code>bob</code>, address your email to <code>bob@anon.local</code>. To cold-send to someone's Clearnet Email URL, address it directly to <code>alice@mail.example.org</code>. Adding custom header <code>X-AnonMail-Burn: true</code> marks the outgoing message for burn-on-read. Reading a burn-flagged message via IMAP or deleting and expunging a message shreds its blocks in your local vault.</p>
               </div>
             </div>
@@ -402,18 +412,18 @@
         <section id="setup-thunderbird" class="doc-section">
           <h2>Client Setup: Mozilla Thunderbird</h2>
           <ol>
-            <li>Start your daemon with <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code> and run <code>anonmail airlock-creds</code> to copy your per-session username (<code>anonmail</code>) and generated random password token.</li>
+            <li>Start your daemon with <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code> and run <code>anonmail airlock-creds</code> to inspect your separate per-session <code>IMAP Token</code> and <code>SMTP Token</code> (username <code>anonmail</code> for both).</li>
             <li>In Thunderbird, open <strong>Account Settings -&gt; Account Actions -&gt; Add Mail Account</strong>.</li>
-            <li>Enter Name <code>Local Operator</code>, Email address <code>anonmail@anon.local</code>, and paste the generated airlock password token from <code>anonmail airlock-creds</code>. Click <strong>Configure manually</strong>.</li>
+            <li>Enter Name <code>Local Operator</code>, Email address <code>anonmail@anon.local</code>, and paste the <code>IMAP Token</code> from <code>anonmail airlock-creds</code> as the initial password. Click <strong>Configure manually</strong>.</li>
             <li>Set Incoming Protocol to <code>IMAP</code>, Hostname <code>127.0.0.1</code>, Port <code>1143</code>, Connection security <code>None</code> (safe strictly because traffic never leaves <code>127.0.0.1</code>), Authentication method <code>Normal password</code>, Username <code>anonmail</code>.</li>
             <li>Set Outgoing Hostname to <code>127.0.0.1</code>, Port <code>2525</code>, Connection security <code>None</code>, Authentication method <code>Normal password</code>, Username <code>anonmail</code>.</li>
-            <li>Click <strong>Done</strong> and confirm Thunderbird's loopback unencrypted-connection warning. Send mail to <code>&lt;petname&gt;@anon.local</code> or <code>&lt;handle&gt;@&lt;domain&gt;</code>.</li>
+            <li>Click <strong>Done</strong> and confirm Thunderbird's loopback unencrypted-connection warning. On your first outgoing send (or inside <strong>Settings -&gt; Privacy &amp; Security -&gt; Saved Passwords</strong>), enter the distinct <code>SMTP Token</code> from <code>anonmail airlock-creds</code> for <code>smtp://127.0.0.1</code>. Send mail to <code>&lt;petname&gt;@anon.local</code> or <code>&lt;handle&gt;@&lt;domain&gt;</code>.</li>
           </ol>
         </section>
 
         <section id="setup-neomutt" class="doc-section">
           <h2>Client Setup: Neomutt</h2>
-          <p>Run <code>anonmail airlock-creds</code> to obtain the session password token, save the configuration below to <code>~/.config/neomutt/anonmail.rc</code> (with <code>chmod 600</code>), and launch with <code>neomutt -F ~/.config/neomutt/anonmail.rc</code>.</p>
+          <p>Neomutt can query the separate <code>IMAP Token</code> and <code>SMTP Token</code> live from <code>anonmail airlock-creds</code> at launch. Save the configuration below to <code>~/.config/neomutt/anonmail.rc</code> (with <code>chmod 600</code>) and run <code>neomutt -F ~/.config/neomutt/anonmail.rc</code>.</p>
           <div class="code-block">
             <div class="code-head">
               <span class="code-lang">neomuttrc (~/.config/neomutt/anonmail.rc)</span>
@@ -422,17 +432,17 @@
             <pre><code>set realname = "Local Operator"
 set from = "anonmail@anon.local"
 
-# Strictly loopback IMAP airlock (127.0.0.1:1143) using per-session token
+# Strictly loopback IMAP airlock (127.0.0.1:1143) using per-session IMAP Token
 set imap_user = "anonmail"
-set imap_pass = "`anonmail airlock-creds | awk '/Password:/ {print $2}'`"
+set imap_pass = "`anonmail airlock-creds | awk '/IMAP Token/ {print $4}'`"
 set folder = "imap://127.0.0.1:1143/"
 set spoolfile = "+INBOX"
 set ssl_starttls = no
 set ssl_force_tls = no
 
-# Strictly loopback SMTP airlock (127.0.0.1:2525)
+# Strictly loopback SMTP airlock (127.0.0.1:2525) using distinct SMTP Token
 set smtp_url = "smtp://anonmail@127.0.0.1:2525/"
-set smtp_pass = "$imap_pass"
+set smtp_pass = "`anonmail airlock-creds | awk '/SMTP Token/ {print $4}'`"
 set smtp_authenticators = "plain"
 
 # Do not store unencrypted copies outside the DeniableVault
@@ -446,19 +456,21 @@ macro compose B "&lt;edit-headers&gt;G oX-AnonMail-Burn: true&lt;Esc&gt;:wq&lt;E
 
         <section id="setup-aerc" class="doc-section">
           <h2>Client Setup: aerc</h2>
-          <p>Fetch your per-session token from <code>anonmail airlock-creds</code>, replace <code>&lt;AIRLOCK_TOKEN&gt;</code> in <code>~/.config/aerc/accounts.conf</code> (or use <code>source-cred-cmd</code> / <code>outgoing-cred-cmd</code>), and ensure <code>chmod 600 ~/.config/aerc/accounts.conf</code>.</p>
+          <p>Use <code>source-cred-cmd</code> and <code>outgoing-cred-cmd</code> in <code>~/.config/aerc/accounts.conf</code> (with <code>chmod 600 ~/.config/aerc/accounts.conf</code>) so aerc reads the live per-session <code>IMAP Token</code> and <code>SMTP Token</code> automatically from <code>anonmail airlock-creds</code>, or paste each token explicitly in place of <code>&lt;IMAP_TOKEN&gt;</code> and <code>&lt;SMTP_TOKEN&gt;</code>.</p>
           <div class="code-block">
             <div class="code-head">
               <span class="code-lang">ini (~/.config/aerc/accounts.conf)</span>
               <button type="button" class="copy-btn">Copy</button>
             </div>
             <pre><code>[AnonMail]
-source         = imap+insecure://anonmail:&lt;AIRLOCK_TOKEN&gt;@127.0.0.1:1143
-outgoing       = smtp+insecure://anonmail:&lt;AIRLOCK_TOKEN&gt;@127.0.0.1:2525
-default        = INBOX
-from           = Local Operator &lt;anonmail@anon.local&gt;
-copy-to        =
-postpone       =</code></pre>
+source            = imap+insecure://anonmail@127.0.0.1:1143
+source-cred-cmd   = sh -c "anonmail airlock-creds | awk '/IMAP Token/ {print \$4}'"
+outgoing          = smtp+insecure://anonmail@127.0.0.1:2525
+outgoing-cred-cmd = sh -c "anonmail airlock-creds | awk '/SMTP Token/ {print \$4}'"
+default           = INBOX
+from              = Local Operator &lt;anonmail@anon.local&gt;
+copy-to           =
+postpone          =</code></pre>
           </div>
         </section>
 
@@ -505,6 +517,11 @@ postpone       =</code></pre>
                   <td>PNG Images</td>
                   <td>Strict critical-chunk allowlist: retains only <code>IHDR</code>, <code>PLTE</code>, <code>tRNS</code>, <code>IDAT</code>, and <code>IEND</code> with verified CRC32 checksums; strips all ancillary metadata (<code>tEXt</code>, <code>zTXt</code>, <code>iTXt</code>, <code>eXIf</code>, <code>tIME</code>, <code>pHYs</code>, <code>iCCP</code>, private chunks) and post-<code>IEND</code> tails</td>
                   <td>Reconstructed strictly from validated critical chunks by <code>scrub_png_metadata</code>.</td>
+                </tr>
+                <tr>
+                  <td>Active / Executable Attachments</td>
+                  <td>Active markup and script formats (<code>.svg</code>, <code>.html</code>, <code>.htm</code>, <code>.xhtml</code>, <code>.js</code>, <code>.mjs</code>, <code>.wasm</code>, and active script MIME types)</td>
+                  <td>Rejected outright on both outbound airlock sanitization and inbound re-sanitization so active payloads never render inline.</td>
                 </tr>
               </tbody>
             </table>

@@ -94,8 +94,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Desktop App Manual",
     href: "desktop-guide.html#build-from-source",
     title: "Build Desktop App From Source and Headless Bridge",
-    snippet: "Compile desktop/ React assets and crates/anonmail-desktop with Tauri v2 (strict CSP), or run authenticated --headless-bridge with --bridge-token-file.",
-    keywords: "build source tauri react vite webkitgtk headless-bridge bridge-token-file csp"
+    snippet: "Compile desktop/ React assets and crates/anonmail-desktop with Tauri v2 (strict CSP), or open authenticated --headless-bridge via /#token=<bearer>.",
+    keywords: "build source tauri react vite webkitgtk headless-bridge bridge-token-file #token= sessionstorage csp"
   },
   {
     page: "Desktop App Manual",
@@ -121,9 +121,9 @@ window.ANONMAIL_SEARCH_INDEX = [
   {
     page: "Desktop App Manual",
     href: "desktop-guide.html#burn-on-read-gate",
-    title: "Reading Mail and the Burn-on-Read Gate",
-    snippet: "Confirm Decrypt and Shred Vault Blocks on burn-flagged messages and inspect expanded cryptographic headers.",
-    keywords: "burn-on-read shred gate decrypt reader metadata"
+    title: "Reading Mail, Click-to-Preview Attachments, and Burn-on-Read Gate",
+    snippet: "Inspect sanitized vs unscrubbed attachment badges, click Preview image on PNG/JPEG, force octet-stream downloads, and confirm Decrypt and Shred Vault Blocks.",
+    keywords: "burn-on-read shred gate decrypt reader metadata sanitized unscrubbed preview image attachment download"
   },
   {
     page: "Desktop App Manual",
@@ -212,9 +212,9 @@ window.ANONMAIL_SEARCH_INDEX = [
   {
     page: "CLI & Airlock",
     href: "cli-and-airlock.html#cli-conventions",
-    title: "CLI Conventions and Control Socket",
-    snippet: "Default ~/.anonmail/daemon.ctl path, --control-file flag, and strict loopback binding rules.",
-    keywords: "cli control-file daemon.ctl loopback conventions"
+    title: "CLI Conventions and Unix Control Socket",
+    snippet: "Owner-only 0o600 unix:// daemon.sock and ~/.anonmail/daemon.ctl control descriptor, safe TTY/0600 passphrases, and Windows --control-bind fallback.",
+    keywords: "cli control-file daemon.ctl daemon.sock unix:// loopback conventions"
   },
   {
     page: "CLI & Airlock",
@@ -234,8 +234,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "CLI & Airlock",
     href: "cli-and-airlock.html#cli-diagnostics-and-tui",
     title: "CLI Reference: airlock-creds, verify-deniability, status, tui",
-    snippet: "Fetch per-session airlock credentials, run offline deniability verification, check partition-neutral status, and operate Ratatui TUI with burn modal.",
-    keywords: "airlock-creds verify-deniability status tui ratatui terminal keybindings"
+    snippet: "Fetch distinct per-session SMTP Token and IMAP Token values, run offline deniability proofs, check partition-neutral status, and use Ratatui TUI.",
+    keywords: "airlock-creds smtp token imap token verify-deniability status tui ratatui terminal keybindings"
   },
   {
     page: "CLI & Airlock",
@@ -373,8 +373,8 @@ window.ANONMAIL_SEARCH_INDEX = [
   {
     page: "Security & Troubleshooting",
     href: "security-and-troubleshooting.html#troubleshoot-loopback-ctl",
-    title: "Loopback Bind Errors and Control File Recovery",
-    snippet: "Resolve NonLoopbackBind rejections and daemon socket connection errors.",
-    keywords: "nonloopbackbind control file daemon offline socket error"
+    title: "Loopback Bind, Airlock Auth, Headless Bridge, and Quarantine Troubleshooting",
+    snippet: "Resolve NonLoopbackBind errors, 535/NO separate SMTP and IMAP tokens, 401 headless-bridge #token= bootstrap, unix:// control sockets, and quarantined intros.",
+    keywords: "nonloopbackbind control file daemon.sock unix:// 535 smtp token imap token 401 #token= quarantined intros socket error"
   }
 ];

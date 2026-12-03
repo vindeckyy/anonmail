@@ -80,7 +80,7 @@
   AnonMail Project\\[-0.15em]
   \small\texttt{https://github.com/vindeckyy/anonmail}%
 }
-\date{\vspace{-0.3em}December 2026 (Protocol Version NMEP/1, Release v0.1.0)}
+\date{\vspace{-0.3em}December 2026 (Protocol Version NMEP/1, Release v0.2.0)}
 
 \begin{document}
 
@@ -117,7 +117,7 @@ Electronic mail separates body confidentiality from transport privacy. Standards
 \end{enumerate}
 
 \paragraph{The NMEP/1 Approach.}
-This paper specifies \textbf{NMEP/1} (Null-Mailbox Epoch Protocol v1) and its reference implementation \textbf{AnonMail} (Release~v0.1.0). Rather than patching headers onto SMTP relays, NMEP/1 replaces persistent mail providers with pairs of non-colluding volatile relays (\emph{Quorum Pairs}) holding dedicated page-aligned, page-locked (\code{mmap} + \code{mlock}) RAM matrices across a configurable sliding window (default $32$ epochs, $4\text{ MiB}$ per epoch, $128\text{ MiB}$ total at $d = 10$), writing zero disk files and storing zero user accounts. Five coordinated mechanisms eliminate the four metadata surfaces above: constant-rate \BLAKE{} VDPF blind writes~\cite{bgi16} with $512$-bit $t_{\text{bit}}$-bound \code{verify\_cs} anti-poisoning proofs~\cite{vdpf22} and Noise-KK two-phase commit-then-reveal sealing; constant-rate batched two-server XOR-PIR reads~\cite{chor95} over dynamically sized frames with N-of-N XOR multi-quorum striping; a hybrid post-quantum (\code{X25519 + ML-KEM-768}~\cite{fips203}) bilateral ratchet using $64$-level forward-secure binary GGM epoch trees, periodic \MLKEM{} rekeying, and designated-verifier \BLAKE{} MACs inside headerless $4096$-byte PURBs~\cite{purb19}; a fixed-size dual-passphrase \code{DeniableVault} ($131{,}072\text{ KiB}$ \code{Argon2id}, equalized dual-open timing, secret permuted shared block pool) behind opt-in authenticated loopback (\code{127.0.0.1}) sanitizing SMTP/IMAP airlocks; and optional self-hosted rotating clearnet URL beacons (\code{/.well-known/nmep/<handle>}) with zero-\code{'unsafe-inline'} strict-CSP constant-rate browser drop endpoints and pinned authenticated HTTP quorum RPC.
+This paper specifies \textbf{NMEP/1} (Null-Mailbox Epoch Protocol v1) and its reference implementation \textbf{AnonMail} (Release~v0.2.0). Rather than patching headers onto SMTP relays, NMEP/1 replaces persistent mail providers with pairs of non-colluding volatile relays (\emph{Quorum Pairs}) holding dedicated page-aligned, page-locked (\code{mmap} + \code{mlock}) RAM matrices across a configurable sliding window (default $32$ epochs, $4\text{ MiB}$ per epoch, $128\text{ MiB}$ total at $d = 10$), writing zero disk files and storing zero user accounts. Five coordinated mechanisms eliminate the four metadata surfaces above: constant-rate \BLAKE{} VDPF blind writes~\cite{bgi16} with $512$-bit $t_{\text{bit}}$-bound \code{verify\_cs} anti-poisoning proofs~\cite{vdpf22} and Noise-KK two-phase commit-then-reveal sealing; constant-rate batched two-server XOR-PIR reads~\cite{chor95} over dynamically sized frames with N-of-N XOR multi-quorum striping; a hybrid post-quantum (\code{X25519 + ML-KEM-768}~\cite{fips203}) bilateral ratchet using $64$-level forward-secure binary GGM epoch trees, periodic \MLKEM{} rekeying, and designated-verifier \BLAKE{} MACs inside headerless $4096$-byte PURBs~\cite{purb19}; a fixed-size dual-passphrase \code{DeniableVault} ($131{,}072\text{ KiB}$ \code{Argon2id}, equalized dual-open timing, secret permuted shared block pool) behind opt-in authenticated loopback (\code{127.0.0.1}) sanitizing SMTP/IMAP airlocks; and optional self-hosted rotating clearnet URL beacons (\code{/.well-known/nmep/<handle>}) with zero-\code{'unsafe-inline'} strict-CSP constant-rate browser drop endpoints and pinned authenticated HTTP quorum RPC.
 
 \paragraph{Paper Roadmap.}
 Section~\ref{sec:background} reviews building blocks and contrasts NMEP/1 against six systems (Table~\ref{tab:comparison}). Section~\ref{sec:arch} defines the architecture (Figure~\ref{fig:arch}), formal threat games, and impossibility boundaries. Sections~\ref{sec:vdpf}\mbox{-}\ref{sec:ratchet} specify VDPF blind writes, two-phase sealing, two-server XOR-PIR, and the post-quantum deniable GGM ratchet (Figure~\ref{fig:purb}). Sections~\ref{sec:vault} and~\ref{sec:clearnet} detail the permuted shared-pool vault, storage forensics, authenticated localhost airlock, and rotating clearnet beacons (Figure~\ref{fig:clearnet}). Sections~\ref{sec:eval} and~\ref{sec:conclusion} evaluate the $6$-crate Rust and Tauri~v2 implementation (Tables~\ref{tab:bench}\mbox{-}\ref{tab:kdf}), quantify exact Noise-NK wire scaling (Figure~\ref{fig:scaling}), and outline open research problems.
@@ -744,7 +744,7 @@ Microbenchmarks that reuse one pre-locked memory slab or test an empty vault can
 
 \subsection{Workspace Architecture}
 
-The AnonMail reference implementation comprises $45{,}193$ lines across six Rust workspace crates (source, examples, and adversarial verification suites) and a cross-platform TypeScript/React frontend:
+The AnonMail reference implementation comprises $46{,}241$ lines across six Rust workspace crates (source, examples, and adversarial verification suites) and a cross-platform TypeScript/React frontend:
 
 \begin{center}
 \footnotesize
@@ -752,12 +752,12 @@ The AnonMail reference implementation comprises $45{,}193$ lines across six Rust
 \toprule
 \textbf{Crate / Package} & \textbf{LoC} & \textbf{Core Responsibilities} \\
 \midrule
-\code{anonmail-crypto} & $5{,}678$ & Page-aligned \code{LockedEpochSlab}, \BLAKE{} BGI16 VDPF with $512$-bit \code{verify\_cs}, dynamic XOR-PIR, $4096$~B PURBs, length-framed chunk commitments, \code{X25519 + ML-KEM-768} GGM ratchets, periodic PQ rekeying, and non-mutating deniability simulator. \\
-\code{anonmail-vault} & $3{,}315$ & Headerless v2 \code{DeniableVault}, $131{,}072\text{ KiB}$ \code{Argon2id}, equalized dual-open, permuted shared pool, A/B roots with full AAD, cover-block re-encryption, per-message \code{msg\_key}, and burn shredding. \\
-\code{anonmail-airlock} & $4{,}652$ & Opt-in authenticated loopback SMTP/IMAP with HTTP smuggling rejection, strict JPEG/PNG allowlists, HTML/trace scrubbing, and inbound re-sanitization. \\
-\code{anonmail-daemon} & $11{,}785$ & Pinned Noise-NK/KK TCP, authenticated TLS 1.3 \code{POST /nmep/v1/quorum}, IPv6 + \code{IsolateSOCKSAuth} \code{SOCKS5}, 2-phase \code{QuorumPeerServer}, rotating \code{ClearnetGatewayServer}, and N-of-N \code{DaemonEngine}. \\
-\code{anonmail-cli} & $4{,}676$ & Unified \code{anonmail} CLI (TTY/\code{0600} file/stdin/env passphrases, \code{intros}, \code{airlock-creds}), Ratatui TUI (burn modal + RAII guard), \code{paper\_bench}, and \code{spec\_consistency\_proof}. \\
-\code{anonmail-desktop} + UI & $15{,}087$ & Tauri~v2 binary (strict CSP without \code{'unsafe-inline'}), \code{DesktopController}, bearer-authenticated \flag{headless-bridge}, and partition-neutral React~19 workspace. \\
+\code{anonmail-crypto} & $5{,}727$ & Page-aligned \code{LockedEpochSlab}, \BLAKE{} BGI16 VDPF with $512$-bit \code{verify\_cs}, dynamic XOR-PIR, $4096$~B PURBs, length-framed chunk commitments, \code{X25519 + ML-KEM-768} GGM ratchets, periodic PQ rekeying, and non-mutating deniability simulator. \\
+\code{anonmail-vault} & $3{,}355$ & Headerless v2 \code{DeniableVault}, $131{,}072\text{ KiB}$ \code{Argon2id}, equalized dual-open, permuted shared pool, A/B roots with full AAD, cover-block re-encryption, per-message \code{msg\_key}, and burn shredding. \\
+\code{anonmail-airlock} & $4{,}709$ & Opt-in authenticated loopback SMTP/IMAP with HTTP smuggling rejection, strict JPEG/PNG allowlists, HTML/trace scrubbing, and inbound re-sanitization. \\
+\code{anonmail-daemon} & $11{,}947$ & Pinned Noise-NK/KK TCP, authenticated TLS 1.3 \code{POST /nmep/v1/quorum}, IPv6 + \code{IsolateSOCKSAuth} \code{SOCKS5}, 2-phase \code{QuorumPeerServer}, rotating \code{ClearnetGatewayServer}, and N-of-N \code{DaemonEngine}. \\
+\code{anonmail-cli} & $5{,}367$ & Unified \code{anonmail} CLI (TTY/\code{0600} file/stdin/env passphrases, \code{intros}, \code{airlock-creds}), Ratatui TUI (burn modal + RAII guard), \code{paper\_bench}, and \code{spec\_consistency\_proof}. \\
+\code{anonmail-desktop} + UI & $15{,}136$ & Tauri~v2 binary (strict CSP without \code{'unsafe-inline'}), \code{DesktopController}, bearer-authenticated \flag{headless-bridge}, and partition-neutral React~19 workspace. \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -968,7 +968,7 @@ Table~\ref{tab:kdf} enumerates all $45$ production \code{blake3::Hasher::new\_de
 \label{sec:conclusion}
 % ============================================================================
 
-NMEP/1 removes persistent server directories, disk-backed queues, bursty timing signatures, and non-repudiable sender keys from electronic mail. Four open problems define the frontier beyond Release~v0.1.0:
+NMEP/1 removes persistent server directories, disk-backed queues, bursty timing signatures, and non-repudiable sender keys from electronic mail. Four open problems define the frontier beyond Release~v0.2.0:
 
 \paragraph{1. Blind Rate-Limiting Tokens Against Write Saturation.}
 Because \code{verify\_cs} verifies single-slot support without sender authentication, high-rate flooding of valid random noise ($k \gg M$) can saturate epochs via birthday collisions. Anonymous per-epoch tokens via blind RSA signatures or Verifiable Oblivious Pseudorandom Functions (VOPRF) per Quorum Pair would bound per-client writes without creating persistent server accounts or cross-epoch linkability.

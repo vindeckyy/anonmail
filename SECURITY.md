@@ -4,6 +4,13 @@
 
 Report security vulnerabilities privately through [GitHub Security Advisories](https://github.com/vindeckyy/anonmail/security/advisories/new) instead of opening a public issue. Include reproduction details, affected crate names, and patch suggestions where possible.
 
+## Supported Versions
+
+| Release Line | Security Support | Notes |
+|---|---|---|
+| `0.2.x` | Supported | Current reference release line with full `NMEP/1` cryptographic, vault, airlock, and desktop hardening |
+| `< 0.2.0` | Unsupported | Upgrade to `v0.2.0` or later |
+
 ## Cryptographic Primitives
 
 `AnonMail` (`NMEP/1`) relies on standard, peer-reviewed building blocks without custom block ciphers:
@@ -19,7 +26,7 @@ Report security vulnerabilities privately through [GitHub Security Advisories](h
 | Peer and HTTP wire transport | Pinned static-key Noise-NK (client-to-quorum) and mutually authenticated Noise-KK (isolated seal listener) with direction/sequence/length AAD, TLS 1.3-only `rustls`, pinned authenticated `POST /nmep/v1/quorum` with replay cache, and IPv6 + `IsolateSOCKSAuth` `SOCKS5` | [wire.rs](crates/anonmail-daemon/src/wire.rs), [clearnet.rs](crates/anonmail-daemon/src/clearnet.rs) |
 | Localhost airlock and web drop | Opt-in authenticated loopback SMTP/IMAP with HTTP cross-protocol rejection, strict JPEG/PNG allowlists and inbound re-sanitization, strict-CSP zero-`'unsafe-inline'` Web Drop with CSRF and rate limits, and `0o600` control sockets/passphrase files | [anonmail-airlock](crates/anonmail-airlock/src/lib.rs), [clearnet.rs](crates/anonmail-daemon/src/clearnet.rs) |
 
-This codebase has undergone an internal adversarial cryptographic review and remediation pass (tracked in [CRYPTOGRAPHIC_AUDIT_REPORT.md](CRYPTOGRAPHIC_AUDIT_REPORT.md)), but has not yet completed an independent external third-party audit. Review [SPEC.md](SPEC.md) before relying on it in high-risk environments.
+This codebase has undergone an internal adversarial cryptographic review and remediation pass (verified by automated regression suites in [crates/anonmail-crypto/tests/audit_remediation_proofs.rs](crates/anonmail-crypto/tests/audit_remediation_proofs.rs), [crates/anonmail-vault/tests/audit_remediation_proofs.rs](crates/anonmail-vault/tests/audit_remediation_proofs.rs), [crates/anonmail-airlock/tests/audit_remediation_proofs.rs](crates/anonmail-airlock/tests/audit_remediation_proofs.rs), [crates/anonmail-daemon/tests/remediation_wire_quorum.rs](crates/anonmail-daemon/tests/remediation_wire_quorum.rs), [crates/anonmail-cli/tests/spec_consistency_proof.rs](crates/anonmail-cli/tests/spec_consistency_proof.rs), and [desktop/src/test/audit_remediation.test.tsx](desktop/src/test/audit_remediation.test.tsx)), but has not yet completed an independent external third-party audit. Review [SPEC.md](SPEC.md) before relying on it in high-risk environments.
 
 ## Explicit Threat Boundaries
 

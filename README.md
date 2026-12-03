@@ -275,7 +275,7 @@ Passphrases are never accepted as raw command-line arguments (preventing leakage
   --imap 127.0.0.1:1143 \
   --control-file ~/.anonmail/alice.ctl
 
-# Retrieve generated loopback SMTP/IMAP session credentials when --smtp/--imap are enabled
+# Retrieve distinct per-session loopback SMTP Token and IMAP Token (username: anonmail)
 ./target/release/anonmail airlock-creds --control-file ~/.anonmail/alice.ctl
 ```
 
@@ -356,7 +356,7 @@ anonmail daemon \
 | `anonmail intros` | List quarantined unsolicited clearnet introductions awaiting review |
 | `anonmail approve-intro <id>` | Approve a quarantined clearnet introduction and promote it to an active contact |
 | `anonmail reject-intro <id>` | Reject and discard a quarantined clearnet introduction |
-| `anonmail airlock-creds` | Display generated loopback SMTP and IMAP session credentials when airlocks are enabled |
+| `anonmail airlock-creds` | Display distinct generated loopback `SMTP Token` and `IMAP Token` session credentials (username `anonmail`) when airlocks are enabled |
 | `anonmail send` | Queue a plaintext or attachment-carrying email (strict JPEG/PNG metadata scrubbing) |
 | `anonmail inbox` | List decrypted messages stored in the unlocked vault |
 | `anonmail read <id_hex>` | Read a message and shred blocks with CSPRNG bytes if marked `burn_after_read` (pass `--no-burn` to defer) |
@@ -414,7 +414,13 @@ cargo build -p anonmail-desktop
   --dist-dir desktop/dist
 ```
 
-The `--headless-bridge` listener validates the bind address through `anonmail_airlock::ensure_loopback`, serves compiled frontend assets with strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; ...; frame-ancestors 'none'`), and requires `Authorization: Bearer <token>` on every `POST /api/rpc` request (writing the per-launch token to a `0600` file when `--bridge-token-file` is passed).
+The `--headless-bridge` listener validates the bind address through `anonmail_airlock::ensure_loopback`, serves compiled frontend assets with strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; ...; frame-ancestors 'none'`), and requires `Authorization: Bearer <token>` on every `POST /api/rpc` request (writing the per-launch token to a `0600` file when `--bridge-token-file` is passed). To open the authenticated UI in a local browser, pass the token once in the URL fragment:
+
+```bash
+open "http://127.0.0.1:4173/#token=$(cat ~/.anonmail/bridge.token)"
+```
+
+The React frontend captures `#token=...` into `sessionStorage`, removes the fragment from the browser address bar immediately via `history.replaceState`, and attaches `Authorization: Bearer <token>` to all `POST /api/rpc` calls.
 
 ### Cross-Platform Tauri Bundling Notes
 
@@ -449,6 +455,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --nocapture
 npm --prefix desktop test
+npm --prefix desktop run build
 ```
 
 Core protocol, vault, daemon, CLI, and desktop suites cover the following integration and unit test targets:

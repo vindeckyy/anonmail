@@ -191,7 +191,7 @@ Select-String -Path .\SHA256SUMS.txt -Pattern "AnonMail"</code></pre>
                 <span class="lens-tag">[Under the Hood]</span>
               </div>
               <div class="lens-body">
-                <p>Build <code>desktop/dist</code> before invoking Cargo because <code>desktop/vite.config.ts</code> sets <code>emptyOutDir: false</code> so Vite does not wipe embedded assets while Cargo builds <code>anonmail-desktop</code>. Production builds ship a strict Tauri CSP (<code>default-src 'self'; script-src 'self'; style-src 'self'</code> with zero <code>'unsafe-inline'</code> and zero wildcard loopback allowances). You can also inspect the desktop frontend in a local browser via authenticated <code>--headless-bridge</code>, which enforces <code>anonmail_airlock::ensure_loopback</code>, writes a random <code>0o600</code> bearer token to <code>--bridge-token-file</code>, checks <code>Origin</code> and <code>Authorization: Bearer</code> on every <code>POST /api/rpc</code>, and forwards calls to <code>DesktopController</code>.</p>
+                <p>Build <code>desktop/dist</code> before invoking Cargo because <code>desktop/vite.config.ts</code> sets <code>emptyOutDir: false</code> so Vite does not wipe embedded assets while Cargo builds <code>anonmail-desktop</code>. Production builds ship a strict Tauri CSP (<code>default-src 'none'; script-src 'self'; style-src 'self'; ...</code> with zero <code>'unsafe-inline'</code> and zero wildcard loopback allowances). You can also inspect the desktop frontend in a local browser via authenticated <code>--headless-bridge</code>, which enforces <code>anonmail_airlock::ensure_loopback</code>, writes a random <code>0o600</code> bearer token to <code>--bridge-token-file</code>, checks <code>Host</code>, <code>Origin</code>, <code>Sec-Fetch-Site</code>, and <code>Authorization: Bearer</code> on every <code>POST /api/rpc</code>, and forwards calls to <code>DesktopController</code>. Open <code>http://127.0.0.1:4173/#token=&lt;BEARER_TOKEN&gt;</code> once so the frontend stores the token in <code>sessionStorage</code> and immediately scrubs <code>#token=...</code> from the URL bar via <code>history.replaceState</code>.</p>
               </div>
             </div>
           </div>
@@ -215,7 +215,11 @@ cargo build -p anonmail-desktop
 ./target/debug/anonmail-desktop \
   --headless-bridge 127.0.0.1:4173 \
   --dist-dir desktop/dist \
-  --bridge-token-file ~/.anonmail/bridge.token</code></pre>
+  --bridge-token-file ~/.anonmail/bridge.token
+
+# Open in a local browser passing the bearer token once in the URL fragment
+# (captured to sessionStorage and immediately removed from the address bar)
+open "http://127.0.0.1:4173/#token=$(cat ~/.anonmail/bridge.token)"</code></pre>
           </div>
         </section>
 
@@ -224,14 +228,14 @@ cargo build -p anonmail-desktop
           <p>When you first open AnonMail, the onboarding gate lets you create a new fixed-size vault or unlock an existing vault file on disk.</p>
           <ol>
             <li>Choose a vault file location such as <code>/home/alice/.anonmail/primary.vault</code> (default size <code>8 MiB + 64 B</code>, created with <code>0o600</code> owner-only permissions).</li>
-            <li>Enter a primary passphrase and an optional secondary passphrase for dual-partition storage. AnonMail rejects identical passphrases and always derives keys using full production <code>Argon2id</code> (<code>131072 KiB</code> = <code>128 MiB</code>, <code>t = 3</code>, <code>p = 4</code>; weak test KDF modes are excluded from non-test builds).</li>
+            <li>Enter both a <strong>Primary vault passphrase</strong> and a distinct <strong>Secondary vault passphrase</strong> to initialize both encrypted volumes inside the fixed-size file. AnonMail rejects identical passphrases and always derives keys using full production <code>Argon2id</code> (<code>131072 KiB</code> = <code>128 MiB</code>, <code>t = 3</code>, <code>p = 4</code>; weak test KDF modes are excluded from non-test builds). If you only need a single partition, create the file with CLI <code>anonmail init --single-partition</code> and open it directly under <strong>Unlock Existing Vault</strong>.</li>
             <li>Unlocking runs both key derivations unconditionally so Outer and Inner unlock latency stay indistinguishable (<code>~330 ms</code> on Apple M4).</li>
             <li>Once unlocked, the workspace deliberately displays a partition-neutral <strong>Unlocked Vault</strong> status indicator and a plain <strong>Lock Vault</strong> button (never revealing whether a second partition exists or which partition is open).</li>
           </ol>
 
           <figure class="shot-figure">
-            <img src="assets/screenshots/01-vault-onboarding.png" alt="AnonMail dual-partition vault onboarding gate in Obsidian dark theme with vault file path set to /home/alice/.anonmail/primary.vault" width="1440" height="900" loading="lazy">
-            <figcaption>Vault onboarding screen showing Create New Deniable Vault (outer decoy and inner real passphrases) alongside Unlock Existing Vault.</figcaption>
+            <img src="assets/screenshots/01-vault-onboarding.png" alt="AnonMail Create New Vault onboarding gate in Obsidian dark theme with primary and secondary vault passphrase fields and vault path /home/alice/.anonmail/primary.vault" width="1440" height="900" loading="lazy">
+            <figcaption>Vault onboarding screen showing Create New Vault (primary and secondary passphrases under production 128 MiB Argon2id) alongside Unlock Existing Vault.</figcaption>
           </figure>
         </section>
 
@@ -269,7 +273,7 @@ cargo build -p anonmail-desktop
 
         <section id="burn-on-read-gate" class="doc-section">
           <h2>Step 4: Reading Messages and the Burn-on-Read Gate</h2>
-          <p>Normal messages open immediately in the right reading pane with reply, forward, archive, trash, and manual shred buttons. Received JPEG and PNG attachments are re-sanitized on inbound open and use explicit <strong>click-to-preview</strong> controls rather than auto-decoding untrusted media immediately on message selection.</p>
+          <p>Normal messages open immediately in the right reading pane with reply, forward, archive, trash, and manual shred buttons. Received attachments are re-sanitized on inbound open, tagged with explicit <code>sanitized</code> or <code>unscrubbed</code> status badges, and gated behind an explicit <strong>Preview image</strong> click-to-preview toggle strictly for sanitized PNG/JPEG bytes verified by magic headers (active formats such as <code>.svg</code> or <code>.html</code> never render inline). Clicking <strong>Download</strong> always forces <code>application/octet-stream</code> so the browser or OS does not execute downloaded blobs.</p>
           <p>When a sender enables the <code>burn_after_read</code> flag (PURB flag bit <code>0x01</code>), preview snippets are suppressed in the message list and selecting that message stops at an explicit privacy gate rather than exposing the body automatically. Click <strong>Decrypt and Shred Vault Blocks</strong> when you are in a private location and ready to view the contents once. AnonMail renders the plaintext in memory and overwrites every assigned <code>4096 B</code> vault block on disk with fresh OS CSPRNG bytes followed by <code>sync_all()</code>.</p>
         </section>
 
@@ -296,7 +300,7 @@ cargo build -p anonmail-desktop
             <li>The <strong>Epoch Heartbeat</strong> panel polls live local RPC values (<code>epoch_now</code>, <code>last_sealed_epoch</code>, <code>real_ticks</code>, <code>chaff_ticks</code>, and <code>queued_outbound_chunks</code>) at the default <code>30,000 ms</code> epoch cadence so you can watch steady chaff ticks moving even when idle.</li>
             <li>When Peer 0 and Peer 1 are collocated on the same host (such as the embedded local quorum), AnonMail displays a persistent, non-dismissible collocated-quorum warning reminding you to configure separate remote pinned quorum peers for subpoena separation.</li>
             <li>Click <strong>Send Loopback NMEP/1 Test Drop</strong> to run a real end-to-end VDPF blind write, 2-phase <code>verify_cs</code> seal, and 2-server XOR-PIR delivery locally and confirm your inbox receives it cleanly.</li>
-            <li>Inspect active pinned Quorum Pairs, Clearnet Gateway configuration, and the opt-in authenticated <code>127.0.0.1</code> SMTP and IMAP airlock ports for external mail clients.</li>
+            <li>Inspect active pinned Quorum Pairs, Clearnet Gateway configuration, and the opt-in authenticated <code>127.0.0.1</code> SMTP and IMAP airlock ports for external mail clients. When SMTP or IMAP loopback binds are enabled, the <strong>Localhost 127.0.0.1 SMTP / IMAP Airlock Guide</strong> card displays the live <code>SMTP session auth token</code> and <code>IMAP session auth token</code> directly below each endpoint.</li>
           </ul>
 
           <figure class="shot-figure">
@@ -308,7 +312,7 @@ cargo build -p anonmail-desktop
         <section id="deniability-proof-ui" class="doc-section">
           <h2>Step 7: Run the Local Authorship Deniability Proof</h2>
           <p>Open <strong>Settings &amp; Security</strong> and click <strong>Run Authorship Deniability Proof</strong>. The local Rust engine creates an ephemeral bilateral <code>X25519 + ML-KEM-768</code> session, seals one genuine sender PURB, then runs <code>forge_incoming_purb_as_recipient</code> to construct a second arbitrary message using only the recipient's keys.</p>
-          <p>A green <strong>PASS</strong> verdict confirms that both ciphertexts pass <code>XChaCha20-Poly1305</code> decryption and symmetric <code>dv_mac</code> verification identically, demonstrating concretely why received NMEP/1 mail cannot prove authorship to a third party.</p>
+          <p>A green <strong>PASS</strong> verdict confirms that both ciphertexts pass <code>XChaCha20-Poly1305</code> decryption and symmetric <code>dv_mac</code> verification identically, demonstrating concretely why received NMEP/1 mail cannot prove authorship to a third party. Directly below, the <strong>Vault State</strong> card displays the vault path, partition-neutral <strong>Unlocked Vault</strong> status, your post-quantum fingerprint, and the <strong>Lock Vault</strong> action alongside Appearance and Workspace selectors.</p>
 
           <figure class="shot-figure">
             <img src="assets/screenshots/06-deniability-proof.png" alt="AnonMail Settings and Security view showing a green PASS verdict after running the local Authorship Deniability Proof" width="1440" height="900" loading="lazy">
