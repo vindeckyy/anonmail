@@ -10,3 +10,4 @@ desktop/node_modules/
 desktop/dist/
 crates/anonmail-desktop/target/
 crates/anonmail-desktop/gen/
+/CRYPTOGRAPHIC_AUDIT_REPORT.md

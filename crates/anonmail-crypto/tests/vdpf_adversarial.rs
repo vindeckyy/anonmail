@@ -35,7 +35,7 @@ fn vdpf_point_write_and_zero_vector_chaff_exactness() {
         assert_eq!(pi0, pi1, "valid write must satisfy pi_0 == pi_1");
         assert_eq!(cw0, cw1, "valid write must satisfy cw_0 == cw_1");
 
-        s0.xor_in_slab(s1.slots());
+        s0.xor_in_slab(s1.slots()).unwrap();
         for (idx, slot) in s0.slots().iter().enumerate() {
             if idx == target_slot {
                 assert_eq!(slot, &payload);
@@ -53,7 +53,7 @@ fn vdpf_point_write_and_zero_vector_chaff_exactness() {
     assert_eq!(cpi0, cpi1);
     assert_eq!(ccw0, ccw1);
 
-    cs0.xor_in_slab(cs1.slots());
+    cs0.xor_in_slab(cs1.slots()).unwrap();
     for slot in cs0.slots() {
         assert_eq!(slot, &[0u8; PURB_LEN]);
     }

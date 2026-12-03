@@ -1,24 +1,29 @@
 use anonmail_crypto::{
     locked_mem::LockedEpochSlab,
-    pir::{eval_pir_batch, recombine_pir, PirQueryPair},
-    pq_ratchet::{BilateralRatchet, PendingContactInvite, MAX_SKIP_EPOCHS},
-    purb::{
-        open_purb_chunk, seal_purb_chunk, PURB_CHUNK_CAPACITY, PURB_HEADER_LEN, PURB_NONCE_LEN,
-        PURB_PLAINTEXT_LEN, PURB_TAG_LEN,
+    pir::{eval_pir_batch, pir_req_frame_bytes, recombine_pir, PirQueryPair},
+    pq_ratchet::{
+        BilateralRatchet, PendingContactInvite, INTRO_BUCKET_SIZE, MAX_SKIP_EPOCHS,
+        PQ_REKEY_EPOCH_INTERVAL,
     },
-    vdpf::VdpfKey,
+    purb::{
+        compute_message_merkle_root, open_purb_chunk, seal_purb_chunk, PURB_CHUNK_CAPACITY,
+        PURB_HEADER_LEN, PURB_NONCE_LEN, PURB_PLAINTEXT_LEN, PURB_TAG_LEN,
+    },
+    vdpf::{VdpfKey, VDPF_VERIFY_CS_LEN},
     DEFAULT_NUM_SLOTS, PURB_LEN,
 };
 use anonmail_daemon::{
-    quorum_server::{QuorumWireMessage, FIXED_PIR_BATCH_SIZE},
+    clearnet::split_purb_xor_shares,
+    engine::{DEFAULT_EPOCH_MS, DEFAULT_PIR_BATCHES_PER_EPOCH},
+    quorum_server::{QuorumPeerServer, QuorumWireMessage, FIXED_PIR_BATCH_SIZE},
     wire::{
-        CLIENT_PIR_REQ_FRAME, CLIENT_PIR_RESP_FRAME, CLIENT_WRITE_REQ_FRAME,
+        NoiseStream, CLIENT_PIR_REQ_FRAME, CLIENT_PIR_RESP_FRAME, CLIENT_WRITE_REQ_FRAME,
         CLIENT_WRITE_RESP_FRAME,
     },
 };
 use anonmail_vault::{
-    ActivePartition, DeniableVault, KdfPreset, DEFAULT_BLOCKS_PER_PARTITION, VAULT_BLOCK_SIZE,
-    VAULT_SALT_LEN,
+    ActivePartition, DeniableVault, KdfPreset, MessageDirection, NewVaultMessage, VaultMessageBody,
+    DEFAULT_BLOCKS_PER_PARTITION, VAULT_BLOCK_SIZE, VAULT_SALT_LEN,
 };
 use serde::ser::{
     self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
@@ -28,9 +33,11 @@ use serde::Serialize;
 use std::{
     fmt,
     hint::black_box,
+    net::SocketAddr,
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::net::TcpListener;
 
 #[derive(Debug)]
 struct CounterError(String);
@@ -438,7 +445,7 @@ fn fmt_dur(d: Duration) -> String {
 
 fn print_stats(label: &str, s: &LatencyStats) {
     println!(
-        "  {label:<44} N={:<4} median={:<22} p95={:<22} min={:<20} mean={}",
+        "  {label:<52} N={:<4} median={:<22} p95={:<22} min={:<20} mean={}",
         s.iters,
         fmt_dur(s.median),
         fmt_dur(s.p95),
@@ -510,11 +517,14 @@ impl Drop for TempFileGuard {
 }
 
 fn bench_vdpf() {
-    println!("\n[1] VDPF Blind Writes (BGI16 + Zero-Leakage Proof)");
+    println!(
+        "\n[1] VDPF Blind Writes (BGI16 + {}-bit verify_cs Zero-Leakage Proof)",
+        VDPF_VERIFY_CS_LEN * 8
+    );
     let mut payload = [0u8; PURB_LEN];
     fill_deterministic(&mut payload, 0xA11C_E001);
 
-    for &domain_bits in &[10u8, 12u8, 14u8] {
+    for &domain_bits in &[8u8, 10u8, 12u8, 14u8] {
         let num_slots = 1usize << domain_bits;
         let alpha = num_slots / 3;
 
@@ -534,8 +544,12 @@ fn bench_vdpf() {
 
         let mut slab0 = LockedEpochSlab::new(num_slots);
         let mut slab1 = LockedEpochSlab::new(num_slots);
-        let (pi0, cw0) = k0.eval_and_prove(slab0.slots_mut()).expect("eval k0");
-        let (pi1, cw1) = k1.eval_and_prove(slab1.slots_mut()).expect("eval k1");
+        let (pi0, cw0) = k0
+            .eval_and_prove_for_peer(0, slab0.slots_mut())
+            .expect("eval k0");
+        let (pi1, cw1) = k1
+            .eval_and_prove_for_peer(1, slab1.slots_mut())
+            .expect("eval k1");
         assert_eq!(pi0, pi1);
         assert_eq!(cw0, cw1);
 
@@ -547,20 +561,33 @@ fn bench_vdpf() {
         });
 
         let (eval_warmup, eval_iters) = match domain_bits {
+            8 => (10, 100),
             10 => (5, 50),
-            12 => (3, 30),
-            14 => (2, 12),
+            12 => (3, 25),
+            14 => (2, 10),
             _ => unreachable!(),
         };
-        let eval_stats = measure(eval_warmup, eval_iters, || {
-            k0.eval_and_prove(slab0.slots_mut())
-                .expect("eval_and_prove")
+        let eval_reused_stats = measure(eval_warmup, eval_iters, || {
+            k0.eval_and_prove_for_peer(0, slab0.slots_mut())
+                .expect("eval_and_prove_for_peer")
+        });
+
+        // End-to-end server path: allocate fresh page-aligned mlocked slab, evaluate, zeroize, munlock, munmap.
+        let eval_fresh_stats = measure(eval_warmup.min(3), eval_iters.min(30), || {
+            let mut fresh_slab = LockedEpochSlab::new(num_slots);
+            let proof = k0
+                .eval_and_prove_for_peer(0, fresh_slab.slots_mut())
+                .expect("eval_and_prove_for_peer fresh");
+            drop(fresh_slab);
+            proof
         });
 
         let slab_mib = ((num_slots * PURB_LEN) as f64) / (1024.0 * 1024.0);
         println!(
-            "  d={domain_bits} (M={num_slots} slots, slab={slab_mib:.1} MiB, mlocked={}): k0_postcard={k0_bytes} B, chaff_k0_postcard={c0_bytes} B, SubmitWrite_postcard={submit_wire_bytes} B (frame={CLIENT_WRITE_REQ_FRAME} B)",
-            slab0.is_mlocked()
+            "  d={domain_bits} (M={num_slots} slots, slab={slab_mib:.2} MiB, page_aligned={}, mlocked={}, dump_excl={}): k0_postcard={k0_bytes} B, chaff_k0_postcard={c0_bytes} B, SubmitWrite_postcard={submit_wire_bytes} B (frame={CLIENT_WRITE_REQ_FRAME} B)",
+            slab0.is_page_aligned(),
+            slab0.is_mlocked(),
+            slab0.is_core_dump_excluded()
         );
         print_stats(
             &format!("VdpfKey::generate_write(d={domain_bits})"),
@@ -571,26 +598,32 @@ fn bench_vdpf() {
             &gen_chaff_stats,
         );
         print_stats(
-            &format!("VdpfKey::eval_and_prove(d={domain_bits})"),
-            &eval_stats,
+            &format!("eval_and_prove_for_peer(d={domain_bits}, reused slab)"),
+            &eval_reused_stats,
+        );
+        print_stats(
+            &format!("eval_and_prove_for_peer(d={domain_bits}, fresh mlock slab)"),
+            &eval_fresh_stats,
         );
     }
 }
 
 fn bench_pir() {
     println!(
-        "\n[2] 2-Server XOR-PIR (Batch Size = {FIXED_PIR_BATCH_SIZE}, Slot Size = {PURB_LEN} B)"
+        "\n[2] 2-Server XOR-PIR (Batch Size = {FIXED_PIR_BATCH_SIZE}, Slot Size = {PURB_LEN} B, Dynamic Framing)"
     );
 
-    for &domain_bits in &[10u8, 12u8] {
+    for &domain_bits in &[8u8, 10u8, 11u8, 12u8, 14u8] {
         let num_slots = 1usize << domain_bits;
         let target_slot = (num_slots * 7) / 11;
+        let mask_bytes = PirQueryPair::mask_byte_len(num_slots);
+        let req_frame = pir_req_frame_bytes(domain_bits).expect("pir_req_frame_bytes");
+
         let mut slab = LockedEpochSlab::new(num_slots);
         for (idx, slot) in slab.slots_mut().iter_mut().enumerate() {
             fill_deterministic(slot, (idx as u64).wrapping_add(1));
         }
 
-        let mask_bytes = PirQueryPair::mask_byte_len(num_slots);
         let gen_stats = measure(20, 200, || {
             PirQueryPair::generate(target_slot, num_slots).expect("pir gen")
         });
@@ -604,12 +637,23 @@ fn bench_pir() {
             masks1.push(q1);
         }
 
+        let pir_req_msg = QuorumWireMessage::QueryPirBatch {
+            epoch: 59_000_000,
+            masks: masks0.clone(),
+        };
+        let pir_req_postcard = PostcardLenCounter::measure(&pir_req_msg).expect("measure pir req");
+        assert!(4 + pir_req_postcard <= req_frame);
+
         let r0 = eval_pir_batch(slab.slots(), &masks0).expect("r0 batch");
         let r1 = eval_pir_batch(slab.slots(), &masks1).expect("r1 batch");
         assert_eq!(recombine_pir(&r0[0], &r1[0]), slab.slots()[target_slot]);
 
-        let batch_iters = if num_slots <= 1024 { 100 } else { 60 };
-        let batch_warmup = if num_slots <= 1024 { 10 } else { 5 };
+        let (batch_warmup, batch_iters) = match domain_bits {
+            8 | 10 => (10, 100),
+            11 | 12 => (5, 50),
+            14 => (3, 20),
+            _ => unreachable!(),
+        };
         let eval_batch_stats = measure(batch_warmup, batch_iters, || {
             eval_pir_batch(slab.slots(), &masks0).expect("eval_pir_batch")
         });
@@ -618,24 +662,26 @@ fn bench_pir() {
 
         let slab_mib = ((num_slots * PURB_LEN) as f64) / (1024.0 * 1024.0);
         println!(
-            "  d={domain_bits} (M={num_slots} slots, slab={slab_mib:.1} MiB): single_mask={mask_bytes} B, batch4_masks={} B, batch4_resp={} B",
+            "  d={domain_bits} (M={num_slots} slots, slab={slab_mib:.2} MiB): single_mask={mask_bytes} B, batch4_masks={} B, QueryPirBatch_postcard={pir_req_postcard} B, pir_req_frame={req_frame} B, batch4_resp={} B",
             mask_bytes * FIXED_PIR_BATCH_SIZE,
             PURB_LEN * FIXED_PIR_BATCH_SIZE
         );
         print_stats(
-            &format!("PirQueryPair::generate(M={num_slots})"),
+            &format!("PirQueryPair::generate(d={domain_bits}, M={num_slots})"),
             &gen_stats,
         );
         print_stats(
-            &format!("eval_pir_batch(batch=4, M={num_slots})"),
+            &format!("eval_pir_batch(batch=4, d={domain_bits}, M={num_slots})"),
             &eval_batch_stats,
         );
-        print_stats(&format!("recombine_pir(M={num_slots})"), &recombine_stats);
+        if domain_bits == 10 {
+            print_stats("recombine_pir(4096 B slot)", &recombine_stats);
+        }
     }
 }
 
 fn bench_pq_ratchet() {
-    println!("\n[3] Hybrid Post-Quantum Rendezvous & Ratchet (X25519 + ML-KEM-768)");
+    println!("\n[3] Hybrid Post-Quantum Rendezvous, GGM Tree & Ratchet (X25519 + ML-KEM-768)");
     let hints_empty: Vec<String> = Vec::new();
     let hints_local = vec!["127.0.0.1:7100".to_string()];
 
@@ -659,25 +705,29 @@ fn bench_pq_ratchet() {
     );
     let pending_bytes = PostcardLenCounter::measure(&sample_pending).expect("pending len");
 
-    let gen_stats = measure(20, 200, || {
-        PendingContactInvite::generate(hints_local.clone()).expect("invite gen")
+    // Measure both 0-hint and 1-hint invite generation separately so size and latency rows pair consistently.
+    let gen_empty_stats = measure(20, 200, || {
+        PendingContactInvite::generate(hints_empty.clone()).expect("invite gen empty")
+    });
+    let gen_local_stats = measure(20, 200, || {
+        PendingContactInvite::generate(hints_local.clone()).expect("invite gen local")
     });
 
     let intro_epoch = 100u64;
     let accept_stats = measure(20, 200, || {
-        BilateralRatchet::accept_invite(&sample_uri, intro_epoch, DEFAULT_NUM_SLOTS)
+        BilateralRatchet::accept_invite(&sample_uri_empty, intro_epoch, DEFAULT_NUM_SLOTS)
             .expect("accept_invite")
     });
 
     let accepted_sample =
-        BilateralRatchet::accept_invite(&sample_uri, intro_epoch, DEFAULT_NUM_SLOTS)
+        BilateralRatchet::accept_invite(&sample_uri_empty, intro_epoch, DEFAULT_NUM_SLOTS)
             .expect("accept sample");
     let ratchet_bytes = PostcardLenCounter::measure(&accepted_sample.ratchet).expect("ratchet len");
 
     let total_decaps = 220usize;
     let mut decaps_inputs = Vec::with_capacity(total_decaps);
     for _ in 0..total_decaps {
-        let (p, u) = PendingContactInvite::generate(hints_local.clone()).expect("invite pair");
+        let (p, u) = PendingContactInvite::generate(hints_empty.clone()).expect("invite pair");
         let a = BilateralRatchet::accept_invite(&u, intro_epoch, DEFAULT_NUM_SLOTS)
             .expect("accept pair");
         decaps_inputs.push((p, a.intro_purb));
@@ -690,7 +740,7 @@ fn bench_pq_ratchet() {
             .expect("complete_from_intro_purb")
     });
 
-    let mut alice = sample_pending
+    let mut alice = sample_pending_empty
         .complete_from_intro_purb(&accepted_sample.intro_purb, intro_epoch, DEFAULT_NUM_SLOTS)
         .expect("alice ratchet");
     let mut send_epoch = intro_epoch + 1;
@@ -702,7 +752,20 @@ fn bench_pq_ratchet() {
         mat
     });
 
-    let mut bob_peek = accepted_sample.ratchet.clone();
+    // Verify O(log delta) forward-secure GGM tree jump across a 100,000-epoch idle gap.
+    let mut alice_jump = sample_pending_empty
+        .complete_from_intro_purb(&accepted_sample.intro_purb, intro_epoch, DEFAULT_NUM_SLOTS)
+        .expect("alice jump ratchet");
+    let mut jump_epoch = intro_epoch + 100_000;
+    let ggm_jump_stats = measure(5, 100, || {
+        let mat = alice_jump
+            .derive_send_for_epoch(jump_epoch, DEFAULT_NUM_SLOTS)
+            .expect("ggm jump derive_send_for_epoch");
+        jump_epoch += 100_000;
+        mat
+    });
+
+    let bob_peek = accepted_sample.ratchet.clone();
     let mut peek_epoch = intro_epoch + 1;
     let recv_peek_stats = measure(50, 500, || {
         let mats = bob_peek
@@ -712,7 +775,24 @@ fn bench_pq_ratchet() {
         mats
     });
 
-    let mut bob_forge = accepted_sample.ratchet;
+    // Periodic ML-KEM-768 post-quantum PCS rekeying handshake roundtrip.
+    let mut pq_a = sample_pending_empty
+        .complete_from_intro_purb(&accepted_sample.intro_purb, intro_epoch, DEFAULT_NUM_SLOTS)
+        .expect("pq a");
+    let mut pq_b = accepted_sample.ratchet.clone();
+    let mut pq_ep = intro_epoch + PQ_REKEY_EPOCH_INTERVAL;
+    let pq_rekey_stats = measure(10, 100, || {
+        let offer = pq_a.initiate_pq_rekey().expect("initiate_pq_rekey");
+        let (accept, commit) = pq_b.respond_pq_rekey(&offer).expect("respond_pq_rekey");
+        pq_b.commit_pq_rekey(commit, pq_ep)
+            .expect("commit_pq_rekey");
+        pq_a.complete_pq_rekey(&accept, pq_ep)
+            .expect("complete_pq_rekey");
+        pq_ep += PQ_REKEY_EPOCH_INTERVAL;
+        pq_a.pq_generation
+    });
+
+    let bob_forge = accepted_sample.ratchet;
     let mut forge_epoch = intro_epoch + 1;
     let msg_id = [0x24u8; 16];
     let merkle_root = [0x99u8; 32];
@@ -729,6 +809,8 @@ fn bench_pq_ratchet() {
                 0,
                 merkle_root,
                 &forge_payload,
+                None,
+                false,
             )
             .expect("forge_incoming_purb_as_recipient");
         forge_epoch += 1;
@@ -736,9 +818,9 @@ fn bench_pq_ratchet() {
     });
 
     println!(
-        "  sizes: ml_kem_ek={} B, ml_kem_dk={} B, InviteBundle(0 hints)={} B (URI={} chars), InviteBundle(1 hint)={} B (URI={} chars), PendingContactInvite={} B, BilateralRatchet={} B, intro_purb={PURB_LEN} B, MAX_SKIP_EPOCHS={MAX_SKIP_EPOCHS}",
+        "  sizes: ml_kem_ek={} B, ml_kem_dk={} B, InviteBundle(0 hints)={} B (URI={} chars), InviteBundle(1 hint)={} B (URI={} chars), PendingContactInvite={} B, BilateralRatchet={} B, intro_purb={PURB_LEN} B, INTRO_BUCKET_SIZE={INTRO_BUCKET_SIZE}, MAX_SKIP_EPOCHS={MAX_SKIP_EPOCHS}, PQ_REKEY_EPOCH_INTERVAL={PQ_REKEY_EPOCH_INTERVAL}",
         bundle_local.ml_kem_ek.len(),
-        sample_pending_empty.ml_kem_dk.len(),
+        sample_pending_empty.ml_kem_dk_len(),
         bundle_empty_bytes,
         sample_uri_empty.len(),
         bundle_local_bytes,
@@ -746,21 +828,42 @@ fn bench_pq_ratchet() {
         pending_bytes,
         ratchet_bytes
     );
-    print_stats("PendingContactInvite::generate", &gen_stats);
     print_stats(
-        "BilateralRatchet::accept_invite (encaps+PURB)",
+        "PendingContactInvite::generate (0 hints, 1252 B)",
+        &gen_empty_stats,
+    );
+    print_stats(
+        "PendingContactInvite::generate (1 hint, 1267 B)",
+        &gen_local_stats,
+    );
+    print_stats(
+        "BilateralRatchet::accept_invite (encaps+inner AEAD)",
         &accept_stats,
     );
     print_stats(
         "PendingContactInvite::complete_from_intro_purb",
         &complete_stats,
     );
-    print_stats("BilateralRatchet::derive_send_for_epoch", &send_step_stats);
+    print_stats(
+        "BilateralRatchet::derive_send_for_epoch (+1 epoch)",
+        &send_step_stats,
+    );
+    print_stats(
+        "BilateralRatchet::derive_send_for_epoch (+100k GGM)",
+        &ggm_jump_stats,
+    );
     print_stats(
         "BilateralRatchet::peek_recv_for_epoch (window)",
         &recv_peek_stats,
     );
-    print_stats("forge_incoming_purb_as_recipient (3936 B)", &forge_stats);
+    print_stats(
+        "ML-KEM-768 periodic PQ rekey roundtrip (full)",
+        &pq_rekey_stats,
+    );
+    print_stats(
+        "forge_incoming_purb_as_recipient (3936 B, &self)",
+        &forge_stats,
+    );
 }
 
 fn bench_purb() {
@@ -768,21 +871,24 @@ fn bench_purb() {
     let mut purb_key = [0u8; 32];
     let mut dv_mac_key = [0u8; 32];
     let mut next_dh_pub = [0u8; 32];
-    let mut merkle_root = [0u8; 32];
     let mut msg_id = [0u8; 16];
     let mut chunk_payload = [0u8; PURB_CHUNK_CAPACITY];
 
     fill_deterministic(&mut purb_key, 1);
     fill_deterministic(&mut dv_mac_key, 2);
     fill_deterministic(&mut next_dh_pub, 3);
-    fill_deterministic(&mut merkle_root, 4);
     fill_deterministic(&mut msg_id, 5);
     fill_deterministic(&mut chunk_payload, 6);
 
+    let merkle_root = compute_message_merkle_root(&msg_id, 0, &[&chunk_payload[..]])
+        .expect("compute_message_merkle_root");
+
+    let bench_epoch = 59_000_000u64;
     let seal_stats = measure(100, 1000, || {
         seal_purb_chunk(
             &purb_key,
             &dv_mac_key,
+            bench_epoch,
             msg_id,
             0,
             1,
@@ -797,6 +903,7 @@ fn bench_purb() {
     let sample_purb = seal_purb_chunk(
         &purb_key,
         &dv_mac_key,
+        bench_epoch,
         msg_id,
         0,
         1,
@@ -808,7 +915,7 @@ fn bench_purb() {
     .expect("sample purb");
 
     let open_stats = measure(100, 1000, || {
-        open_purb_chunk(&sample_purb, &purb_key, &dv_mac_key).expect("open_purb_chunk")
+        open_purb_chunk(&sample_purb, &purb_key, &dv_mac_key, bench_epoch).expect("open_purb_chunk")
     });
 
     println!(
@@ -819,7 +926,9 @@ fn bench_purb() {
 }
 
 fn bench_vault() {
-    println!("\n[5] Deniable Vault Storage (KdfPreset::Production: Argon2id 65536 KiB, 3 iters)");
+    println!(
+        "\n[5] Deniable Vault Storage (KdfPreset::Production: Argon2id 131072 KiB, t=3, p=4, dual-open)"
+    );
     let outer_pass = "outer-decoy-benchmark-passphrase";
     let inner_pass = "inner-real-benchmark-passphrase";
     let expected_size =
@@ -838,6 +947,51 @@ fn bench_vault() {
         )
         .expect("DeniableVault::init");
     });
+
+    // Populate both partitions so open() benchmarks reflect realistic encrypted index + message blocks.
+    {
+        let mut outer_v =
+            DeniableVault::open(&path, outer_pass, KdfPreset::Production).expect("open outer seed");
+        for i in 0u8..4 {
+            outer_v
+                .store_message(NewVaultMessage {
+                    id: [i + 1; 16],
+                    petname: format!("colleague-{i}"),
+                    direction: MessageDirection::Inbound,
+                    epoch_utc: 59_000_000 + i as u64,
+                    burn_after_read: false,
+                    ttl_expiry_epoch: None,
+                    body: VaultMessageBody {
+                        subject: format!("Weekly schedule update #{i}"),
+                        body_text: "Routine status notes stored in the outer partition.".repeat(8),
+                        attachments: Vec::new(),
+                    },
+                })
+                .expect("store outer message");
+        }
+    }
+    {
+        let mut inner_v =
+            DeniableVault::open(&path, inner_pass, KdfPreset::Production).expect("open inner seed");
+        for i in 0u8..4 {
+            inner_v
+                .store_message(NewVaultMessage {
+                    id: [i + 101; 16],
+                    petname: format!("source-{i}"),
+                    direction: MessageDirection::Inbound,
+                    epoch_utc: 59_000_100 + i as u64,
+                    burn_after_read: i == 0,
+                    ttl_expiry_epoch: None,
+                    body: VaultMessageBody {
+                        subject: format!("Protected dispatch #{i}"),
+                        body_text: "Encrypted record stored across permuted shared-pool blocks."
+                            .repeat(8),
+                        attachments: Vec::new(),
+                    },
+                })
+                .expect("store inner message");
+        }
+    }
 
     let raw_bytes = std::fs::read(&path).expect("read vault file");
     assert_eq!(raw_bytes.len() as u64, expected_size);
@@ -863,11 +1017,159 @@ fn bench_vault() {
     );
 
     println!(
-        "  vault_bytes={expected_size} B (8 MiB + 64 B, {DEFAULT_BLOCKS_PER_PARTITION} blocks/partition x {VAULT_BLOCK_SIZE} B), whole_file_shannon_entropy={entropy:.6} bits/byte"
+        "  vault_bytes={expected_size} B (8 MiB + 64 B, {DEFAULT_BLOCKS_PER_PARTITION} blocks/partition x {VAULT_BLOCK_SIZE} B, 4 msgs/part), whole_file_shannon_entropy={entropy:.6} bits/byte"
     );
-    print_stats("DeniableVault::init (Production)", &init_stats);
-    print_stats("DeniableVault::open (Outer, Production)", &open_outer_stats);
-    print_stats("DeniableVault::open (Inner, Production)", &open_inner_stats);
+    print_stats("DeniableVault::init (Production 128 MiB x2)", &init_stats);
+    print_stats(
+        "DeniableVault::open (Outer, dual Argon2id, 4 msgs)",
+        &open_outer_stats,
+    );
+    print_stats(
+        "DeniableVault::open (Inner, dual Argon2id, 4 msgs)",
+        &open_inner_stats,
+    );
+}
+
+fn bench_wire_and_multiquorum() {
+    println!("\n[6] Noise-NK / Noise-KK Transport & N-of-N XOR Multi-Quorum Overhead");
+
+    let mut sample_purb = [0u8; PURB_LEN];
+    fill_deterministic(&mut sample_purb, 0xBEEF_0001);
+    let xor2_stats = measure(50, 500, || split_purb_xor_shares(&sample_purb, 2));
+    let xor4_stats = measure(50, 500, || split_purb_xor_shares(&sample_purb, 4));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (nk_stats, kk_stats) = rt.block_on(async {
+        let bind_zero: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let peer0 = QuorumPeerServer::bind(bind_zero, 0, String::new(), 30_000, 10, 32)
+            .await
+            .expect("peer0 bind");
+        let peer1 = QuorumPeerServer::bind(bind_zero, 1, String::new(), 30_000, 10, 32)
+            .await
+            .expect("peer1 bind");
+        let (sec0, pub0) = peer0.handle().transport_sec_and_pub().await;
+        let (sec1, pub1) = peer1.handle().transport_sec_and_pub().await;
+        drop(peer0);
+        drop(peer1);
+
+        let (k0, _k1) = VdpfKey::generate_chaff(10).expect("chaff");
+        let sample_write = QuorumWireMessage::SubmitWrite {
+            epoch: 59_000_000,
+            write_id: [0x33u8; 16],
+            key: k0,
+        };
+        let sample_ack = QuorumWireMessage::WriteAck {
+            accepted: true,
+            latest_sealed_epoch: 58_999_999,
+        };
+
+        // Measure Noise-NK handshake + 4608 B padded request + 256 B padded ack over loopback TCP.
+        let nk_listener = TcpListener::bind("127.0.0.1:0").await.expect("nk listen");
+        let nk_addr = nk_listener.local_addr().unwrap().to_string();
+        let nk_iters = 50usize;
+        let nk_warmup = 5usize;
+        let nk_total = nk_warmup + nk_iters;
+        let srv_sec1 = *sec1;
+        let ack_for_srv = sample_ack.clone();
+        let nk_srv = tokio::spawn(async move {
+            for _ in 0..nk_total {
+                let (sock, _) = nk_listener.accept().await.expect("nk accept");
+                let mut stream = NoiseStream::accept_authenticated(sock, &srv_sec1, 4672)
+                    .await
+                    .expect("nk accept_authenticated");
+                let _req: QuorumWireMessage = stream.recv().await.expect("nk recv");
+                stream
+                    .send_padded(&ack_for_srv, CLIENT_WRITE_RESP_FRAME)
+                    .await
+                    .expect("nk send_padded");
+            }
+        });
+
+        let mut nk_samples = Vec::with_capacity(nk_iters);
+        for i in 0..nk_total {
+            let t0 = Instant::now();
+            let mut cli = NoiseStream::connect_authenticated(&nk_addr, &pub1, None, None, None)
+                .await
+                .expect("nk connect");
+            cli.send_padded(&sample_write, CLIENT_WRITE_REQ_FRAME)
+                .await
+                .expect("nk send_padded");
+            let _resp: QuorumWireMessage = cli.recv().await.expect("nk recv ack");
+            let dt = t0.elapsed();
+            if i >= nk_warmup {
+                nk_samples.push(dt);
+            }
+        }
+        nk_srv.await.expect("nk server task");
+
+        // Measure Noise-KK mutually authenticated inter-peer handshake over loopback TCP.
+        let kk_listener = TcpListener::bind("127.0.0.1:0").await.expect("kk listen");
+        let kk_addr = kk_listener.local_addr().unwrap().to_string();
+        let kk_iters = 50usize;
+        let kk_warmup = 5usize;
+        let kk_total = kk_warmup + kk_iters;
+        let kk_srv_sec = *sec1;
+        let kk_srv = tokio::spawn(async move {
+            for _ in 0..kk_total {
+                let (sock, _) = kk_listener.accept().await.expect("kk accept");
+                let stream = NoiseStream::accept_mutual(sock, &kk_srv_sec, &pub0, 4672)
+                    .await
+                    .expect("kk accept_mutual");
+                drop(stream);
+            }
+        });
+
+        let mut kk_samples = Vec::with_capacity(kk_iters);
+        for i in 0..kk_total {
+            let t0 = Instant::now();
+            let stream = NoiseStream::connect_mutual(&kk_addr, &sec0, &pub1, None, None, 4672)
+                .await
+                .expect("kk connect_mutual");
+            let dt = t0.elapsed();
+            drop(stream);
+            if i >= kk_warmup {
+                kk_samples.push(dt);
+            }
+        }
+        kk_srv.await.expect("kk server task");
+
+        (summarize_samples(nk_samples), summarize_samples(kk_samples))
+    });
+
+    // Exact Noise-NK TCP wire accounting (80 B hello each direction + 20 B per encrypted frame).
+    let pir_req_d10 = pir_req_frame_bytes(10).expect("d=10 pir frame");
+    let write_pair_inner = 2 * (CLIENT_WRITE_REQ_FRAME + CLIENT_WRITE_RESP_FRAME);
+    let pir_batch_pair_inner = 2 * (pir_req_d10 + CLIENT_PIR_RESP_FRAME);
+    let nk_conn_overhead = 2 * 80 + 2 * 20;
+
+    let inner_b1 = write_pair_inner + pir_batch_pair_inner;
+    let wire_b1 = inner_b1 + 4 * nk_conn_overhead;
+    let inner_b2 = write_pair_inner + DEFAULT_PIR_BATCHES_PER_EPOCH * pir_batch_pair_inner;
+    let wire_b2 = inner_b2 + (2 + 2 * DEFAULT_PIR_BATCHES_PER_EPOCH) * nk_conn_overhead;
+    let epoch_secs = (DEFAULT_EPOCH_MS as f64) / 1000.0;
+
+    println!(
+        "  wire_accounting(d=10, epoch={epoch_secs:.0}s): Noise-NK conn_overhead={nk_conn_overhead} B (160 B handshake + 40 B framing)"
+    );
+    println!(
+        "  B=1 PIR batch/epoch (4 conns): inner={inner_b1} B/ep ({:.2} KB/s), total_tcp_wire={wire_b1} B/ep ({:.2} KB/s)",
+        (inner_b1 as f64) / epoch_secs / 1000.0,
+        (wire_b1 as f64) / epoch_secs / 1000.0
+    );
+    println!(
+        "  B={DEFAULT_PIR_BATCHES_PER_EPOCH} PIR batches/epoch default ({} conns): inner={inner_b2} B/ep ({:.2} KB/s), total_tcp_wire={wire_b2} B/ep ({:.2} KB/s)",
+        2 + 2 * DEFAULT_PIR_BATCHES_PER_EPOCH,
+        (inner_b2 as f64) / epoch_secs / 1000.0,
+        (wire_b2 as f64) / epoch_secs / 1000.0
+    );
+    print_stats("split_purb_xor_shares (N=2 pairs, 4096 B)", &xor2_stats);
+    print_stats("split_purb_xor_shares (N=4 pairs, 4096 B)", &xor4_stats);
+    print_stats("Noise-NK handshake + 4608B/256B RPC (loopback)", &nk_stats);
+    print_stats("Noise-KK mutual handshake (loopback)", &kk_stats);
 }
 
 fn main() {
@@ -881,7 +1183,7 @@ fn main() {
             .unwrap_or(1)
     );
     println!(
-        "wire_frames_bytes: write_req={CLIENT_WRITE_REQ_FRAME}, write_resp={CLIENT_WRITE_RESP_FRAME}, pir_req={CLIENT_PIR_REQ_FRAME}, pir_resp={CLIENT_PIR_RESP_FRAME}"
+        "wire_frames_bytes: write_req={CLIENT_WRITE_REQ_FRAME}, write_resp={CLIENT_WRITE_RESP_FRAME}, pir_req_d10={CLIENT_PIR_REQ_FRAME}, pir_resp={CLIENT_PIR_RESP_FRAME}, default_pir_batches={DEFAULT_PIR_BATCHES_PER_EPOCH}, default_epoch_ms={DEFAULT_EPOCH_MS}"
     );
 
     bench_vdpf();
@@ -889,4 +1191,5 @@ fn main() {
     bench_pq_ratchet();
     bench_purb();
     bench_vault();
+    bench_wire_and_multiquorum();
 }

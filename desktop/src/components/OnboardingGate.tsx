@@ -14,12 +14,10 @@ interface OnboardingGateProps {
     vault_path: string;
     outer_pass: string;
     inner_pass: string;
-    fast_kdf: boolean;
   }) => Promise<void>;
   onUnlockVault: (params: {
     vault_path: string;
     passphrase: string;
-    fast_kdf: boolean;
     handle?: string;
     http_bind?: string;
     public_url?: string;
@@ -46,13 +44,11 @@ export function OnboardingGate({
   const [initVaultPath, setInitVaultPath] = useState(defaultPath);
   const [outerPass, setOuterPass] = useState("");
   const [innerPass, setInnerPass] = useState("");
-  const [initFastKdf, setInitFastKdf] = useState(false);
   const [showOuterPass, setShowOuterPass] = useState(false);
   const [showInnerPass, setShowInnerPass] = useState(false);
 
   const [unlockVaultPath, setUnlockVaultPath] = useState(defaultPath);
   const [unlockPass, setUnlockPass] = useState("");
-  const [unlockFastKdf, setUnlockFastKdf] = useState(false);
   const [showUnlockPass, setShowUnlockPass] = useState(false);
 
   const [optHandle, setOptHandle] = useState("");
@@ -98,27 +94,32 @@ export function OnboardingGate({
       return;
     }
     if (!outerPass) {
-      setValidationError("Enter an outer decoy passphrase.");
+      setValidationError("Enter a primary vault passphrase.");
       outerPassRef.current?.focus();
       return;
     }
     if (!innerPass) {
-      setValidationError("Enter an inner real passphrase.");
+      setValidationError("Enter a secondary vault passphrase.");
       innerPassRef.current?.focus();
       return;
     }
     if (outerPass === innerPass) {
-      setValidationError(
-        "Outer decoy and inner real passphrases must differ so each opens its own partition."
-      );
+      setValidationError("Primary and secondary passphrases must differ.");
       innerPassRef.current?.focus();
       return;
     }
+    const primaryValue = outerPass;
+    const secondaryValue = innerPass;
+    // Clear passphrases from React component state immediately on submission.
+    setOuterPass("");
+    setInnerPass("");
+    setShowOuterPass(false);
+    setShowInnerPass(false);
+
     await onInitVault({
       vault_path: trimmedPath,
-      outer_pass: outerPass,
-      inner_pass: innerPass,
-      fast_kdf: initFastKdf
+      outer_pass: primaryValue,
+      inner_pass: secondaryValue
     });
   }
 
@@ -132,7 +133,7 @@ export function OnboardingGate({
       return;
     }
     if (!unlockPass) {
-      setValidationError("Enter either your outer decoy or inner real passphrase.");
+      setValidationError("Enter your vault passphrase.");
       unlockPassRef.current?.focus();
       return;
     }
@@ -146,10 +147,13 @@ export function OnboardingGate({
       .map((item) => item.trim())
       .filter(Boolean);
 
+    const passValue = unlockPass;
+    setUnlockPass("");
+    setShowUnlockPass(false);
+
     await onUnlockVault({
       vault_path: trimmedPath,
-      passphrase: unlockPass,
-      fast_kdf: unlockFastKdf,
+      passphrase: passValue,
       handle: optHandle.trim() || undefined,
       http_bind: optHttpBind.trim() || undefined,
       public_url: optPublicUrl.trim() || undefined,
@@ -170,34 +174,33 @@ export function OnboardingGate({
             <SealMarkIcon size={28} />
           </div>
           <h1 id="onboarding-title" className="onboarding-title">
-            Deniable post-quantum mail vault
+            Encrypted post-quantum mail vault
           </h1>
           <p className="onboarding-lead">
             AnonMail stores mail in fixed-size 4096-byte PURB blocks with no headers or mailbox
-            accounts. Your vault file holds two independent encrypted partitions inside one opaque
-            container.
+            accounts inside a single opaque local vault file.
           </p>
 
           <div className="partition-explainer">
             <div className="explainer-block">
               <div className="explainer-heading">
                 <LockIcon size={16} />
-                <h2>Outer decoy partition</h2>
+                <h2>Headerless encrypted storage</h2>
               </div>
               <p>
-                Opening this passphrase mounts a separate decoy inbox and contact list for routine
-                inspection, leaving no signature of the inner partition.
+                Every vault block is encrypted with XChaCha20-Poly1305 and derived using Argon2id
+                production parameters so unopened space matches uniform random noise.
               </p>
             </div>
 
             <div className="explainer-block">
               <div className="explainer-heading">
                 <ShieldIcon size={16} />
-                <h2>Inner real partition</h2>
+                <h2>Post-quantum bilateral ratchets</h2>
               </div>
               <p>
-                Opening this passphrase mounts your private mail, post-quantum contact ratchets, and
-                burn-after-read block shredding.
+                Mail sessions combine X25519 and ML-KEM-768 keys, symmetric designated-verifier
+                MACs, and burn-after-read block shredding on disk.
               </p>
             </div>
           </div>
@@ -219,7 +222,7 @@ export function OnboardingGate({
               }}
               onKeyDown={(e) => handleTabKeyDown(e, "init")}
             >
-              Create New Deniable Vault
+              Create New Vault
             </button>
             <button
               id="tab-unlock"
@@ -269,13 +272,13 @@ export function OnboardingGate({
                   disabled={busy}
                 />
                 <p className="field-hint">
-                  Creates an 8 MiB CSPRNG-padded dual-partition vault at this local path.
+                  Creates a new 8 MiB CSPRNG-padded .vault file with Production Argon2id KDF.
                 </p>
               </div>
 
               <div className="field-group">
                 <label htmlFor="init-outer-pass" className="field-label">
-                  Outer decoy passphrase
+                  Primary vault passphrase
                 </label>
                 <div className="password-row">
                   <input
@@ -285,7 +288,7 @@ export function OnboardingGate({
                     className="text-input"
                     value={outerPass}
                     onChange={(e) => setOuterPass(e.target.value)}
-                    placeholder="Enter decoy partition passphrase"
+                    placeholder="Enter primary passphrase"
                     autoComplete="new-password"
                     disabled={busy}
                   />
@@ -293,17 +296,17 @@ export function OnboardingGate({
                     type="button"
                     className="btn btn-secondary reveal-btn"
                     onClick={() => setShowOuterPass((v) => !v)}
-                    aria-label={showOuterPass ? "Hide outer passphrase" : "Show outer passphrase"}
+                    aria-label={showOuterPass ? "Hide primary passphrase" : "Show primary passphrase"}
                   >
                     {showOuterPass ? "Hide" : "Show"}
                   </button>
                 </div>
-                <p className="field-hint">Opens the plausible decoy partition.</p>
+                <p className="field-hint">Initializes the first encrypted volume inside the vault.</p>
               </div>
 
               <div className="field-group">
                 <label htmlFor="init-inner-pass" className="field-label">
-                  Inner real passphrase
+                  Secondary vault passphrase
                 </label>
                 <div className="password-row">
                   <input
@@ -313,7 +316,7 @@ export function OnboardingGate({
                     className="text-input"
                     value={innerPass}
                     onChange={(e) => setInnerPass(e.target.value)}
-                    placeholder="Enter inner partition passphrase"
+                    placeholder="Enter secondary passphrase"
                     autoComplete="new-password"
                     disabled={busy}
                   />
@@ -321,31 +324,21 @@ export function OnboardingGate({
                     type="button"
                     className="btn btn-secondary reveal-btn"
                     onClick={() => setShowInnerPass((v) => !v)}
-                    aria-label={showInnerPass ? "Hide inner passphrase" : "Show inner passphrase"}
+                    aria-label={
+                      showInnerPass ? "Hide secondary passphrase" : "Show secondary passphrase"
+                    }
                   >
                     {showInnerPass ? "Hide" : "Show"}
                   </button>
                 </div>
                 <p className="field-hint">
-                  Opens your primary mail partition. Must differ from the outer passphrase.
+                  Initializes an independent encrypted volume. Must differ from the primary
+                  passphrase.
                 </p>
               </div>
 
-              <label htmlFor="init-fast-kdf" className="checkbox-row">
-                <input
-                  id="init-fast-kdf"
-                  type="checkbox"
-                  checked={initFastKdf}
-                  onChange={(e) => setInitFastKdf(e.target.checked)}
-                  disabled={busy}
-                />
-                <span>
-                  Use fast-KDF preset for local evaluation (lighter Argon2id parameters)
-                </span>
-              </label>
-
               <button type="submit" className="btn btn-primary btn-full" disabled={busy}>
-                {busy ? "Creating vault and starting daemon..." : "Create Deniable Vault"}
+                {busy ? "Creating vault and starting daemon..." : "Create Vault"}
               </button>
             </form>
           ) : (
@@ -385,7 +378,7 @@ export function OnboardingGate({
                     className="text-input"
                     value={unlockPass}
                     onChange={(e) => setUnlockPass(e.target.value)}
-                    placeholder="Enter outer decoy or inner real passphrase"
+                    placeholder="Enter vault passphrase"
                     autoComplete="current-password"
                     disabled={busy}
                   />
@@ -399,21 +392,9 @@ export function OnboardingGate({
                   </button>
                 </div>
                 <p className="field-hint">
-                  Enter the outer decoy passphrase for the decoy workspace, or the inner passphrase
-                  for your real partition.
+                  Decrypts the local vault using Argon2id key derivation.
                 </p>
               </div>
-
-              <label htmlFor="unlock-fast-kdf" className="checkbox-row">
-                <input
-                  id="unlock-fast-kdf"
-                  type="checkbox"
-                  checked={unlockFastKdf}
-                  onChange={(e) => setUnlockFastKdf(e.target.checked)}
-                  disabled={busy}
-                />
-                <span>Use fast-KDF preset (must match vault initialization setting)</span>
-              </label>
 
               <details className="optional-details">
                 <summary className="details-summary">Optional network and daemon overrides</summary>
@@ -443,13 +424,13 @@ export function OnboardingGate({
                       className="text-input"
                       value={optEpochMs}
                       onChange={(e) => setOptEpochMs(e.target.value)}
-                      placeholder="3000"
+                      placeholder="30000"
                       disabled={busy}
                     />
                   </div>
                   <div className="field-group">
                     <label htmlFor="unlock-http-bind" className="field-label">
-                      HTTP bind address
+                      HTTP bind address (opt-in)
                     </label>
                     <input
                       id="unlock-http-bind"
@@ -477,7 +458,7 @@ export function OnboardingGate({
                   </div>
                   <div className="field-group">
                     <label htmlFor="unlock-smtp-bind" className="field-label">
-                      SMTP loopback bind
+                      SMTP loopback bind (opt-in)
                     </label>
                     <input
                       id="unlock-smtp-bind"
@@ -491,7 +472,7 @@ export function OnboardingGate({
                   </div>
                   <div className="field-group">
                     <label htmlFor="unlock-imap-bind" className="field-label">
-                      IMAP loopback bind
+                      IMAP loopback bind (opt-in)
                     </label>
                     <input
                       id="unlock-imap-bind"
@@ -505,7 +486,7 @@ export function OnboardingGate({
                   </div>
                   <div className="field-group field-span-full">
                     <label htmlFor="unlock-quorum-pairs" className="field-label">
-                      Quorum pairs (semicolon-separated: peer0,peer1)
+                      Quorum pairs (semicolon-separated: peer0#pk=...,peer1#pk=...)
                     </label>
                     <input
                       id="unlock-quorum-pairs"
@@ -513,7 +494,7 @@ export function OnboardingGate({
                       className="text-input mono-input"
                       value={optQuorumPairs}
                       onChange={(e) => setOptQuorumPairs(e.target.value)}
-                      placeholder="127.0.0.1:9000,127.0.0.1:9001"
+                      placeholder="peer0.example:9000#pk=...,peer1.example:9001#pk=..."
                       disabled={busy}
                     />
                   </div>
@@ -521,7 +502,7 @@ export function OnboardingGate({
               </details>
 
               <button type="submit" className="btn btn-primary btn-full" disabled={busy}>
-                {busy ? "Decrypting partition..." : "Unlock Existing Vault"}
+                {busy ? "Decrypting vault..." : "Unlock Existing Vault"}
               </button>
             </form>
           )}

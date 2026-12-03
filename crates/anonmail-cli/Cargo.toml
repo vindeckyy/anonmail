@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "anonmail_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "anonmail"
 path = "src/main.rs"
@@ -20,3 +24,8 @@ crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+zeroize.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+anonmail-vault = { path = "../anonmail-vault", features = ["fast-test-kdf"] }

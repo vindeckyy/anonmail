@@ -9,4 +9,7 @@ tokio.workspace = true
 mail-parser.workspace = true
 serde.workspace = true
 base64.workspace = true
+rand_core.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true

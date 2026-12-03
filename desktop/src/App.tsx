@@ -5,7 +5,8 @@ import {
   type MailFolder,
   type MessageDetailDto,
   type MessageSummaryDto,
-  type OverviewDto
+  type OverviewDto,
+  type QuarantinedIntroDto
 } from "./types/rpc";
 import { isEditableTarget } from "./lib/format";
 import { ConfirmModal } from "./components/ConfirmModal";
@@ -87,6 +88,7 @@ export function App() {
   const [readerState, setReaderState] = useState<ReaderState>({ kind: "empty" });
 
   const [contacts, setContacts] = useState<ContactDto[]>([]);
+  const [quarantinedIntros, setQuarantinedIntros] = useState<QuarantinedIntroDto[]>([]);
   const [contactsLoading, setContactsLoading] = useState(false);
   const [contactsError, setContactsError] = useState<string | null>(null);
 
@@ -197,6 +199,12 @@ export function App() {
     try {
       const data = await rpc.listContacts();
       setContacts(data.contacts);
+      try {
+        const q = await rpc.listQuarantinedIntros();
+        setQuarantinedIntros(q.intros);
+      } catch {
+        setQuarantinedIntros([]);
+      }
     } catch (err) {
       setContactsError(err instanceof Error ? err.message : "Could not load contacts.");
     } finally {
@@ -282,7 +290,8 @@ export function App() {
               data_base64: att.data_base64,
               original_bytes: att.size_bytes,
               cleaned_bytes: att.size_bytes,
-              metadata_stripped: false
+              metadata_stripped: false,
+              sanitized: att.sanitized
             }))
           });
         }
@@ -328,7 +337,6 @@ export function App() {
     vault_path: string;
     outer_pass: string;
     inner_pass: string;
-    fast_kdf: boolean;
   }) => {
     setAuthBusy(true);
     setAuthError(null);
@@ -339,7 +347,7 @@ export function App() {
       setActiveView("mail");
       setMailboxFilter({ kind: "folder", folder: "inbox" });
       setReaderState({ kind: "empty" });
-      notify("success", `Initialized vault and opened ${next.active_partition || "Inner"} partition.`);
+      notify("success", "Vault initialized and unlocked.");
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Failed to initialize vault.");
     } finally {
@@ -357,9 +365,9 @@ export function App() {
       setActiveView("mail");
       setMailboxFilter({ kind: "folder", folder: "inbox" });
       setReaderState({ kind: "empty" });
-      notify("success", `Opened ${next.active_partition || "vault"} partition.`);
+      notify("success", "Vault unlocked.");
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Failed to open vault partition.");
+      setAuthError(err instanceof Error ? err.message : "Failed to open vault.");
     } finally {
       setAuthBusy(false);
     }
@@ -375,15 +383,27 @@ export function App() {
       setServerLabels([]);
       setCustomLabels([]);
       setContacts([]);
+      setQuarantinedIntros([]);
       setCheckedIds([]);
       setSelectedMessageId(null);
+      setSearchQuery("");
+      setLastVaultPath("");
+      setShredModalIds(null);
       setMobileShowReader(false);
       setMobileNavOpen(false);
       setComposeOpen(false);
+      setComposeInitial({
+        to: "",
+        subject: "",
+        body_text: "",
+        burn_after_read: false,
+        attachments: []
+      });
       setReaderState({ kind: "empty" });
       setAuthError(null);
+      setNotices([]);
       setHasLockedSession(true);
-      notify("info", "Vault locked and session memory zeroized.");
+      notify("info", "Vault locked and local session state cleared.");
     } catch (err) {
       notify("error", err instanceof Error ? err.message : "Could not lock vault.");
     } finally {
@@ -530,7 +550,8 @@ export function App() {
         data_base64: att.data_base64,
         original_bytes: att.size_bytes,
         cleaned_bytes: att.size_bytes,
-        metadata_stripped: false
+        metadata_stripped: false,
+        sanitized: att.sanitized
       }))
     });
   };
@@ -548,7 +569,8 @@ export function App() {
         data_base64: att.data_base64,
         original_bytes: att.size_bytes,
         cleaned_bytes: att.size_bytes,
-        metadata_stripped: false
+        metadata_stripped: false,
+        sanitized: att.sanitized
       }))
     });
   };
@@ -781,6 +803,7 @@ export function App() {
               <ContactsView
                 overview={overview}
                 contacts={contacts}
+                quarantinedIntros={quarantinedIntros}
                 loading={contactsLoading}
                 error={contactsError}
                 onRefresh={() => {
@@ -830,7 +853,16 @@ export function App() {
             open={composeOpen}
             initialState={composeInitial}
             contacts={contacts}
-            onClose={() => setComposeOpen(false)}
+            onClose={() => {
+              setComposeOpen(false);
+              setComposeInitial({
+                to: "",
+                subject: "",
+                body_text: "",
+                burn_after_read: false,
+                attachments: []
+              });
+            }}
             onDraftSaved={() => {
               notify("success", "Draft saved to encrypted vault.");
               void loadMessages(true);
@@ -838,6 +870,13 @@ export function App() {
             }}
             onMailQueued={(_msgId, chunks) => {
               setComposeOpen(false);
+              setComposeInitial({
+                to: "",
+                subject: "",
+                body_text: "",
+                burn_after_read: false,
+                attachments: []
+              });
               notify(
                 "success",
                 `Message queued (${chunks} PURB ${chunks === 1 ? "chunk" : "chunks"}).`

@@ -62,8 +62,8 @@ export function SettingsView({
               Settings &amp; Security
             </h1>
             <p className="view-subtitle">
-              Verify cryptographic authorship deniability, manage vault partitions, and adjust
-              display preferences.
+              Verify cryptographic authorship deniability, manage vault access, and adjust display
+              preferences.
             </p>
           </div>
         </header>
@@ -142,7 +142,7 @@ export function SettingsView({
         <div className="two-col-cards">
           <section className="surface-card" aria-labelledby="vault-settings-heading">
             <h2 id="vault-settings-heading" className="card-heading">
-              Vault &amp; Partition State
+              Vault State
             </h2>
             <dl className="kv-grid">
               <div className="kv-row">
@@ -152,8 +152,8 @@ export function SettingsView({
                 </dd>
               </div>
               <div className="kv-row">
-                <dt>Active partition</dt>
-                <dd>{overview.active_partition || "Locked"}</dd>
+                <dt>Vault status</dt>
+                <dd>{overview.unlocked ? "Unlocked Vault" : "Locked"}</dd>
               </div>
               <div className="kv-row">
                 <dt>PQ Fingerprint</dt>
@@ -164,7 +164,7 @@ export function SettingsView({
             </dl>
             <button type="button" className="btn btn-secondary" onClick={onLockVault}>
               <LockIcon size={15} />
-              <span>Lock / Switch Partition</span>
+              <span>Lock Vault</span>
             </button>
           </section>
 

@@ -4,6 +4,8 @@ pub mod pq_ratchet;
 pub mod purb;
 pub mod vdpf;
 
+pub use pq_ratchet::checked_x25519;
+
 use thiserror::Error;
 
 pub const PURB_LEN: usize = 4096;
@@ -21,6 +23,8 @@ pub enum CryptoError {
     SlotOutOfBounds(usize, usize),
     #[error("malformed VDPF key length or structure")]
     MalformedVdpfKey,
+    #[error("slab length mismatch: expected {expected} slots, got {actual}")]
+    SlabLengthMismatch { expected: usize, actual: usize },
     #[error("malformed PIR query mask length")]
     InvalidPirMask,
     #[error("AEAD encryption or authentication failure")]
@@ -35,12 +39,20 @@ pub enum CryptoError {
     InvalidInviteUri,
     #[error("message payload exceeds maximum multi-chunk limit")]
     MessageTooLarge,
-    #[error("malformed PURB chunk payload or Merkle mismatch")]
+    #[error("malformed PURB chunk payload or commitment mismatch")]
     MalformedPurb,
     #[error("designated-verifier MAC check failed")]
     InvalidMac,
     #[error("requested epoch {0} is older than retained forward-secret window")]
     EpochExpired(u64),
+    #[error("resource limit exceeded")]
+    ResourceLimitExceeded,
+    #[error("anonymous page-aligned memory allocation failed")]
+    MemoryAllocation,
+    #[error("strict memory lock (mlock) failed")]
+    MemoryLockFailed,
+    #[error("invalid post-quantum rekey message or state")]
+    InvalidPqRekey,
     #[error("serialization error")]
     Serialization,
 }

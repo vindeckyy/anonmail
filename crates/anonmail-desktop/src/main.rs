@@ -13,12 +13,15 @@ use tokio::sync::watch;
 #[command(
     name = "anonmail-desktop",
     version,
-    about = "AnonMail cross-platform NMEP/1 desktop client and loopback inspection bridge"
+    about = "AnonMail cross-platform NMEP/1 desktop client and authenticated loopback inspection bridge"
 )]
 struct Cli {
-    /// Serve desktop static assets and POST /api/rpc over a strictly loopback HTTP/1.1 socket
+    /// Serve desktop static assets and authenticated POST /api/rpc over a loopback HTTP/1.1 socket
     #[arg(long)]
     headless_bridge: Option<SocketAddr>,
+    /// Write the per-launch headless bridge bearer token to a 0600 file instead of printing it
+    #[arg(long)]
+    bridge_token_file: Option<PathBuf>,
     /// Path to built frontend assets directory (default: desktop/dist)
     #[arg(long)]
     dist_dir: Option<PathBuf>,
@@ -42,11 +45,21 @@ fn main() {
     if let Some(bind_addr) = cli.headless_bridge {
         let rt = tokio::runtime::Runtime::new().expect("failed creating tokio runtime");
         let dist_dir = resolve_dist_dir(cli.dist_dir);
+        let token_file = cli.bridge_token_file;
         let exit_res = rt.block_on(async move {
             let server =
                 HeadlessBridgeServer::bind(bind_addr, controller.clone(), dist_dir).await?;
             let bound = server.local_addr();
             println!("AnonMail headless bridge listening on http://{bound}");
+            if let Some(path) = token_file {
+                server.write_token_file(&path)?;
+                println!(
+                    "Headless bridge bearer token written (0600) to {}",
+                    path.display()
+                );
+            } else {
+                eprintln!("Headless bridge bearer token: {}", server.auth_token());
+            }
 
             let (shut_tx, shut_rx) = watch::channel(false);
             let run_task = tokio::spawn(async move {

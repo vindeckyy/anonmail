@@ -1,6 +1,21 @@
+const MIN_REALISTIC_UNIX_MS = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+const MAX_REALISTIC_UNIX_MS = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+
 /** Formats an epoch index cleanly without assuming raw Unix timestamps. */
 export function formatEpoch(epoch: number): string {
   return `Epoch #${epoch}`;
+}
+
+/** Formats an approximate UTC date only when epoch * epochMs lands in a plausible date window. */
+export function formatCoarseEpochUtc(epoch: number, epochMs: number): string | null {
+  if (!Number.isFinite(epoch) || !Number.isFinite(epochMs) || epoch <= 0 || epochMs <= 0) {
+    return null;
+  }
+  const approxTimestampMs = epoch * epochMs;
+  if (approxTimestampMs < MIN_REALISTIC_UNIX_MS || approxTimestampMs > MAX_REALISTIC_UNIX_MS) {
+    return null;
+  }
+  return `approx. ${new Date(approxTimestampMs).toISOString().replace("T", " ").slice(0, 16)} UTC`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -34,9 +49,46 @@ export function basenameFromPath(filePath: string): string {
   return parts.length > 0 ? parts[parts.length - 1] : filePath;
 }
 
-export function isPreviewableRasterImage(contentType: string): boolean {
-  const normalized = contentType.toLowerCase().split(";")[0].trim();
-  return normalized === "image/png" || normalized === "image/jpeg" || normalized === "image/jpg";
+/**
+ * Inspects decoded leading magic bytes and returns a constant literal MIME type ONLY for
+ * confirmed PNG or JPEG images, never trusting sender-supplied content_type strings.
+ */
+export function detectSafeImagePreviewMime(
+  dataBase64: string
+): "image/png" | "image/jpeg" | null {
+  const cleaned = dataBase64.trim();
+  if (!cleaned) {
+    return null;
+  }
+  try {
+    // Decode at least the first 8 raw bytes (12 base64 chars -> up to 9 bytes).
+    const prefixLen = Math.min(cleaned.length, 16);
+    const padded = cleaned.slice(0, prefixLen - (prefixLen % 4));
+    if (padded.length < 4) {
+      return null;
+    }
+    const binary = atob(padded);
+    if (
+      binary.length >= 4 &&
+      binary.charCodeAt(0) === 0x89 &&
+      binary.charCodeAt(1) === 0x50 &&
+      binary.charCodeAt(2) === 0x4e &&
+      binary.charCodeAt(3) === 0x47
+    ) {
+      return "image/png";
+    }
+    if (
+      binary.length >= 3 &&
+      binary.charCodeAt(0) === 0xff &&
+      binary.charCodeAt(1) === 0xd8 &&
+      binary.charCodeAt(2) === 0xff
+    ) {
+      return "image/jpeg";
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fileToBase64(file: File): Promise<string> {
@@ -63,17 +115,14 @@ export async function fileToBase64(file: File): Promise<string> {
   return btoa(binary);
 }
 
-export function triggerAttachmentDownload(
-  filename: string,
-  contentType: string,
-  dataBase64: string
-): void {
+/** Forces application/octet-stream so downloads never render attacker-controlled HTML or SVG. */
+export function triggerAttachmentDownload(filename: string, dataBase64: string): void {
   const binary = atob(dataBase64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
-  const blob = new Blob([bytes], { type: contentType || "application/octet-stream" });
+  const blob = new Blob([bytes], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;

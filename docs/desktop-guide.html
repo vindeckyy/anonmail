@@ -62,7 +62,7 @@
         </nav>
         <div class="sidebar-meta">
           <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
-          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 26-Page Whitepaper PDF</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
           <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
         </div>
@@ -191,7 +191,7 @@ Select-String -Path .\SHA256SUMS.txt -Pattern "AnonMail"</code></pre>
                 <span class="lens-tag">[Under the Hood]</span>
               </div>
               <div class="lens-body">
-                <p>Build <code>desktop/dist</code> before invoking Cargo because <code>desktop/vite.config.ts</code> sets <code>emptyOutDir: false</code> so Vite does not wipe embedded assets while Cargo builds <code>anonmail-desktop</code>. You can also inspect the desktop frontend in any standard browser via <code>--headless-bridge</code>, which enforces <code>anonmail_airlock::ensure_loopback</code> and forwards <code>POST /api/rpc</code> to the exact <code>DesktopController</code> used by Tauri IPC.</p>
+                <p>Build <code>desktop/dist</code> before invoking Cargo because <code>desktop/vite.config.ts</code> sets <code>emptyOutDir: false</code> so Vite does not wipe embedded assets while Cargo builds <code>anonmail-desktop</code>. Production builds ship a strict Tauri CSP (<code>default-src 'self'; script-src 'self'; style-src 'self'</code> with zero <code>'unsafe-inline'</code> and zero wildcard loopback allowances). You can also inspect the desktop frontend in a local browser via authenticated <code>--headless-bridge</code>, which enforces <code>anonmail_airlock::ensure_loopback</code>, writes a random <code>0o600</code> bearer token to <code>--bridge-token-file</code>, checks <code>Origin</code> and <code>Authorization: Bearer</code> on every <code>POST /api/rpc</code>, and forwards calls to <code>DesktopController</code>.</p>
               </div>
             </div>
           </div>
@@ -210,20 +210,23 @@ sudo apt-get update && sudo apt-get install -y \
 npm --prefix desktop install && npm --prefix desktop run build
 cargo run -p anonmail-desktop
 
-# Optional: inspect through a local browser via loopback headless bridge
+# Optional: inspect through a local browser via authenticated loopback headless bridge
 cargo build -p anonmail-desktop
-./target/debug/anonmail-desktop --headless-bridge 127.0.0.1:4173 --dist-dir desktop/dist</code></pre>
+./target/debug/anonmail-desktop \
+  --headless-bridge 127.0.0.1:4173 \
+  --dist-dir desktop/dist \
+  --bridge-token-file ~/.anonmail/bridge.token</code></pre>
           </div>
         </section>
 
         <section id="vault-onboarding" class="doc-section">
-          <h2>Step 1: Vault Creation and Outer Decoy vs Inner Real Switching</h2>
-          <p>When you first open AnonMail, the dual-partition onboarding gate asks whether you want to create a new fixed-size vault or open an existing vault file on disk.</p>
+          <h2>Step 1: Vault Creation and Partition-Neutral Unlock</h2>
+          <p>When you first open AnonMail, the onboarding gate lets you create a new fixed-size vault or unlock an existing vault file on disk.</p>
           <ol>
-            <li>Choose a vault file location such as <code>/home/alice/.anonmail/primary.vault</code> (default size <code>8 MiB + 64 B</code>).</li>
-            <li>Enter two distinct passphrases: an <strong>Outer decoy passphrase</strong> (used for ordinary benign mail if inspected under coercion) and an <strong>Inner real passphrase</strong> (used for sensitive mail). AnonMail rejects identical passphrases.</li>
-            <li>Keep the fast-KDF evaluation checkbox unchecked for real vaults so Argon2id uses full production cost (<code>65536 KiB</code>, 3 iterations). Only enable fast-KDF for automated testing.</li>
-            <li>After opening a partition, use <strong>Lock / Switch Partition</strong> in the top bar at any time to clear keys from memory and switch cleanly between the Outer decoy inbox and the Inner real inbox without restarting the app.</li>
+            <li>Choose a vault file location such as <code>/home/alice/.anonmail/primary.vault</code> (default size <code>8 MiB + 64 B</code>, created with <code>0o600</code> owner-only permissions).</li>
+            <li>Enter a primary passphrase and an optional secondary passphrase for dual-partition storage. AnonMail rejects identical passphrases and always derives keys using full production <code>Argon2id</code> (<code>131072 KiB</code> = <code>128 MiB</code>, <code>t = 3</code>, <code>p = 4</code>; weak test KDF modes are excluded from non-test builds).</li>
+            <li>Unlocking runs both key derivations unconditionally so Outer and Inner unlock latency stay indistinguishable (<code>~330 ms</code> on Apple M4).</li>
+            <li>Once unlocked, the workspace deliberately displays a partition-neutral <strong>Unlocked Vault</strong> status indicator and a plain <strong>Lock Vault</strong> button (never revealing whether a second partition exists or which partition is open).</li>
           </ol>
 
           <figure class="shot-figure">
@@ -266,17 +269,18 @@ cargo build -p anonmail-desktop
 
         <section id="burn-on-read-gate" class="doc-section">
           <h2>Step 4: Reading Messages and the Burn-on-Read Gate</h2>
-          <p>Normal messages open immediately in the right reading pane with inline PNG/JPEG attachment preview and download controls, plus reply, forward, archive, trash, and manual shred buttons.</p>
-          <p>When a sender enables the <code>burn_after_read</code> flag (PURB flag bit <code>0x01</code>), selecting that message in the list stops at an explicit privacy gate rather than exposing the body automatically. Click <strong>Decrypt and Shred Vault Blocks</strong> when you are in a private location and ready to view the contents once. AnonMail renders the plaintext in memory and overwrites every assigned <code>4096 B</code> vault block on disk with fresh OS CSPRNG bytes followed by <code>sync_all()</code>.</p>
+          <p>Normal messages open immediately in the right reading pane with reply, forward, archive, trash, and manual shred buttons. Received JPEG and PNG attachments are re-sanitized on inbound open and use explicit <strong>click-to-preview</strong> controls rather than auto-decoding untrusted media immediately on message selection.</p>
+          <p>When a sender enables the <code>burn_after_read</code> flag (PURB flag bit <code>0x01</code>), preview snippets are suppressed in the message list and selecting that message stops at an explicit privacy gate rather than exposing the body automatically. Click <strong>Decrypt and Shred Vault Blocks</strong> when you are in a private location and ready to view the contents once. AnonMail renders the plaintext in memory and overwrites every assigned <code>4096 B</code> vault block on disk with fresh OS CSPRNG bytes followed by <code>sync_all()</code>.</p>
         </section>
 
         <section id="contacts-and-beacons" class="doc-section">
           <h2>Step 5: Contacts, One-Time Invites, and Clearnet Beacons</h2>
           <p>Open the <strong>Contacts &amp; Beacons</strong> view from the navigation rail to pair with other users using either private out-of-band invites or public self-hosted Clearnet URLs.</p>
           <ul>
-            <li>Inspect your post-quantum fingerprint and copy your reusable Clearnet Email URL and email alias when running a hosted gateway.</li>
+            <li>Inspect your symmetric post-quantum fingerprint and copy your rotating Clearnet Email URL and email alias when running a hosted gateway (beacons rotate automatically every <code>240</code> epochs by default).</li>
+            <li>Review unsolicited incoming clearnet introductions in quarantine before approving or rejecting them; unknown senders are never auto-trusted into your active contact list.</li>
             <li>Generate a single-use <code>nmep1:</code> post-quantum invite URI for a named petname and share it over Signal, in person, or via QR code.</li>
-            <li>Accept someone else's <code>nmep1:</code> URI or Clearnet URL (<code>https://.../u/handle</code>) to trigger an automatic 1-RTT <code>X25519 + ML-KEM-768</code> oblivious introduction on the next epoch tick.</li>
+            <li>Accept someone else's <code>nmep1:</code> URI or Clearnet URL (<code>https://.../u/handle</code>) to trigger an automatic 1-RTT <code>X25519 + ML-KEM-768</code> inner-AEAD oblivious introduction on the next epoch tick.</li>
           </ul>
 
           <figure class="shot-figure">
@@ -289,9 +293,10 @@ cargo build -p anonmail-desktop
           <h2>Step 6: Network Heartbeat, Loopback Test Drop, and Airlock</h2>
           <p>Switch to the <strong>Network &amp; Airlock</strong> screen to verify live daemon health without touching a terminal.</p>
           <ul>
-            <li>The <strong>Epoch Heartbeat</strong> panel polls live local RPC values (<code>epoch_now</code>, <code>last_sealed_epoch</code>, <code>real_ticks</code>, <code>chaff_ticks</code>, and <code>queued_outbound_chunks</code>) so you can watch steady chaff ticks moving even when idle.</li>
-            <li>Click <strong>Send Loopback NMEP/1 Test Drop</strong> to run a real end-to-end VDPF blind write, <code>verify_cs</code> seal, and 2-server XOR-PIR delivery locally and confirm your inbox receives it cleanly.</li>
-            <li>Inspect active Quorum Pairs, Clearnet Gateway configuration, and the strictly local <code>127.0.0.1</code> SMTP and IMAP airlock ports for external mail clients.</li>
+            <li>The <strong>Epoch Heartbeat</strong> panel polls live local RPC values (<code>epoch_now</code>, <code>last_sealed_epoch</code>, <code>real_ticks</code>, <code>chaff_ticks</code>, and <code>queued_outbound_chunks</code>) at the default <code>30,000 ms</code> epoch cadence so you can watch steady chaff ticks moving even when idle.</li>
+            <li>When Peer 0 and Peer 1 are collocated on the same host (such as the embedded local quorum), AnonMail displays a persistent, non-dismissible collocated-quorum warning reminding you to configure separate remote pinned quorum peers for subpoena separation.</li>
+            <li>Click <strong>Send Loopback NMEP/1 Test Drop</strong> to run a real end-to-end VDPF blind write, 2-phase <code>verify_cs</code> seal, and 2-server XOR-PIR delivery locally and confirm your inbox receives it cleanly.</li>
+            <li>Inspect active pinned Quorum Pairs, Clearnet Gateway configuration, and the opt-in authenticated <code>127.0.0.1</code> SMTP and IMAP airlock ports for external mail clients.</li>
           </ul>
 
           <figure class="shot-figure">

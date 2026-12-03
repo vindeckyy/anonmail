@@ -1,19 +1,20 @@
 use crate::rpc::{
-    folder_counts_to_map, hex_decode_16, hex_encode, meta_to_summary, parse_quorum_pair_inputs,
-    resolve_default_vault_path, AcceptInviteParams, AttachmentInputDto, BurnGateDto,
-    BurnMessagesParams, ConfigureNetworkParams, ContactsPayloadDto, CreateInviteParams,
-    DeniabilityProofDto, DesktopRpcRequest, DesktopRpcResponse, DraftSavedDto, ErrorDto,
-    InitVaultParams, InviteCreatedDto, ListMessagesParams, MessageAttachmentDto, MessageDetailDto,
-    MessagesPayloadDto, OverviewDto, QueuedDto, ReadMessageParams, SaveDraftParams,
-    ScrubAttachmentParams, ScrubbedAttachmentDto, SendLoopbackDemoDropParams, SendMailParams,
-    UnitDto, UnlockVaultParams, UpdateMessagesParams,
+    folder_counts_to_map, hex_decode_16, hex_decode_32, hex_encode, meta_to_summary,
+    parse_quorum_pair_inputs, resolve_default_vault_path, AcceptInviteParams,
+    ApproveQuarantinedIntroParams, AttachmentInputDto, BurnGateDto, BurnMessagesParams,
+    ConfigureNetworkParams, ContactsPayloadDto, CreateInviteParams, DeniabilityProofDto,
+    DesktopRpcRequest, DesktopRpcResponse, DraftSavedDto, ErrorDto, InitVaultParams,
+    InviteCreatedDto, ListMessagesParams, MessageAttachmentDto, MessageDetailDto,
+    MessagesPayloadDto, OverviewDto, QuarantinedIntrosPayloadDto, QueuedDto, ReadMessageParams,
+    RejectQuarantinedIntroParams, SaveDraftParams, ScrubAttachmentParams, ScrubbedAttachmentDto,
+    SendLoopbackDemoDropParams, SendMailParams, UnitDto, UnlockVaultParams, UpdateMessagesParams,
 };
 use crate::runtime::{DesktopDaemonRuntime, NetworkRuntimeConfig};
 use anonmail_airlock::{
     ensure_loopback,
     sanitizer::{
-        sanitize_filename, scrub_jpeg_metadata, scrub_png_metadata, SanitizedAttachment,
-        SanitizedEnvelope,
+        sanitize_attachment_content_type, sanitize_filename, scrub_jpeg_metadata,
+        scrub_png_metadata, SanitizedAttachment, SanitizedEnvelope,
     },
 };
 use anonmail_crypto::{
@@ -22,8 +23,10 @@ use anonmail_crypto::{
     DEFAULT_DOMAIN_BITS, DEFAULT_NUM_SLOTS,
 };
 use anonmail_daemon::{
-    clearnet::{fetch_clearnet_beacon, parse_clearnet_recipient},
+    clearnet::{fetch_clearnet_beacon_with_options, parse_clearnet_recipient},
+    engine::DEFAULT_EPOCH_MS,
     quorum_server::{current_unix_ms, epoch_from_unix_ms},
+    wire::format_pinned_endpoint,
 };
 use anonmail_vault::{
     ContactState, DeniableVault, DraftMessageInput, KdfPreset, MailFolder, MessageFilter,
@@ -31,8 +34,16 @@ use anonmail_vault::{
     DEFAULT_BLOCKS_PER_PARTITION,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 struct ControllerState {
     default_vault_path: String,
@@ -65,7 +76,7 @@ impl DesktopController {
     }
 
     pub async fn handle(&self, request: DesktopRpcRequest) -> DesktopRpcResponse {
-        match self.handle_inner(request).await {
+        match Box::pin(self.handle_inner(request)).await {
             Ok(resp) => resp,
             Err(message) => DesktopRpcResponse::Error(ErrorDto { message }),
         }
@@ -77,68 +88,77 @@ impl DesktopController {
                 let guard = self.inner.lock().await;
                 Ok(DesktopRpcResponse::Overview(build_overview(&guard)?))
             }
-            DesktopRpcRequest::InitVault(params) => self.init_vault(params).await,
-            DesktopRpcRequest::UnlockVault(params) => self.unlock_vault(params).await,
-            DesktopRpcRequest::LockVault(_) => self.lock_vault().await,
-            DesktopRpcRequest::ConfigureNetwork(params) => self.configure_network(params).await,
+            DesktopRpcRequest::InitVault(params) => Box::pin(self.init_vault(params)).await,
+            DesktopRpcRequest::UnlockVault(params) => Box::pin(self.unlock_vault(params)).await,
+            DesktopRpcRequest::LockVault(_) => Box::pin(self.lock_vault()).await,
+            DesktopRpcRequest::ConfigureNetwork(params) => {
+                Box::pin(self.configure_network(params)).await
+            }
             DesktopRpcRequest::ListMessages(params) => self.list_messages(params).await,
             DesktopRpcRequest::ReadMessage(params) => self.read_message(params).await,
             DesktopRpcRequest::UpdateMessages(params) => self.update_messages(params).await,
             DesktopRpcRequest::BurnMessages(params) => self.burn_messages(params).await,
             DesktopRpcRequest::SaveDraft(params) => self.save_draft(params).await,
-            DesktopRpcRequest::ScrubAttachmentPreview(params) => {
-                Ok(scrub_attachment_preview(params)?)
-            }
-            DesktopRpcRequest::SendMail(params) => self.send_mail(params).await,
+            DesktopRpcRequest::ScrubAttachmentPreview(params) => scrub_attachment_preview(params),
+            DesktopRpcRequest::SendMail(params) => Box::pin(self.send_mail(params)).await,
             DesktopRpcRequest::ListContacts(_) => self.list_contacts().await,
             DesktopRpcRequest::CreateInvite(params) => self.create_invite(params).await,
-            DesktopRpcRequest::AcceptInvite(params) => self.accept_invite(params).await,
+            DesktopRpcRequest::AcceptInvite(params) => Box::pin(self.accept_invite(params)).await,
+            DesktopRpcRequest::ListQuarantinedIntros(_) => self.list_quarantined_intros().await,
+            DesktopRpcRequest::ApproveQuarantinedIntro(params) => {
+                self.approve_quarantined_intro(params).await
+            }
+            DesktopRpcRequest::RejectQuarantinedIntro(params) => {
+                self.reject_quarantined_intro(params).await
+            }
             DesktopRpcRequest::VerifyDeniability(_) => self.verify_deniability().await,
             DesktopRpcRequest::SendLoopbackDemoDrop(params) => {
-                self.send_loopback_demo_drop(params).await
+                Box::pin(self.send_loopback_demo_drop(params)).await
             }
         }
     }
 
     async fn init_vault(&self, params: InitVaultParams) -> Result<DesktopRpcResponse, String> {
-        let vault_path_str = expand_tilde(&params.vault_path);
-        if vault_path_str.is_empty() {
-            return Err("vault_path is required".to_string());
+        let path = validate_new_vault_path(&params.vault_path)?;
+        let vault_path_str = path.to_string_lossy().into_owned();
+
+        let outer = Zeroizing::new(params.outer_pass.clone());
+        let inner = Zeroizing::new(params.inner_pass.clone());
+        if outer.is_empty() || inner.is_empty() {
+            return Err("both primary and secondary passphrases are required".to_string());
         }
-        if params.outer_pass.is_empty() || params.inner_pass.is_empty() {
-            return Err("both outer and inner passphrases are required".to_string());
-        }
-        if params.outer_pass == params.inner_pass {
-            return Err("outer decoy and inner real passphrases must differ".to_string());
+        if outer.as_str() == inner.as_str() {
+            return Err("primary and secondary passphrases must differ".to_string());
         }
 
-        let fast_kdf = params.fast_kdf.unwrap_or(false);
-        let kdf = if fast_kdf {
-            KdfPreset::FastTest
-        } else {
-            KdfPreset::Production
-        };
+        let kdf = resolve_kdf_preset(params.fast_kdf)?;
 
         let mut guard = self.inner.lock().await;
         if let Some(old_rt) = guard.runtime.take() {
             old_rt.shutdown_and_drop().await;
         }
 
-        let path = PathBuf::from(&vault_path_str);
-        let outer = params.outer_pass;
-        let inner = params.inner_pass;
+        let init_path = path.clone();
         let vault = tokio::task::spawn_blocking(move || -> Result<DeniableVault, String> {
-            DeniableVault::init(&path, &outer, &inner, DEFAULT_BLOCKS_PER_PARTITION, kdf)
+            if let Some(parent) = init_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed creating vault directory: {e}"))?;
+                }
+            }
+            DeniableVault::init(&init_path, &outer, &inner, DEFAULT_BLOCKS_PER_PARTITION, kdf)
                 .map_err(|e| e.to_string())?;
-            DeniableVault::open(&path, &inner, kdf).map_err(|e| e.to_string())
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(&init_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("failed setting 0600 permissions on vault: {e}"))?;
+            }
+            DeniableVault::open(&init_path, &inner, kdf).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| format!("vault initialization task failed: {e}"))??;
 
-        let net_cfg = NetworkRuntimeConfig {
-            epoch_ms: if fast_kdf { 2500 } else { 3000 },
-            ..NetworkRuntimeConfig::default()
-        };
+        let net_cfg = NetworkRuntimeConfig::default();
         let rt = DesktopDaemonRuntime::start(vault, vault_path_str, net_cfg).await?;
         guard.runtime = Some(rt);
         Ok(DesktopRpcResponse::Overview(build_overview(&guard)?))
@@ -149,7 +169,14 @@ impl DesktopController {
         if vault_path_str.is_empty() {
             return Err("vault_path is required".to_string());
         }
-        if params.passphrase.is_empty() {
+        if Path::new(&params.vault_path)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err("vault_path must not contain parent directory traversal (..)".to_string());
+        }
+        let passphrase = Zeroizing::new(params.passphrase.clone());
+        if passphrase.is_empty() {
             return Err("passphrase is required".to_string());
         }
         let path = PathBuf::from(&vault_path_str);
@@ -157,33 +184,22 @@ impl DesktopController {
             return Err(format!("vault file not found at {}", path.display()));
         }
 
-        let http_bind = parse_socket_or_default(params.http_bind.as_deref(), "127.0.0.1:0")?;
-        let smtp_bind = parse_optional_loopback_default(
-            params.smtp_bind.as_deref(),
-            Some("127.0.0.1:0".parse().unwrap()),
-        )?;
-        let imap_bind = parse_optional_loopback_default(
-            params.imap_bind.as_deref(),
-            Some("127.0.0.1:0".parse().unwrap()),
-        )?;
+        // Keep HTTP gateway, SMTP, and IMAP airlocks disabled unless explicitly configured.
+        let http_bind = parse_optional_socket(params.http_bind.as_deref())?;
+        let smtp_bind = parse_optional_loopback(params.smtp_bind.as_deref())?;
+        let imap_bind = parse_optional_loopback(params.imap_bind.as_deref())?;
         let quorum_pairs = match params.quorum_pairs {
             Some(ref inputs) if !inputs.is_empty() => parse_quorum_pair_inputs(inputs)?,
             _ => Vec::new(),
         };
 
-        let fast_kdf = params.fast_kdf.unwrap_or(false);
-        let kdf = if fast_kdf {
-            KdfPreset::FastTest
-        } else {
-            KdfPreset::Production
-        };
+        let kdf = resolve_kdf_preset(params.fast_kdf)?;
 
         let mut guard = self.inner.lock().await;
         if let Some(old_rt) = guard.runtime.take() {
             old_rt.shutdown_and_drop().await;
         }
 
-        let passphrase = params.passphrase;
         let vault = tokio::task::spawn_blocking(move || -> Result<DeniableVault, String> {
             DeniableVault::open(&path, &passphrase, kdf).map_err(|e| e.to_string())
         })
@@ -199,21 +215,25 @@ impl DesktopController {
             .or_else(|| vault.handle_beacon().map(|b| b.handle.clone()))
             .unwrap_or_else(|| "desktop".to_string());
 
-        let epoch_ms = params
-            .epoch_ms
-            .unwrap_or(if fast_kdf { 2500 } else { 3000 })
-            .max(50);
+        let epoch_ms = params.epoch_ms.unwrap_or(DEFAULT_EPOCH_MS).max(50);
 
         let net_cfg = NetworkRuntimeConfig {
             handle,
             http_bind,
-            public_url: params.public_url.unwrap_or_default().trim().to_string(),
+            public_url: params
+                .public_url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            public_quorum_urls: Vec::new(),
             smtp_bind,
             imap_bind,
             socks5_proxy: None,
             epoch_ms,
             domain_bits: DEFAULT_DOMAIN_BITS,
             quorum_pairs,
+            persist_beacon: false,
         };
         let rt = DesktopDaemonRuntime::start(vault, vault_path_str, net_cfg).await?;
         guard.runtime = Some(rt);
@@ -337,17 +357,13 @@ impl DesktopController {
 
         let attachments = body
             .attachments
-            .into_iter()
-            .map(|a| MessageAttachmentDto {
-                filename: a.filename,
-                content_type: a.content_type,
-                size_bytes: a.data.len(),
-                data_base64: BASE64_STD.encode(&a.data),
-            })
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| inspect_stored_attachment(a, idx + 1))
             .collect();
 
         let security_summary = if is_draft {
-            "Encrypted locally in active vault partition with XChaCha20-Poly1305.".to_string()
+            "Encrypted locally in vault with XChaCha20-Poly1305.".to_string()
         } else if burned_now {
             "Verified XChaCha20-Poly1305 AEAD, PQ ratchet, and designated-verifier MAC; vault blocks shredded with OS CSPRNG.".to_string()
         } else {
@@ -356,8 +372,8 @@ impl DesktopController {
 
         Ok(DesktopRpcResponse::MessageDetail(MessageDetailDto {
             meta: summary,
-            to_target: read_meta.to_target,
-            body_text: body.body_text,
+            to_target: read_meta.to_target.clone(),
+            body_text: body.body_text.clone(),
             attachments,
             burned_now,
             security_summary,
@@ -440,7 +456,7 @@ impl DesktopController {
             None | Some("") => None,
             Some(s) => Some(hex_decode_16(s).ok_or_else(|| "invalid draft_id_hex".to_string())?),
         };
-        let attachments = decode_and_scrub_attachments(&params.attachments, false)?;
+        let (attachments, _) = decode_and_scrub_attachments(&params.attachments, false)?;
 
         let guard = self.inner.lock().await;
         let rt = guard
@@ -482,13 +498,15 @@ impl DesktopController {
             None | Some("") => None,
             Some(s) => Some(hex_decode_16(s).ok_or_else(|| "invalid draft_id_hex".to_string())?),
         };
-        let vault_atts = decode_and_scrub_attachments(&params.attachments, true)?;
+        let (vault_atts, sanitized_flags) = decode_and_scrub_attachments(&params.attachments, true)?;
         let sanitized_atts: Vec<SanitizedAttachment> = vault_atts
             .iter()
-            .map(|a| SanitizedAttachment {
+            .zip(sanitized_flags)
+            .map(|(a, sanitized)| SanitizedAttachment {
                 filename: a.filename.clone(),
                 content_type: a.content_type.clone(),
                 data: a.data.clone(),
+                sanitized,
             })
             .collect();
 
@@ -549,6 +567,48 @@ impl DesktopController {
         }))
     }
 
+    async fn list_quarantined_intros(&self) -> Result<DesktopRpcResponse, String> {
+        let guard = self.inner.lock().await;
+        let rt = guard
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "vault is locked".to_string())?;
+        Ok(DesktopRpcResponse::QuarantinedIntros(
+            QuarantinedIntrosPayloadDto {
+                intros: rt.list_quarantined_intros()?,
+            },
+        ))
+    }
+
+    async fn approve_quarantined_intro(
+        &self,
+        params: ApproveQuarantinedIntroParams,
+    ) -> Result<DesktopRpcResponse, String> {
+        let guard = self.inner.lock().await;
+        let rt = guard
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "vault is locked".to_string())?;
+        let approved = rt.approve_quarantined_intro(
+            &params.intro_id_hex,
+            params.override_petname.as_deref(),
+        )?;
+        Ok(DesktopRpcResponse::ApprovedContact(approved))
+    }
+
+    async fn reject_quarantined_intro(
+        &self,
+        params: RejectQuarantinedIntroParams,
+    ) -> Result<DesktopRpcResponse, String> {
+        let guard = self.inner.lock().await;
+        let rt = guard
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "vault is locked".to_string())?;
+        rt.reject_quarantined_intro(&params.intro_id_hex)?;
+        Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
+    }
+
     async fn create_invite(
         &self,
         params: CreateInviteParams,
@@ -568,10 +628,23 @@ impl DesktopController {
             .shared
             .quorum_pairs
             .iter()
-            .map(|q| format!("{},{}", q.peer0_addr, q.peer1_addr))
+            .map(|q| {
+                format!(
+                    "{},{}",
+                    format_pinned_endpoint(&q.peer0_addr, &q.peer0_pubkey),
+                    format_pinned_endpoint(&q.peer1_addr, &q.peer1_pubkey)
+                )
+            })
             .collect();
-        let (pending, uri) =
-            PendingContactInvite::generate(hints.clone()).map_err(|e| e.to_string())?;
+        let (pending, uri, auth_token_hex) = if params.authenticated.unwrap_or(false) {
+            let (p, u, tok) = PendingContactInvite::generate_authenticated(hints.clone())
+                .map_err(|e| e.to_string())?;
+            (p, u, Some(hex_encode(&*tok)))
+        } else {
+            let (p, u) =
+                PendingContactInvite::generate(hints.clone()).map_err(|e| e.to_string())?;
+            (p, u, None)
+        };
         let now_ep = epoch_from_unix_ms(current_unix_ms(), rt.shared.epoch_ms);
 
         let mut v = rt
@@ -591,6 +664,7 @@ impl DesktopController {
         Ok(DesktopRpcResponse::InviteCreated(InviteCreatedDto {
             petname,
             uri,
+            auth_token_hex,
         }))
     }
 
@@ -603,29 +677,37 @@ impl DesktopController {
         if petname.is_empty() || uri_or_url.is_empty() {
             return Err("petname and invite URI or URL are required".to_string());
         }
+        let auth_token = match params.auth_token_hex.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(hex_str) => Some(Zeroizing::new(
+                hex_decode_32(hex_str).ok_or_else(|| "invalid 64-char auth token hex".to_string())?,
+            )),
+        };
 
-        let (socks5_proxy, sender_alias) = {
+        let (socks5_proxy, sender_alias, own_beacon_url) = {
             let guard = self.inner.lock().await;
             let rt = guard
                 .runtime
                 .as_ref()
                 .ok_or_else(|| "vault is locked".to_string())?;
-            let alias = rt
-                .shared
-                .vault
-                .lock()
-                .ok()
-                .and_then(|v| v.handle_beacon().map(|b| b.handle.clone()))
-                .unwrap_or_else(|| "desktop".to_string());
-            (rt.shared.socks5_proxy, alias)
+            (
+                rt.shared.socks5_proxy,
+                rt.shared.my_alias_hint(),
+                rt.beacon_url.clone(),
+            )
         };
 
         let maybe_parsed = parse_clearnet_recipient(&uri_or_url);
         let is_clearnet = maybe_parsed.is_some();
         let resolved_uri = if let Some(parsed) = maybe_parsed {
-            let beacon = fetch_clearnet_beacon(&parsed.beacon_url, socks5_proxy)
-                .await
-                .map_err(|e| format!("clearnet beacon lookup failed: {e}"))?;
+            let allow_loopback = own_beacon_url.as_deref() == Some(parsed.beacon_url.as_str());
+            let beacon = fetch_clearnet_beacon_with_options(
+                &parsed.beacon_url,
+                socks5_proxy,
+                allow_loopback,
+            )
+            .await
+            .map_err(|e| format!("clearnet beacon lookup failed: {e}"))?;
             beacon.invite_uri
         } else {
             uri_or_url
@@ -643,7 +725,7 @@ impl DesktopController {
         } else {
             String::new()
         };
-        rt.queue_intro(petname, resolved_uri, alias);
+        rt.queue_intro(petname, resolved_uri, alias, auth_token);
         Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
     }
 
@@ -693,6 +775,49 @@ pub async fn desktop_rpc(
     Ok(state.handle(request).await)
 }
 
+fn resolve_kdf_preset(fast_kdf: Option<bool>) -> Result<KdfPreset, String> {
+    if fast_kdf.unwrap_or(false) {
+        KdfPreset::FastTest
+            .params_with_gate(KdfPreset::FAST_TEST_ALLOWED)
+            .map_err(|_| {
+                "FastTest KDF is disabled in production builds; use Production KDF".to_string()
+            })?;
+        Ok(KdfPreset::FastTest)
+    } else {
+        Ok(KdfPreset::Production)
+    }
+}
+
+fn validate_new_vault_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("vault_path is required".to_string());
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("vault_path must not contain parent directory traversal (..)".to_string());
+    }
+    let expanded = expand_tilde(trimmed);
+    let path = PathBuf::from(&expanded);
+    let has_vault_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("vault"))
+        .unwrap_or(false);
+    if !has_vault_ext {
+        return Err("vault_path must end with a .vault extension".to_string());
+    }
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing file at {}; choose a new .vault path",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
 fn build_overview(guard: &ControllerState) -> Result<OverviewDto, String> {
     if let Some(rt) = &guard.runtime {
         rt.overview(&guard.default_vault_path)
@@ -704,20 +829,25 @@ fn build_overview(guard: &ControllerState) -> Result<OverviewDto, String> {
             active_partition: None,
             daemon_running: false,
             epoch_now: 0,
-            epoch_ms: 3000,
+            epoch_ms: DEFAULT_EPOCH_MS,
             last_sealed_epoch: None,
             real_ticks: 0,
             chaff_ticks: 0,
             queued_outbound_chunks: 0,
             quorum_pair_count: 0,
+            quorum_collocated: false,
+            quorum_collocation_warning: None,
             contact_count: 0,
+            quarantined_intro_count: 0,
             inbox_unread_count: 0,
             clearnet_url: None,
             email_alias: None,
             beacon_url: None,
             pq_fingerprint: None,
             smtp_addr: None,
+            smtp_auth_token: None,
             imap_addr: None,
+            imap_auth_token: None,
         })
     }
 }
@@ -735,30 +865,26 @@ fn expand_tilde(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn parse_socket_or_default(raw: Option<&str>, default_addr: &str) -> Result<SocketAddr, String> {
+fn parse_optional_socket(raw: Option<&str>) -> Result<Option<SocketAddr>, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(addr) if addr.eq_ignore_ascii_case("off") || addr.eq_ignore_ascii_case("disabled") => {
+            Ok(None)
+        }
         Some(addr) => addr
             .parse::<SocketAddr>()
+            .map(Some)
             .map_err(|e| format!("invalid socket address '{addr}': {e}")),
-        None => default_addr
-            .parse::<SocketAddr>()
-            .map_err(|e| format!("invalid default address '{default_addr}': {e}")),
+        None => Ok(None),
     }
 }
 
-fn parse_optional_loopback_default(
-    raw: Option<&str>,
-    default_addr: Option<SocketAddr>,
-) -> Result<Option<SocketAddr>, String> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(addr_str) => {
-            let addr = addr_str
-                .parse::<SocketAddr>()
-                .map_err(|e| format!("invalid socket address '{addr_str}': {e}"))?;
+fn parse_optional_loopback(raw: Option<&str>) -> Result<Option<SocketAddr>, String> {
+    match parse_optional_socket(raw)? {
+        Some(addr) => {
             ensure_loopback(addr).map_err(|e| e.to_string())?;
             Ok(Some(addr))
         }
-        None => Ok(default_addr),
+        None => Ok(None),
     }
 }
 
@@ -775,14 +901,31 @@ fn merge_network_config(
     }
     if let Some(http_raw) = params.http_bind {
         let trimmed = http_raw.trim();
-        if !trimmed.is_empty() {
-            next.http_bind = trimmed
-                .parse::<SocketAddr>()
-                .map_err(|e| format!("invalid http_bind '{trimmed}': {e}"))?;
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("disabled")
+        {
+            next.http_bind = None;
+        } else {
+            next.http_bind = Some(
+                trimmed
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid http_bind '{trimmed}': {e}"))?,
+            );
         }
     }
     if let Some(pub_url) = params.public_url {
         next.public_url = pub_url.trim().to_string();
+    }
+    if let Some(urls) = params.public_quorum_urls {
+        next.public_quorum_urls = urls
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+    }
+    if let Some(persist) = params.persist_beacon {
+        next.persist_beacon = persist;
     }
     if let Some(smtp_raw) = params.smtp_bind {
         let trimmed = smtp_raw.trim();
@@ -834,21 +977,66 @@ fn merge_network_config(
     Ok(next)
 }
 
-fn scrub_attachment_bytes(filename: &str, content_type: &str, raw: &[u8]) -> (String, Vec<u8>) {
-    let clean_name = sanitize_filename(Some(filename), 1);
-    let cleaned = if content_type.eq_ignore_ascii_case("image/jpeg")
-        || content_type.eq_ignore_ascii_case("image/jpg")
-        || raw.starts_with(&[0xFF, 0xD8])
-    {
-        scrub_jpeg_metadata(raw)
-    } else if content_type.eq_ignore_ascii_case("image/png")
-        || raw.starts_with(b"\x89PNG\r\n\x1a\n")
-    {
-        scrub_png_metadata(raw)
+fn scrub_attachment_bytes(
+    filename: &str,
+    content_type: &str,
+    raw: &[u8],
+    fallback_idx: usize,
+) -> Result<(String, String, Vec<u8>, bool), String> {
+    let clean_name = sanitize_filename(Some(filename), fallback_idx);
+    let safe_ct = sanitize_attachment_content_type(content_type);
+
+    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) || safe_ct == "image/jpeg" {
+        let cleaned = scrub_jpeg_metadata(raw)
+            .map_err(|e| format!("failed scrubbing JPEG attachment '{clean_name}': {e}"))?;
+        Ok((clean_name, "image/jpeg".to_string(), cleaned, true))
+    } else if raw.starts_with(b"\x89PNG\r\n\x1a\n") || safe_ct == "image/png" {
+        let cleaned = scrub_png_metadata(raw)
+            .map_err(|e| format!("failed scrubbing PNG attachment '{clean_name}': {e}"))?;
+        Ok((clean_name, "image/png".to_string(), cleaned, true))
+    } else if safe_ct == "text/plain" {
+        if std::str::from_utf8(raw).is_ok() {
+            Ok((clean_name, safe_ct, raw.to_vec(), true))
+        } else {
+            Ok((
+                clean_name,
+                "application/octet-stream".to_string(),
+                raw.to_vec(),
+                false,
+            ))
+        }
     } else {
-        raw.to_vec()
+        Ok((clean_name, safe_ct, raw.to_vec(), false))
+    }
+}
+
+fn inspect_stored_attachment(att: &VaultAttachment, fallback_idx: usize) -> MessageAttachmentDto {
+    let clean_name = sanitize_filename(Some(&att.filename), fallback_idx);
+    let safe_ct = sanitize_attachment_content_type(&att.content_type);
+
+    let (resolved_ct, sanitized) = if att.data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        let is_clean = scrub_jpeg_metadata(&att.data)
+            .map(|cleaned| cleaned == att.data)
+            .unwrap_or(false);
+        ("image/jpeg".to_string(), is_clean)
+    } else if att.data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let is_clean = scrub_png_metadata(&att.data)
+            .map(|cleaned| cleaned == att.data)
+            .unwrap_or(false);
+        ("image/png".to_string(), is_clean)
+    } else if safe_ct == "text/plain" && std::str::from_utf8(&att.data).is_ok() {
+        (safe_ct, true)
+    } else {
+        (safe_ct, false)
     };
-    (clean_name, cleaned)
+
+    MessageAttachmentDto {
+        filename: clean_name,
+        content_type: resolved_ct,
+        size_bytes: att.data.len(),
+        data_base64: BASE64_STD.encode(&att.data),
+        sanitized,
+    }
 }
 
 fn scrub_attachment_preview(params: ScrubAttachmentParams) -> Result<DesktopRpcResponse, String> {
@@ -856,19 +1044,20 @@ fn scrub_attachment_preview(params: ScrubAttachmentParams) -> Result<DesktopRpcR
         .decode(params.data_base64.trim())
         .map_err(|e| format!("invalid attachment base64: {e}"))?;
     let original_bytes = raw.len();
-    let (clean_name, cleaned) =
-        scrub_attachment_bytes(&params.filename, &params.content_type, &raw);
+    let (clean_name, safe_ct, cleaned, sanitized) =
+        scrub_attachment_bytes(&params.filename, &params.content_type, &raw, 1)?;
     let cleaned_bytes = cleaned.len();
-    let metadata_stripped = cleaned != raw;
+    let metadata_stripped = sanitized && cleaned != raw;
 
     Ok(DesktopRpcResponse::ScrubbedAttachment(
         ScrubbedAttachmentDto {
             filename: clean_name,
-            content_type: params.content_type,
+            content_type: safe_ct,
             data_base64: BASE64_STD.encode(&cleaned),
             original_bytes,
             cleaned_bytes,
             metadata_stripped,
+            sanitized,
         },
     ))
 }
@@ -876,29 +1065,31 @@ fn scrub_attachment_preview(params: ScrubAttachmentParams) -> Result<DesktopRpcR
 fn decode_and_scrub_attachments(
     inputs: &[AttachmentInputDto],
     scrub: bool,
-) -> Result<Vec<VaultAttachment>, String> {
+) -> Result<(Vec<VaultAttachment>, Vec<bool>), String> {
     let mut out = Vec::with_capacity(inputs.len());
+    let mut sanitized_flags = Vec::with_capacity(inputs.len());
     for (idx, att) in inputs.iter().enumerate() {
         let raw = BASE64_STD
             .decode(att.data_base64.trim())
             .map_err(|e| format!("invalid attachment '{}' base64: {e}", att.filename))?;
-        let (clean_name, data) = if scrub {
-            scrub_attachment_bytes(&att.filename, &att.content_type, &raw)
+        let (clean_name, content_type, data, sanitized) = if scrub {
+            scrub_attachment_bytes(&att.filename, &att.content_type, &raw, idx + 1)?
         } else {
-            (sanitize_filename(Some(&att.filename), idx + 1), raw)
-        };
-        let content_type = if att.content_type.trim().is_empty() {
-            "application/octet-stream".to_string()
-        } else {
-            att.content_type.trim().to_string()
+            (
+                sanitize_filename(Some(&att.filename), idx + 1),
+                sanitize_attachment_content_type(&att.content_type),
+                raw,
+                false,
+            )
         };
         out.push(VaultAttachment {
             filename: clean_name,
             content_type,
             data,
         });
+        sanitized_flags.push(sanitized);
     }
-    Ok(out)
+    Ok((out, sanitized_flags))
 }
 
 fn run_verify_deniability(epoch: u64) -> Result<DeniabilityProofDto, String> {
@@ -907,13 +1098,13 @@ fn run_verify_deniability(epoch: u64) -> Result<DeniabilityProofDto, String> {
         PendingContactInvite::generate(vec!["127.0.0.1:7100".into()]).map_err(|e| e.to_string())?;
     let accepted = BilateralRatchet::accept_invite(&uri, base_epoch, DEFAULT_NUM_SLOTS)
         .map_err(|e| e.to_string())?;
-    let mut bob = accepted.ratchet;
+    let bob = accepted.ratchet;
     let mut alice = pending
         .complete_from_intro_purb(&accepted.intro_purb, base_epoch, DEFAULT_NUM_SLOTS)
         .map_err(|e| e.to_string())?;
 
     let text = b"Message verified by designated symmetric MAC without non-repudiation";
-    let (msg_id, merkle_root, slices) = plan_purb_chunks(text).map_err(|e| e.to_string())?;
+    let (msg_id, merkle_root, slices) = plan_purb_chunks(text, 0).map_err(|e| e.to_string())?;
     let send_mat = alice
         .derive_send_for_epoch(epoch, DEFAULT_NUM_SLOTS)
         .map_err(|e| e.to_string())?;
@@ -921,6 +1112,7 @@ fn run_verify_deniability(epoch: u64) -> Result<DeniabilityProofDto, String> {
     let genuine_purb = seal_purb_chunk(
         &send_mat.purb_key,
         &send_mat.dv_mac_key,
+        epoch,
         msg_id,
         0,
         1,
@@ -932,7 +1124,7 @@ fn run_verify_deniability(epoch: u64) -> Result<DeniabilityProofDto, String> {
     .map_err(|e| e.to_string())?;
 
     let forged_text = b"Transcript constructed entirely by recipient using shared recv MAC key";
-    let (f_id, f_root, f_slices) = plan_purb_chunks(forged_text).map_err(|e| e.to_string())?;
+    let (f_id, f_root, f_slices) = plan_purb_chunks(forged_text, 0).map_err(|e| e.to_string())?;
     let forged_purb = bob
         .forge_incoming_purb_as_recipient(
             epoch,
@@ -943,6 +1135,8 @@ fn run_verify_deniability(epoch: u64) -> Result<DeniabilityProofDto, String> {
             0,
             f_root,
             &f_slices[0],
+            None,
+            false,
         )
         .map_err(|e| e.to_string())?;
 
@@ -951,10 +1145,10 @@ fn run_verify_deniability(epoch: u64) -> Result<DeniabilityProofDto, String> {
         .map_err(|e| e.to_string())?;
     let genuine_verified = bob_recv
         .iter()
-        .any(|c| open_purb_chunk(&genuine_purb, &c.purb_key, &c.dv_mac_key).is_ok());
+        .any(|c| open_purb_chunk(&genuine_purb, &c.purb_key, &c.dv_mac_key, epoch).is_ok());
     let forged_verified = bob_recv
         .iter()
-        .any(|c| open_purb_chunk(&forged_purb, &c.purb_key, &c.dv_mac_key).is_ok());
+        .any(|c| open_purb_chunk(&forged_purb, &c.purb_key, &c.dv_mac_key, epoch).is_ok());
     let passed = genuine_verified && forged_verified;
 
     Ok(DeniabilityProofDto {

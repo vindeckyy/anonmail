@@ -1,0 +1,1102 @@
+use anonmail_crypto::{
+    locked_mem::LockedEpochSlab,
+    pir::{eval_pir_batch, PirQueryPair, FIXED_PIR_BATCH_SIZE},
+    vdpf::VdpfKey,
+    DEFAULT_DOMAIN_BITS, PURB_LEN,
+};
+use anonmail_daemon::{
+    clearnet::quorum_rpc_exchange,
+    engine::{ControlRequest, ControlResponse, DaemonConfig, DaemonEngine, QuorumPairConfig},
+    quorum_server::{
+        commit_accum_slab, commit_fill_seed, derive_baseline_cover_mask, derive_empty_slot_pad,
+        hash_sealed_slab, hash_write_set, QuorumPeerHandle, QuorumPeerServer, QuorumSealMessage,
+        QuorumWireMessage,
+    },
+    wire::{
+        client_pir_req_frame, connect_raw_or_socks5_isolated, quorum_seal_max_frame, NoiseStream,
+        Socks5Isolation, WireError, CLIENT_WRITE_REQ_FRAME,
+    },
+};
+use anonmail_vault::{DeniableVault, KdfPreset, MIN_BLOCKS_PER_PARTITION};
+use rand_core::{OsRng, RngCore};
+use std::{
+    net::Ipv6Addr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::watch,
+};
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+
+fn temp_path(name: &str, ext: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("anonmail_wq_{name}_{nanos}.{ext}"))
+}
+
+async fn start_quorum_pair_with_bits(
+    shut: &watch::Receiver<bool>,
+    domain_bits: u8,
+) -> (QuorumPairConfig, QuorumPeerHandle, QuorumPeerHandle) {
+    let p1 = QuorumPeerServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        1,
+        String::new(),
+        500,
+        domain_bits,
+        32,
+    )
+    .await
+    .unwrap();
+    let p1_addr = p1.local_addr().to_string();
+    let p1_seal = p1.seal_local_addr().to_string();
+    let p1_pub = p1.transport_pub();
+    let p1_handle = p1.handle();
+
+    let p0 = QuorumPeerServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        0,
+        String::new(),
+        500,
+        domain_bits,
+        32,
+    )
+    .await
+    .unwrap();
+    let p0_addr = p0.local_addr().to_string();
+    let p0_seal = p0.seal_local_addr().to_string();
+    let p0_pub = p0.transport_pub();
+    let p0_handle = p0.handle();
+
+    p0.set_partner_peer(p1_seal, p1_pub).await.unwrap();
+    p1.set_partner_peer(p0_seal, p0_pub).await.unwrap();
+
+    let shut1 = shut.clone();
+    tokio::spawn(async move {
+        let _ = p1.run(false, shut1).await;
+    });
+    let shut0 = shut.clone();
+    tokio::spawn(async move {
+        let _ = p0.run(false, shut0).await;
+    });
+
+    (
+        QuorumPairConfig {
+            pair_id: format!("pair-{p0_addr}"),
+            peer0_addr: p0_addr,
+            peer0_pubkey: p0_pub,
+            peer1_addr: p1_addr,
+            peer1_pubkey: p1_pub,
+        },
+        p0_handle,
+        p1_handle,
+    )
+}
+
+async fn submit_write_pair(
+    pair: &QuorumPairConfig,
+    epoch: u64,
+    write_id: [u8; 16],
+    k0: VdpfKey,
+    k1: VdpfKey,
+) -> (bool, bool) {
+    let r0 = quorum_rpc_exchange(
+        &pair.peer0_addr,
+        &pair.peer0_pubkey,
+        &QuorumWireMessage::SubmitWrite {
+            epoch,
+            write_id,
+            key: k0,
+        },
+        CLIENT_WRITE_REQ_FRAME,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let r1 = quorum_rpc_exchange(
+        &pair.peer1_addr,
+        &pair.peer1_pubkey,
+        &QuorumWireMessage::SubmitWrite {
+            epoch,
+            write_id,
+            key: k1,
+        },
+        CLIENT_WRITE_REQ_FRAME,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let a0 = matches!(r0, QuorumWireMessage::WriteAck { accepted: true, .. });
+    let a1 = matches!(r1, QuorumWireMessage::WriteAck { accepted: true, .. });
+    (a0, a1)
+}
+
+#[tokio::test]
+async fn finding_02_poc_2a_mitm_and_wrong_key_rejected() {
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, _h0, _h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+
+    // 1. Active MITM proxy terminating NoiseStream with its own static key must be rejected.
+    let mitm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mitm_addr = mitm_listener.local_addr().unwrap();
+    let mut mitm_sec = [0u8; 32];
+    OsRng.fill_bytes(&mut mitm_sec);
+    let mitm_task = tokio::spawn(async move {
+        let (sock, _) = mitm_listener.accept().await.unwrap();
+        NoiseStream::accept_authenticated(sock, &mitm_sec, 8192).await
+    });
+
+    let client_res = NoiseStream::connect_authenticated(
+        &mitm_addr.to_string(),
+        &pair.peer0_pubkey,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        client_res.is_err(),
+        "client pinned to honest peer key must reject active MITM"
+    );
+    let mitm_res = mitm_task.await.unwrap();
+    assert!(
+        matches!(mitm_res, Err(WireError::AuthenticationFailed)),
+        "MITM without honest static secret must fail client tag verification"
+    );
+
+    // 2. Connecting directly to honest Peer 0 with a mismatched pinned key must fail closed.
+    let mut wrong_sec = [0u8; 32];
+    OsRng.fill_bytes(&mut wrong_sec);
+    let wrong_pub = X25519Public::from(&X25519Secret::from(wrong_sec)).to_bytes();
+    let bad_pin =
+        NoiseStream::connect_authenticated(&pair.peer0_addr, &wrong_pub, None, None, None).await;
+    assert!(bad_pin.is_err());
+
+    let _ = shut_tx.send(true);
+}
+
+#[tokio::test]
+async fn finding_03_poc_f_dn_03_selective_proof_isolation_rejected_both_directions() {
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, h0, h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+    let num_slots = 1usize << DEFAULT_DOMAIN_BITS;
+    let epoch = 300u64;
+
+    // Submit 3 honest writes to both Peer 0 and Peer 1.
+    let mut writes = Vec::new();
+    for i in 0u8..3 {
+        let mut payload = [0u8; PURB_LEN];
+        payload.fill(0x20 + i);
+        let (k0, k1) = VdpfKey::generate_write(10 + i as usize, DEFAULT_DOMAIN_BITS, &payload).unwrap();
+        let write_id = [0xA0 + i; 16];
+        let mut d0 = LockedEpochSlab::new(num_slots);
+        let (pi0, cw0) = k0.eval_and_prove_for_peer(0, d0.slots_mut()).unwrap();
+        assert_eq!(submit_write_pair(&pair, epoch, write_id, k0, k1).await, (true, true));
+        writes.push((write_id, pi0, cw0, d0));
+    }
+
+    // Direction (a): Malicious Peer 0 connects to honest Peer 1 over Noise-KK and reveals only 1 of 3 writes.
+    {
+        let (p0_sec, _) = h0.transport_sec_and_pub().await;
+        let p1_seal = h1.seal_local_addr().to_string();
+        let mut conn = NoiseStream::connect_mutual(
+            &p1_seal,
+            &p0_sec,
+            &pair.peer1_pubkey,
+            None,
+            None,
+            quorum_seal_max_frame(DEFAULT_DOMAIN_BITS).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let only_victim = vec![(writes[0].0, writes[0].1, writes[0].2)];
+        let fill_seed_0 = [0x11u8; 32];
+        let accum_nonce_0 = [0x22u8; 32];
+        conn.send_var(&QuorumSealMessage::SealCommit {
+            epoch,
+            write_set_hash: hash_write_set(epoch, &only_victim),
+            accum_commit: commit_accum_slab(epoch, &writes[0].3, &accum_nonce_0),
+            fill_seed_commit: commit_fill_seed(epoch, &fill_seed_0),
+            write_count: 1,
+        })
+        .await
+        .unwrap();
+        let commit_resp: QuorumSealMessage = conn.recv().await.unwrap();
+        assert!(matches!(
+            commit_resp,
+            QuorumSealMessage::SealCommitResp { accepted: true, .. }
+        ));
+
+        conn.send_var(&QuorumSealMessage::SealExchange {
+            epoch,
+            peer0_proofs: only_victim,
+            fill_seed_0,
+            accum_nonce_0,
+        })
+        .await
+        .unwrap();
+        let exch_resp: QuorumSealMessage = conn.recv().await.unwrap();
+        match &exch_resp {
+            QuorumSealMessage::SealExchangeResp {
+                accepted,
+                accum_1_flat,
+                ..
+            } => {
+                assert!(
+                    !*accepted,
+                    "honest Peer 1 must reject selective-proof isolation (1 of 3 writes)"
+                );
+                assert!(
+                    accum_1_flat.is_empty(),
+                    "honest Peer 1 must not release accumulator on rejected seal"
+                );
+            }
+            other => panic!("unexpected seal exchange response: {other:?}"),
+        }
+    }
+
+    // Direction (b): Malicious Peer 1 returns degenerate zero accum_1_flat to honest Peer 0.
+    {
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_addr = rogue_listener.local_addr().unwrap();
+        let mut rogue_sec = [0u8; 32];
+        OsRng.fill_bytes(&mut rogue_sec);
+        let rogue_pub = X25519Public::from(&X25519Secret::from(rogue_sec)).to_bytes();
+
+        let p0_honest = QuorumPeerServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0,
+            String::new(),
+            500,
+            DEFAULT_DOMAIN_BITS,
+            32,
+        )
+        .await
+        .unwrap();
+        let p0_honest_pub = p0_honest.transport_pub();
+        let p0_honest_handle = p0_honest.handle();
+        p0_honest
+            .set_partner_peer(rogue_addr.to_string(), rogue_pub)
+            .await
+            .unwrap();
+        let shut_p0 = shut_rx.clone();
+        tokio::spawn(async move {
+            let _ = p0_honest.run(false, shut_p0).await;
+        });
+
+        // Submit 3 writes to honest Peer 0.
+        let mut honest_proofs = Vec::new();
+        for i in 0u8..3 {
+            let mut payload = [0u8; PURB_LEN];
+            payload.fill(0x50 + i);
+            let (k0, _) =
+                VdpfKey::generate_write(40 + i as usize, DEFAULT_DOMAIN_BITS, &payload).unwrap();
+            let write_id = [0xB0 + i; 16];
+            let mut d0 = LockedEpochSlab::new(num_slots);
+            let (pi0, cw0) = k0.eval_and_prove_for_peer(0, d0.slots_mut()).unwrap();
+            honest_proofs.push((write_id, pi0, cw0));
+            let resp = p0_honest_handle
+                .dispatch_wire(QuorumWireMessage::SubmitWrite {
+                    epoch: 301,
+                    write_id,
+                    key: k0,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                resp.0,
+                QuorumWireMessage::WriteAck { accepted: true, .. }
+            ));
+        }
+        honest_proofs.sort_unstable_by_key(|p| p.0);
+        let rogue_proofs = honest_proofs.clone();
+
+        let rogue_task = tokio::spawn(async move {
+            let (sock, _) = rogue_listener.accept().await.unwrap();
+            let mut conn = NoiseStream::accept_mutual(
+                sock,
+                &rogue_sec,
+                &p0_honest_pub,
+                quorum_seal_max_frame(DEFAULT_DOMAIN_BITS).unwrap(),
+            )
+            .await
+            .unwrap();
+            let _commit: QuorumSealMessage = conn.recv().await.unwrap();
+            let fill_seed_1 = [0x33u8; 32];
+            let nonce_1 = [0x44u8; 32];
+            let zero_slab = LockedEpochSlab::new(num_slots);
+            conn.send_var(&QuorumSealMessage::SealCommitResp {
+                accepted: true,
+                write_set_hash: hash_write_set(301, &rogue_proofs),
+                accum_commit: commit_accum_slab(301, &zero_slab, &nonce_1),
+                fill_seed_commit: commit_fill_seed(301, &fill_seed_1),
+                write_count: rogue_proofs.len() as u32,
+            })
+            .await
+            .unwrap();
+            let _exch: QuorumSealMessage = conn.recv().await.unwrap();
+            // Return all-zero accum_1_flat attempting PoC-F-DN-03(b).
+            conn.send_var(&QuorumSealMessage::SealExchangeResp {
+                accepted: true,
+                peer1_proofs: rogue_proofs,
+                accum_1_flat: vec![0u8; num_slots * PURB_LEN],
+                fill_seed_1,
+                accum_nonce_1: nonce_1,
+            })
+            .await
+            .unwrap();
+            // Honest Peer 0 must abort without sending SealFinalize!
+            let next = conn.recv::<QuorumSealMessage>().await;
+            assert!(
+                next.is_err(),
+                "honest Peer 0 must abort and never transmit accum_0_flat"
+            );
+        });
+
+        let seal_err = p0_honest_handle.seal_epoch(301).await;
+        assert!(
+            seal_err.is_err(),
+            "honest Peer 0 must reject zero accum_1_flat from malicious Peer 1"
+        );
+        rogue_task.await.unwrap();
+    }
+
+    let _ = shut_tx.send(true);
+}
+
+#[tokio::test]
+async fn finding_04_poc_2b_and_f_dn_02_seal_rpc_isolated_and_u64_max_blocked() {
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, h0, h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+
+    // 1. Sending a serialized QuorumSealMessage to Peer 1's PUBLIC client port must fail.
+    {
+        let mut s = NoiseStream::connect_authenticated(
+            &pair.peer1_addr,
+            &pair.peer1_pubkey,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        s.send_var(&QuorumSealMessage::SealCommit {
+            epoch: u64::MAX,
+            write_set_hash: [0u8; 32],
+            accum_commit: [0u8; 32],
+            fill_seed_commit: [0u8; 32],
+            write_count: 0,
+        })
+        .await
+        .unwrap();
+        let resp = s.recv::<QuorumSealMessage>().await;
+        assert!(
+            resp.is_err(),
+            "public client port must never process sealing RPCs"
+        );
+    }
+
+    // 2. Unpinned attacker connecting to Peer 1's dedicated seal listener fails Noise-KK auth.
+    {
+        let mut attacker_sec = [0u8; 32];
+        OsRng.fill_bytes(&mut attacker_sec);
+        let res = NoiseStream::connect_mutual(
+            &h1.seal_local_addr().to_string(),
+            &attacker_sec,
+            &pair.peer1_pubkey,
+            None,
+            None,
+            quorum_seal_max_frame(DEFAULT_DOMAIN_BITS).unwrap(),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "unpinned caller must fail Noise-KK mutual authentication on seal port"
+        );
+    }
+
+    // 3. Even authenticated Peer 0 attempting epoch = u64::MAX is rejected by epoch bounds.
+    {
+        let (p0_sec, _) = h0.transport_sec_and_pub().await;
+        let mut conn = NoiseStream::connect_mutual(
+            &h1.seal_local_addr().to_string(),
+            &p0_sec,
+            &pair.peer1_pubkey,
+            None,
+            None,
+            quorum_seal_max_frame(DEFAULT_DOMAIN_BITS).unwrap(),
+        )
+        .await
+        .unwrap();
+        conn.send_var(&QuorumSealMessage::SealCommit {
+            epoch: u64::MAX,
+            write_set_hash: [0u8; 32],
+            accum_commit: [0u8; 32],
+            fill_seed_commit: [0u8; 32],
+            write_count: 0,
+        })
+        .await
+        .unwrap();
+        let resp: QuorumSealMessage = conn.recv().await.unwrap();
+        assert!(matches!(
+            resp,
+            QuorumSealMessage::SealCommitResp {
+                accepted: false,
+                ..
+            }
+        ));
+    }
+
+    // Honest write for normal epoch 500 still succeeds (not locked out by u64::MAX!).
+    let (k0, k1) = VdpfKey::generate_chaff(DEFAULT_DOMAIN_BITS).unwrap();
+    assert_eq!(
+        submit_write_pair(&pair, 500, [0x77u8; 16], k0, k1).await,
+        (true, true)
+    );
+
+    let _ = shut_tx.send(true);
+}
+
+#[tokio::test]
+async fn finding_12_empty_slot_fill_tamper_rejected_and_seal_retry_preserves_writes() {
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, h0, h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+    let num_slots = 1usize << DEFAULT_DOMAIN_BITS;
+    let epoch = 400u64;
+
+    let mut real_payload = [0u8; PURB_LEN];
+    real_payload.fill(0xAB);
+    let (k0, k1) = VdpfKey::generate_write(17, DEFAULT_DOMAIN_BITS, &real_payload).unwrap();
+    let write_id = [0xCDu8; 16];
+    let mut d0 = LockedEpochSlab::new(num_slots);
+    let (pi0, cw0) = k0.eval_and_prove_for_peer(0, d0.slots_mut()).unwrap();
+    assert_eq!(
+        submit_write_pair(&pair, epoch, write_id, k0, k1).await,
+        (true, true)
+    );
+
+    // 1. Tamper with sealed_slab_hash / empty-slot fill in SealFinalize -> Peer 1 must reject!
+    {
+        let (p0_sec, _) = h0.transport_sec_and_pub().await;
+        let mut conn = NoiseStream::connect_mutual(
+            &h1.seal_local_addr().to_string(),
+            &p0_sec,
+            &pair.peer1_pubkey,
+            None,
+            None,
+            quorum_seal_max_frame(DEFAULT_DOMAIN_BITS).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let proofs = vec![(write_id, pi0, cw0)];
+        let fill_seed_0 = [0x51u8; 32];
+        let accum_nonce_0 = [0x61u8; 32];
+        conn.send_var(&QuorumSealMessage::SealCommit {
+            epoch,
+            write_set_hash: hash_write_set(epoch, &proofs),
+            accum_commit: commit_accum_slab(epoch, &d0, &accum_nonce_0),
+            fill_seed_commit: commit_fill_seed(epoch, &fill_seed_0),
+            write_count: 1,
+        })
+        .await
+        .unwrap();
+        let _: QuorumSealMessage = conn.recv().await.unwrap();
+
+        conn.send_var(&QuorumSealMessage::SealExchange {
+            epoch,
+            peer0_proofs: proofs,
+            fill_seed_0,
+            accum_nonce_0,
+        })
+        .await
+        .unwrap();
+        let exch: QuorumSealMessage = conn.recv().await.unwrap();
+        let fill_seed_1 = match exch {
+            QuorumSealMessage::SealExchangeResp {
+                accepted: true,
+                fill_seed_1,
+                ..
+            } => fill_seed_1,
+            other => panic!("unexpected exchange response: {other:?}"),
+        };
+
+        let baseline = derive_baseline_cover_mask(&fill_seed_0, &fill_seed_1, epoch, num_slots);
+        let mut masked_0 = Vec::with_capacity(num_slots * PURB_LEN);
+        for (idx, slot) in d0.slots().iter().enumerate() {
+            let off = idx * PURB_LEN;
+            for (b, &m) in slot.iter().zip(baseline[off..off + PURB_LEN].iter()) {
+                masked_0.push(*b ^ m);
+            }
+        }
+        // Flip an empty slot unilaterally (wrong sealed_slab_hash) -> Peer 1 must reject!
+        let mut forged_slab = LockedEpochSlab::new(num_slots);
+        for (idx, slot) in forged_slab.slots_mut().iter_mut().enumerate() {
+            *slot = derive_empty_slot_pad(&fill_seed_0, &fill_seed_1, epoch, idx);
+        }
+        forged_slab.slots_mut()[0][0] ^= 0xFF;
+
+        conn.send_var(&QuorumSealMessage::SealFinalize {
+            epoch,
+            accum_0_flat: masked_0,
+            sealed_slab_hash: hash_sealed_slab(epoch, &forged_slab),
+        })
+        .await
+        .unwrap();
+        let ack: QuorumSealMessage = conn.recv().await.unwrap();
+        assert!(matches!(
+            ack,
+            QuorumSealMessage::SealFinalizeAck { accepted: false }
+        ));
+    }
+
+    // 2. Retry safety: Peer 1 retained pending_writes[epoch] after aborted seal, so honest seal succeeds!
+    h0.seal_epoch(epoch).await.unwrap();
+    let snap1 = h1.subpoena_snapshot().await;
+    assert_eq!(snap1.accepted_writes_per_epoch.get(&epoch), Some(&1));
+
+    // Verify slot 17 holds the exact original payload via PIR.
+    let (m0, m1) = PirQueryPair::generate(17, num_slots).unwrap();
+    let mut b0 = vec![m0];
+    let mut b1 = vec![m1];
+    for _ in 1..FIXED_PIR_BATCH_SIZE {
+        let (c0, c1) = PirQueryPair::generate_chaff(num_slots).unwrap();
+        b0.push(c0);
+        b1.push(c1);
+    }
+    let frame_cap = client_pir_req_frame(DEFAULT_DOMAIN_BITS).unwrap();
+    let r0 = quorum_rpc_exchange(
+        &pair.peer0_addr,
+        &pair.peer0_pubkey,
+        &QuorumWireMessage::QueryPirBatch { epoch, masks: b0 },
+        frame_cap,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let r1 = quorum_rpc_exchange(
+        &pair.peer1_addr,
+        &pair.peer1_pubkey,
+        &QuorumWireMessage::QueryPirBatch { epoch, masks: b1 },
+        frame_cap,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    match (r0, r1) {
+        (
+            QuorumWireMessage::PirBatchResponse {
+                sealed: true,
+                responses: v0,
+                ..
+            },
+            QuorumWireMessage::PirBatchResponse {
+                sealed: true,
+                responses: v1,
+                ..
+            },
+        ) => {
+            let combined: Vec<u8> = v0[0].iter().zip(v1[0].iter()).map(|(a, b)| a ^ b).collect();
+            assert_eq!(combined.as_slice(), &real_payload[..]);
+        }
+        other => panic!("unexpected PIR response: {other:?}"),
+    }
+
+    let _ = shut_tx.send(true);
+}
+
+#[tokio::test]
+async fn finding_16_dos_invalid_pir_batch_oversized_frame_and_domain_bits_validation() {
+    // 1. Invalid domain_bits must fail with Config error, never panic on 1usize << 64.
+    let bad_64 = QuorumPeerServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        0,
+        String::new(),
+        500,
+        64,
+        32,
+    )
+    .await;
+    assert!(bad_64.is_err());
+    let bad_2 = QuorumPeerServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        0,
+        String::new(),
+        500,
+        2,
+        32,
+    )
+    .await;
+    assert!(bad_2.is_err());
+
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, h0, _h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+
+    // 2. QueryPirBatch with masks.len() != FIXED_PIR_BATCH_SIZE must be rejected pre-lock.
+    let bad_pir = h0
+        .dispatch_wire(QuorumWireMessage::QueryPirBatch {
+            epoch: 100,
+            masks: vec![vec![0u8; 128]; 500],
+        })
+        .await;
+    assert!(bad_pir.is_none());
+
+    // 3. Oversized TCP wire frame length header rejected without pre-allocating 32 MiB.
+    let mut s = NoiseStream::connect_authenticated(
+        &pair.peer0_addr,
+        &pair.peer0_pubkey,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let giant_msg = QuorumWireMessage::QueryPirBatch {
+        epoch: 100,
+        masks: vec![vec![0u8; 4096]; 4],
+    };
+    let _ = s.send_var(&giant_msg).await;
+    let recv_res = s.recv::<QuorumWireMessage>().await;
+    assert!(
+        recv_res.is_err(),
+        "server must close connection on oversized client frame"
+    );
+
+    // Confirm eval_pir_batch enforces FIXED_PIR_BATCH_SIZE directly too.
+    let slab = LockedEpochSlab::new(1usize << DEFAULT_DOMAIN_BITS);
+    assert!(eval_pir_batch(slab.slots(), &vec![vec![0u8; 128]; 2]).is_err());
+
+    let _ = shut_tx.send(true);
+}
+
+#[tokio::test]
+async fn finding_31_wire_low_order_and_non_canonical_x25519_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut s_sec = [0u8; 32];
+    OsRng.fill_bytes(&mut s_sec);
+
+    let srv = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        NoiseStream::accept_authenticated(sock, &s_sec, 4096).await
+    });
+
+    // Send all-zero low-order X25519 pubkey [0u8; 32] + random salt + dummy tag.
+    let mut raw = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut bogus_hello = [0u8; 80];
+    bogus_hello[32..80].fill(0x42);
+    raw.write_all(&bogus_hello).await.unwrap();
+    let mut reply_buf = [0u8; 16];
+    let n = raw.read(&mut reply_buf).await.unwrap();
+    assert_eq!(n, 0, "server must close stream with zero reply on [0u8; 32]");
+
+    let srv_res = srv.await.unwrap();
+    assert!(matches!(srv_res, Err(WireError::InvalidKey)));
+}
+
+#[tokio::test]
+async fn finding_33_dynamic_pir_frame_domain_bits_11_roundtrip() {
+    let domain_bits = 11u8;
+    assert!(client_pir_req_frame(domain_bits).unwrap() > 1024);
+
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, h0, _h1) = start_quorum_pair_with_bits(&shut_rx, domain_bits).await;
+
+    let alice_vp = temp_path("d11_alice", "vault");
+    let bob_vp = temp_path("d11_bob", "vault");
+    for vp in [&alice_vp, &bob_vp] {
+        DeniableVault::init(
+            vp,
+            "decoy-d11",
+            "real-d11",
+            MIN_BLOCKS_PER_PARTITION * 2,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
+    }
+    let alice_v = DeniableVault::open(&alice_vp, "real-d11", KdfPreset::FastTest).unwrap();
+    let bob_v = DeniableVault::open(&bob_vp, "real-d11", KdfPreset::FastTest).unwrap();
+
+    let mut cfg_a = DaemonConfig::safe_defaults(vec![pair.clone()]);
+    cfg_a.epoch_ms = 500;
+    cfg_a.domain_bits = domain_bits;
+    let alice = DaemonEngine::new(alice_v, cfg_a, None).await.unwrap();
+
+    let mut cfg_b = DaemonConfig::safe_defaults(vec![pair]);
+    cfg_b.epoch_ms = 500;
+    cfg_b.domain_bits = domain_bits;
+    let bob = DaemonEngine::new(bob_v, cfg_b, None).await.unwrap();
+
+    let uri = match alice
+        .execute_control(ControlRequest::CreateInvite {
+            petname: "bob".into(),
+        })
+        .await
+    {
+        ControlResponse::OkInvite { uri } => uri,
+        other => panic!("unexpected invite: {other:?}"),
+    };
+    assert!(matches!(
+        bob.execute_control(ControlRequest::AcceptInvite {
+            petname: "alice".into(),
+            uri,
+        })
+        .await,
+        ControlResponse::OkUnit
+    ));
+
+    // Epoch 600: Intro; 601: Alice activates Bob; 602: Bob sends mail; 603: Alice receives via d=11 PIR!
+    bob.tick_epoch(600, 599).await.unwrap();
+    h0.seal_epoch(600).await.unwrap();
+    alice.tick_epoch(601, 600).await.unwrap();
+    h0.seal_epoch(601).await.unwrap();
+
+    assert!(matches!(
+        bob.execute_control(ControlRequest::SendMail {
+            to_petname: "alice".into(),
+            subject: "Domain 11 Test".into(),
+            body: "Delivered with dynamic PIR frame size at d=11".into(),
+            attachments: vec![],
+            burn_after_read: false,
+        })
+        .await,
+        ControlResponse::OkQueued { .. }
+    ));
+
+    bob.tick_epoch(602, 601).await.unwrap();
+    alice.tick_epoch(602, 601).await.unwrap();
+    h0.seal_epoch(602).await.unwrap();
+    alice.tick_epoch(603, 602).await.unwrap();
+
+    let inbox = match alice.execute_control(ControlRequest::ListInbox).await {
+        ControlResponse::OkInbox { messages } => messages,
+        other => panic!("unexpected inbox: {other:?}"),
+    };
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].subject, "Domain 11 Test");
+
+    let _ = shut_tx.send(true);
+    let _ = std::fs::remove_file(&alice_vp);
+    let _ = std::fs::remove_file(&bob_vp);
+}
+
+#[tokio::test]
+async fn finding_41_socks5_ipv6_atyp04_isolate_socks_auth_and_seal_proxy() {
+    #[derive(Debug, Clone)]
+    struct SocksCapture {
+        methods: Vec<u8>,
+        username: Option<String>,
+        password: Option<String>,
+        atyp: u8,
+        ipv6: Option<Ipv6Addr>,
+        port: u16,
+    }
+
+    let captures: Arc<Mutex<Vec<SocksCapture>>> = Arc::new(Mutex::new(Vec::new()));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    // Target echo/relay TCP server for forwarding test (used for seal proxy test too).
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (_pair, h0, h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+    let p1_seal_addr = h1.seal_local_addr();
+
+    let cap_clone = captures.clone();
+    let proxy_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = proxy_listener.accept().await.unwrap();
+            let caps = cap_clone.clone();
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let mut methods = vec![0u8; hdr[1] as usize];
+                sock.read_exact(&mut methods).await.unwrap();
+
+                let mut username = None;
+                let mut password = None;
+                if methods.contains(&0x02) {
+                    sock.write_all(&[0x05, 0x02]).await.unwrap();
+                    let mut ver_ulen = [0u8; 2];
+                    sock.read_exact(&mut ver_ulen).await.unwrap();
+                    let mut ubuf = vec![0u8; ver_ulen[1] as usize];
+                    sock.read_exact(&mut ubuf).await.unwrap();
+                    let mut plen = [0u8; 1];
+                    sock.read_exact(&mut plen).await.unwrap();
+                    let mut pbuf = vec![0u8; plen[0] as usize];
+                    sock.read_exact(&mut pbuf).await.unwrap();
+                    username = Some(String::from_utf8_lossy(&ubuf).into_owned());
+                    password = Some(String::from_utf8_lossy(&pbuf).into_owned());
+                    sock.write_all(&[0x01, 0x00]).await.unwrap();
+                } else {
+                    sock.write_all(&[0x05, 0x00]).await.unwrap();
+                }
+
+                let mut req_hdr = [0u8; 4];
+                sock.read_exact(&mut req_hdr).await.unwrap();
+                let atyp = req_hdr[3];
+                let mut ipv6 = None;
+                let forward_target: Option<std::net::SocketAddr> = match atyp {
+                    0x01 => {
+                        let mut ip = [0u8; 4];
+                        let mut port_b = [0u8; 2];
+                        sock.read_exact(&mut ip).await.unwrap();
+                        sock.read_exact(&mut port_b).await.unwrap();
+                        Some(std::net::SocketAddr::from((ip, u16::from_be_bytes(port_b))))
+                    }
+                    0x04 => {
+                        let mut ip = [0u8; 16];
+                        let mut port_b = [0u8; 2];
+                        sock.read_exact(&mut ip).await.unwrap();
+                        sock.read_exact(&mut port_b).await.unwrap();
+                        ipv6 = Some(Ipv6Addr::from(ip));
+                        None
+                    }
+                    _ => None,
+                };
+                let port = forward_target.map(|a| a.port()).unwrap_or(9443);
+
+                caps.lock().unwrap().push(SocksCapture {
+                    methods,
+                    username,
+                    password,
+                    atyp,
+                    ipv6,
+                    port,
+                });
+
+                sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+
+                if let Some(target) = forward_target {
+                    if target == p1_seal_addr {
+                        if let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await {
+                            let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // 1. Connect to IPv6 literal with Peer 0 isolation credentials.
+    let iso0 = Socks5Isolation {
+        purpose: "write",
+        pair_idx: 0,
+        peer_bit: 0,
+    };
+    let _s0 = connect_raw_or_socks5_isolated("[::1]:9443", Some(proxy_addr), Some(&iso0))
+        .await
+        .unwrap();
+
+    // 2. Connect to IPv6 literal with Peer 1 isolation credentials.
+    let iso1 = Socks5Isolation {
+        purpose: "write",
+        pair_idx: 0,
+        peer_bit: 1,
+    };
+    let _s1 = connect_raw_or_socks5_isolated("[::1]:9443", Some(proxy_addr), Some(&iso1))
+        .await
+        .unwrap();
+
+    // 3. Configure seal SOCKS5 proxy on Peer 0 and verify inter-peer sealing completes through SOCKS5!
+    h0.set_seal_socks5_proxy(Some(proxy_addr)).await;
+    h0.seal_epoch(700).await.unwrap();
+
+    proxy_task.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let captured = captures.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    let ipv6_caps: Vec<&SocksCapture> = captured.iter().filter(|c| c.atyp == 0x04).collect();
+    assert_eq!(ipv6_caps.len(), 2, "IPv6 targets must use RFC 1928 ATYP=0x04");
+    assert!(ipv6_caps[0].methods.contains(&0x02));
+    assert_eq!(ipv6_caps[0].port, 9443);
+    assert_eq!(ipv6_caps[0].ipv6, Some(Ipv6Addr::LOCALHOST));
+    assert_eq!(ipv6_caps[1].ipv6, Some(Ipv6Addr::LOCALHOST));
+    assert_ne!(
+        ipv6_caps[0].username, ipv6_caps[1].username,
+        "Peer 0 and Peer 1 must use distinct IsolateSOCKSAuth usernames"
+    );
+    assert_ne!(
+        ipv6_caps[0].password, ipv6_caps[1].password,
+        "IsolateSOCKSAuth must use fresh random passwords per stream"
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|c| c.username.as_deref() == Some("nmep-seal-0-1")),
+        "inter-peer sealing must traverse configured SOCKS5 proxy with isolation auth"
+    );
+
+    let _ = shut_tx.send(true);
+}
+
+#[tokio::test]
+async fn finding_42_duplicate_write_id_rejected_first_write_wins() {
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, _h0, _h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+
+    let write_id = [0x99u8; 16];
+    let (k0_first, _) = VdpfKey::generate_chaff(DEFAULT_DOMAIN_BITS).unwrap();
+    let (k0_second, _) = VdpfKey::generate_chaff(DEFAULT_DOMAIN_BITS).unwrap();
+
+    let r1 = quorum_rpc_exchange(
+        &pair.peer0_addr,
+        &pair.peer0_pubkey,
+        &QuorumWireMessage::SubmitWrite {
+            epoch: 800,
+            write_id,
+            key: k0_first,
+        },
+        CLIENT_WRITE_REQ_FRAME,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(r1, QuorumWireMessage::WriteAck { accepted: true, .. }));
+
+    // Second submission with colliding write_id must be rejected (first-write-wins).
+    let r2 = quorum_rpc_exchange(
+        &pair.peer0_addr,
+        &pair.peer0_pubkey,
+        &QuorumWireMessage::SubmitWrite {
+            epoch: 800,
+            write_id,
+            key: k0_second,
+        },
+        CLIENT_WRITE_REQ_FRAME,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(r2, QuorumWireMessage::WriteAck { accepted: false, .. }));
+
+    let _ = shut_tx.send(true);
+}
+
+#[tokio::test]
+async fn finding_50_wire_aad_length_prefix_tamper_rejected() {
+    // Proxy sits between authenticated client & server and tampers with ciphertext bytes/length.
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let mut s_sec = [0u8; 32];
+    OsRng.fill_bytes(&mut s_sec);
+    let s_pub = X25519Public::from(&X25519Secret::from(s_sec)).to_bytes();
+
+    let srv_task = tokio::spawn(async move {
+        let (sock, _) = srv_listener.accept().await.unwrap();
+        let mut ns = NoiseStream::accept_authenticated(sock, &s_sec, 4096)
+            .await
+            .unwrap();
+        ns.recv::<u64>().await
+    });
+
+    let proxy_task = tokio::spawn(async move {
+        let (mut cli, _) = proxy_listener.accept().await.unwrap();
+        let mut srv = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+        // Forward 80-byte handshake in both directions untouched.
+        let mut h_c = [0u8; 80];
+        cli.read_exact(&mut h_c).await.unwrap();
+        srv.write_all(&h_c).await.unwrap();
+        let mut h_s = [0u8; 80];
+        srv.read_exact(&mut h_s).await.unwrap();
+        cli.write_all(&h_s).await.unwrap();
+
+        // Read first encrypted frame from client and append 1 garbage byte while bumping length header.
+        let mut len_b = [0u8; 4];
+        cli.read_exact(&mut len_b).await.unwrap();
+        let ct_len = u32::from_le_bytes(len_b) as usize;
+        let mut ct = vec![0u8; ct_len];
+        cli.read_exact(&mut ct).await.unwrap();
+        let tampered_len = (ct_len as u32 + 1).to_le_bytes();
+        srv.write_all(&tampered_len).await.unwrap();
+        srv.write_all(&ct).await.unwrap();
+        srv.write_all(&[0x00]).await.unwrap();
+    });
+
+    let mut cli_ns =
+        NoiseStream::connect_authenticated(&proxy_addr.to_string(), &s_pub, None, None, None)
+            .await
+            .unwrap();
+    cli_ns.send_padded(&12345u64, 64).await.unwrap();
+
+    proxy_task.await.unwrap();
+    let srv_res = srv_task.await.unwrap();
+    assert!(
+        matches!(srv_res, Err(WireError::AeadFailed)),
+        "tampering with wire frame length prefix must fail AEAD AAD check"
+    );
+}
+
+#[tokio::test]
+async fn finding_58_live_subpoena_snapshot_and_poc_1d_vdpf_poisoning_rejected() {
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let (pair, h0, h1) = start_quorum_pair_with_bits(&shut_rx, DEFAULT_DOMAIN_BITS).await;
+
+    // 1. SubpoenaSnapshot counts real disk files in state_dir rather than returning hardcoded 0.
+    let tmp_dir = temp_path("subpoena_dir", "d");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    h0.set_state_dir(Some(tmp_dir.clone())).await;
+    assert_eq!(h0.subpoena_snapshot().await.disk_files_created, 0);
+    let probe_file = tmp_dir.join("probe.tmp");
+    std::fs::write(&probe_file, b"disk-artifact").unwrap();
+    assert_eq!(
+        h0.subpoena_snapshot().await.disk_files_created,
+        1,
+        "SubpoenaSnapshot must inspect actual directory contents"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    h0.set_state_dir(None).await;
+
+    // 2. PoC-1D live QuorumPeerServer VDPF poisoning: forge identical-seed dual-peer keys with different root_t.
+    let epoch = 900u64;
+    let mut honest_payload = [0u8; PURB_LEN];
+    honest_payload.fill(0x3C);
+    let (hk0, hk1) = VdpfKey::generate_write(7, DEFAULT_DOMAIN_BITS, &honest_payload).unwrap();
+    assert_eq!(
+        submit_write_pair(&pair, epoch, [0x01u8; 16], hk0, hk1).await,
+        (true, true)
+    );
+
+    let (mut poison0, mut poison1) = VdpfKey::generate_chaff(DEFAULT_DOMAIN_BITS).unwrap();
+    // Same root_seed on both peers with distinct root_t (0 vs 1) creates multi-slot non-zero deltas if leaf_tag ignores t_bit.
+    poison1.root_seed = poison0.root_seed;
+    poison0.verify_cs = [0x42u8; 64];
+    poison1.verify_cs = [0x42u8; 64];
+    let poison_id = [0xF0u8; 16];
+    let _ = submit_write_pair(&pair, epoch, poison_id, poison0, poison1).await;
+
+    h0.seal_epoch(epoch).await.unwrap();
+    let snap0 = h0.subpoena_snapshot().await;
+    let snap1 = h1.subpoena_snapshot().await;
+    assert_eq!(snap0.accepted_writes_per_epoch.get(&epoch), Some(&1));
+    assert_eq!(snap1.accepted_writes_per_epoch.get(&epoch), Some(&1));
+    assert!(
+        snap0.rejected_poison_writes >= 1 && snap1.rejected_poison_writes >= 1,
+        "PoC-1D forged multi-slot VDPF keys must be rejected on live quorum peers"
+    );
+
+    let _ = shut_tx.send(true);
+}

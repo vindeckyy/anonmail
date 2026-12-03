@@ -2113,6 +2113,68 @@ input[type="checkbox"] {
   border-color: var(--alert);
 }
 
+/* Non-dismissible collocated quorum security banner (FINDING-29, WCAG AA verified) */
+.collocated-quorum-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  background: var(--alert-soft);
+  border: 2px solid var(--alert);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+}
+
+.collocated-quorum-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--alert);
+}
+
+.collocated-quorum-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+/* Attachment sanitization badges and action cluster (FINDING-48, WCAG AA verified) */
+.attachment-name {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.attachment-card-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.attachment-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border-control);
+}
+
+.attachment-status-badge.is-sanitized {
+  background: var(--success-soft);
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.attachment-status-badge.is-unscrubbed {
+  background: var(--alert-soft);
+  border-color: var(--alert);
+  color: var(--alert);
+}
+
 /* MOTION 2: subtle UI transitions disabled under prefers-reduced-motion */
 @media (prefers-reduced-motion: no-preference) {
   .btn,

@@ -1,20 +1,44 @@
-pub use anonmail_daemon::engine::{hex_decode_16, hex_encode, QuorumPairConfig};
+pub use anonmail_daemon::engine::{hex_decode_16, hex_decode_32, hex_encode, QuorumPairConfig};
+use anonmail_daemon::wire::{parse_pinned_endpoint, validate_static_pubkey};
 use anonmail_vault::{FolderCounts, MailFolder, MessageDirection, VaultMessageMeta};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
+use zeroize::Zeroize;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmptyParams {}
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct InitVaultParams {
+    #[serde(default)]
     pub vault_path: String,
+    #[serde(default)]
     pub outer_pass: String,
+    #[serde(default)]
     pub inner_pass: String,
+    #[serde(default)]
     pub fast_kdf: Option<bool>,
+}
+
+impl fmt::Debug for InitVaultParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitVaultParams")
+            .field("vault_path", &self.vault_path)
+            .field("outer_pass", &"[REDACTED]")
+            .field("inner_pass", &"[REDACTED]")
+            .field("fast_kdf", &self.fast_kdf)
+            .finish()
+    }
+}
+
+impl Drop for InitVaultParams {
+    fn drop(&mut self) {
+        self.outer_pass.zeroize();
+        self.inner_pass.zeroize();
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -24,19 +48,51 @@ pub enum QuorumPairInput {
     Spec(String),
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct UnlockVaultParams {
+    #[serde(default)]
     pub vault_path: String,
+    #[serde(default)]
     pub passphrase: String,
+    #[serde(default)]
     pub fast_kdf: Option<bool>,
+    #[serde(default)]
     pub handle: Option<String>,
+    #[serde(default)]
     pub http_bind: Option<String>,
+    #[serde(default)]
     pub public_url: Option<String>,
+    #[serde(default)]
     pub smtp_bind: Option<String>,
+    #[serde(default)]
     pub imap_bind: Option<String>,
+    #[serde(default)]
     pub epoch_ms: Option<u64>,
+    #[serde(default)]
     pub quorum_pairs: Option<Vec<QuorumPairInput>>,
+}
+
+impl fmt::Debug for UnlockVaultParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockVaultParams")
+            .field("vault_path", &self.vault_path)
+            .field("passphrase", &"[REDACTED]")
+            .field("fast_kdf", &self.fast_kdf)
+            .field("handle", &self.handle)
+            .field("http_bind", &self.http_bind)
+            .field("public_url", &self.public_url)
+            .field("smtp_bind", &self.smtp_bind)
+            .field("imap_bind", &self.imap_bind)
+            .field("epoch_ms", &self.epoch_ms)
+            .field("quorum_pairs", &self.quorum_pairs)
+            .finish()
+    }
+}
+
+impl Drop for UnlockVaultParams {
+    fn drop(&mut self) {
+        self.passphrase.zeroize();
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -45,6 +101,8 @@ pub struct ConfigureNetworkParams {
     pub handle: Option<String>,
     pub http_bind: Option<String>,
     pub public_url: Option<String>,
+    pub public_quorum_urls: Option<Vec<String>>,
+    pub persist_beacon: Option<bool>,
     pub smtp_bind: Option<String>,
     pub imap_bind: Option<String>,
     pub socks5_proxy: Option<String>,
@@ -129,6 +187,7 @@ pub struct SendMailParams {
 #[serde(default)]
 pub struct CreateInviteParams {
     pub petname: String,
+    pub authenticated: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -136,6 +195,20 @@ pub struct CreateInviteParams {
 pub struct AcceptInviteParams {
     pub petname: String,
     pub uri_or_url: String,
+    pub auth_token_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApproveQuarantinedIntroParams {
+    pub intro_id_hex: String,
+    pub override_petname: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RejectQuarantinedIntroParams {
+    pub intro_id_hex: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -165,6 +238,9 @@ pub enum DesktopRpcRequest {
     ListContacts(EmptyParams),
     CreateInvite(CreateInviteParams),
     AcceptInvite(AcceptInviteParams),
+    ListQuarantinedIntros(EmptyParams),
+    ApproveQuarantinedIntro(ApproveQuarantinedIntroParams),
+    RejectQuarantinedIntro(RejectQuarantinedIntroParams),
     VerifyDeniability(EmptyParams),
     SendLoopbackDemoDrop(SendLoopbackDemoDropParams),
 }
@@ -183,14 +259,19 @@ pub struct OverviewDto {
     pub chaff_ticks: u64,
     pub queued_outbound_chunks: usize,
     pub quorum_pair_count: usize,
+    pub quorum_collocated: bool,
+    pub quorum_collocation_warning: Option<String>,
     pub contact_count: usize,
+    pub quarantined_intro_count: usize,
     pub inbox_unread_count: usize,
     pub clearnet_url: Option<String>,
     pub email_alias: Option<String>,
     pub beacon_url: Option<String>,
     pub pq_fingerprint: Option<String>,
     pub smtp_addr: Option<String>,
+    pub smtp_auth_token: Option<String>,
     pub imap_addr: Option<String>,
+    pub imap_auth_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -227,6 +308,7 @@ pub struct MessageAttachmentDto {
     pub content_type: String,
     pub size_bytes: usize,
     pub data_base64: String,
+    pub sanitized: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +339,7 @@ pub struct ScrubbedAttachmentDto {
     pub original_bytes: usize,
     pub cleaned_bytes: usize,
     pub metadata_stripped: bool,
+    pub sanitized: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -281,9 +364,29 @@ pub struct ContactsPayloadDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QuarantinedIntroDto {
+    pub intro_id_hex: String,
+    pub sender_alias: String,
+    pub fingerprint: String,
+    pub received_epoch: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QuarantinedIntrosPayloadDto {
+    pub intros: Vec<QuarantinedIntroDto>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovedContactDto {
+    pub petname: String,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InviteCreatedDto {
     pub petname: String,
     pub uri: String,
+    pub auth_token_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -312,6 +415,8 @@ pub enum DesktopRpcResponse {
     ScrubbedAttachment(ScrubbedAttachmentDto),
     Queued(QueuedDto),
     Contacts(ContactsPayloadDto),
+    QuarantinedIntros(QuarantinedIntrosPayloadDto),
+    ApprovedContact(ApprovedContactDto),
     InviteCreated(InviteCreatedDto),
     DeniabilityProof(DeniabilityProofDto),
     Error(ErrorDto),
@@ -347,6 +452,30 @@ pub fn folder_counts_to_map(counts: &FolderCounts) -> HashMap<String, usize> {
     map
 }
 
+fn parse_pinned_pair_spec(
+    pair_id: String,
+    raw_p0: &str,
+    raw_p1: &str,
+) -> Result<QuorumPairConfig, String> {
+    let (peer0_addr, pk0_opt) =
+        parse_pinned_endpoint(raw_p0).map_err(|e| format!("invalid peer0 '{raw_p0}': {e}"))?;
+    let (peer1_addr, pk1_opt) =
+        parse_pinned_endpoint(raw_p1).map_err(|e| format!("invalid peer1 '{raw_p1}': {e}"))?;
+    let peer0_pubkey = pk0_opt
+        .ok_or_else(|| format!("peer0 '{raw_p0}' requires pinned #pk=<base64url> static key"))?;
+    let peer1_pubkey = pk1_opt
+        .ok_or_else(|| format!("peer1 '{raw_p1}' requires pinned #pk=<base64url> static key"))?;
+    validate_static_pubkey(&peer0_pubkey).map_err(|e| e.to_string())?;
+    validate_static_pubkey(&peer1_pubkey).map_err(|e| e.to_string())?;
+    Ok(QuorumPairConfig {
+        pair_id,
+        peer0_addr,
+        peer0_pubkey,
+        peer1_addr,
+        peer1_pubkey,
+    })
+}
+
 pub fn parse_quorum_pair_inputs(
     inputs: &[QuorumPairInput],
 ) -> Result<Vec<QuorumPairConfig>, String> {
@@ -357,6 +486,8 @@ pub fn parse_quorum_pair_inputs(
                 if cfg.peer0_addr.trim().is_empty() || cfg.peer1_addr.trim().is_empty() {
                     return Err("quorum pair peer addresses must not be empty".to_string());
                 }
+                validate_static_pubkey(&cfg.peer0_pubkey).map_err(|e| e.to_string())?;
+                validate_static_pubkey(&cfg.peer1_pubkey).map_err(|e| e.to_string())?;
                 pairs.push(QuorumPairConfig {
                     pair_id: if cfg.pair_id.trim().is_empty() {
                         format!("pair-{}", idx + 1)
@@ -364,7 +495,9 @@ pub fn parse_quorum_pair_inputs(
                         cfg.pair_id.trim().to_string()
                     },
                     peer0_addr: cfg.peer0_addr.trim().to_string(),
+                    peer0_pubkey: cfg.peer0_pubkey,
                     peer1_addr: cfg.peer1_addr.trim().to_string(),
+                    peer1_pubkey: cfg.peer1_pubkey,
                 });
             }
             QuorumPairInput::Spec(spec) => {
@@ -375,22 +508,14 @@ pub fn parse_quorum_pair_inputs(
                 let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
                 match parts.as_slice() {
                     [id, p0, p1] if !id.is_empty() && !p0.is_empty() && !p1.is_empty() => {
-                        pairs.push(QuorumPairConfig {
-                            pair_id: (*id).to_string(),
-                            peer0_addr: (*p0).to_string(),
-                            peer1_addr: (*p1).to_string(),
-                        });
+                        pairs.push(parse_pinned_pair_spec((*id).to_string(), p0, p1)?);
                     }
                     [p0, p1] if !p0.is_empty() && !p1.is_empty() => {
-                        pairs.push(QuorumPairConfig {
-                            pair_id: format!("pair-{}", idx + 1),
-                            peer0_addr: (*p0).to_string(),
-                            peer1_addr: (*p1).to_string(),
-                        });
+                        pairs.push(parse_pinned_pair_spec(format!("pair-{}", idx + 1), p0, p1)?);
                     }
                     _ => {
                         return Err(format!(
-                            "invalid quorum pair '{trimmed}': expected <pair_id>,<peer0>,<peer1>"
+                            "invalid quorum pair '{trimmed}': expected <pair_id>,<peer0#pk=...>,<peer1#pk=...>"
                         ));
                     }
                 }

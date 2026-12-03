@@ -1,10 +1,11 @@
 use anonmail_airlock::{
     ensure_loopback,
-    imap_local::{ImapAirlockServer, ImapMailboxBackend, ImapStoredMessage},
+    imap_local::{ImapAirlockConfig, ImapAirlockServer, ImapMailboxBackend, ImapStoredMessage},
     sanitizer::{sanitize_rfc5322, scrub_jpeg_metadata, scrub_png_metadata, SanitizedEnvelope},
-    smtp_local::SmtpAirlockServer,
+    smtp_local::{SmtpAirlockConfig, SmtpAirlockServer},
     AirlockError,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -15,9 +16,27 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
+fn crc32_ieee(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(dst: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    dst.extend_from_slice(tag);
+    dst.extend_from_slice(data);
+    dst.extend_from_slice(&crc32_ieee(tag, data).to_be_bytes());
+}
+
 #[test]
 fn sanitizer_strips_trace_headers_tracking_html_and_image_metadata() {
-    // Synthetic JPEG with SOI + APP1(EXIF GPS) + DQT + SOS scan + EOI.
     let mut dirty_jpeg = vec![0xFF, 0xD8];
     dirty_jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x0C]);
     dirty_jpeg.extend_from_slice(b"ExifGPSLOC");
@@ -26,34 +45,26 @@ fn sanitizer_strips_trace_headers_tracking_html_and_image_metadata() {
     dirty_jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x01, 0x02]);
     dirty_jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xAA, 0xBB, 0xFF, 0xD9]);
 
-    let clean_jpeg = scrub_jpeg_metadata(&dirty_jpeg);
+    let clean_jpeg = scrub_jpeg_metadata(&dirty_jpeg).unwrap();
     assert!(!clean_jpeg.windows(4).any(|w| w == b"Exif"));
     assert!(!clean_jpeg.windows(5).any(|w| w == b"Track"));
     assert!(clean_jpeg.starts_with(&[0xFF, 0xD8]));
     assert!(clean_jpeg.ends_with(&[0xFF, 0xD9]));
 
-    // Synthetic PNG with IHDR + tEXt + eXIf + IDAT + IEND.
     let mut dirty_png = b"\x89PNG\r\n\x1a\n".to_vec();
-    let push_chunk = |dst: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
-        dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        dst.extend_from_slice(tag);
-        dst.extend_from_slice(data);
-        dst.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-    };
-    push_chunk(&mut dirty_png, b"IHDR", &[0; 13]);
-    push_chunk(&mut dirty_png, b"tEXt", b"Author\0RealOperatorName");
-    push_chunk(&mut dirty_png, b"eXIf", b"GPS_LAT_LONG_SECRET");
-    push_chunk(&mut dirty_png, b"IDAT", b"PIXELS");
-    push_chunk(&mut dirty_png, b"IEND", &[]);
+    push_png_chunk(&mut dirty_png, b"IHDR", &[0; 13]);
+    push_png_chunk(&mut dirty_png, b"tEXt", b"Author\0RealOperatorName");
+    push_png_chunk(&mut dirty_png, b"eXIf", b"GPS_LAT_LONG_SECRET");
+    push_png_chunk(&mut dirty_png, b"IDAT", b"PIXELS");
+    push_png_chunk(&mut dirty_png, b"IEND", &[]);
 
-    let clean_png = scrub_png_metadata(&dirty_png);
+    let clean_png = scrub_png_metadata(&dirty_png).unwrap();
     assert!(!clean_png.windows(16).any(|w| w == b"RealOperatorName"));
     assert!(!clean_png.windows(12).any(|w| w == b"GPS_LAT_LONG"));
     assert!(clean_png.windows(4).any(|w| w == b"IHDR"));
     assert!(clean_png.windows(4).any(|w| w == b"IDAT"));
     assert!(clean_png.windows(4).any(|w| w == b"IEND"));
 
-    // Build MIME message with trace headers, timezone leak, HTML tracker, and dirty JPEG.
     let raw_mime = format!(
         "Received: from [192.168.1.44] (ip-leak.isp.example [203.0.113.99]) by mx.example\r\n\
          User-Agent: Thunderbird/128.0 LeakClient\r\n\
@@ -78,7 +89,7 @@ fn sanitizer_strips_trace_headers_tracking_html_and_image_metadata() {
          \r\n\
          {}\r\n\
          --b1--\r\n",
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &dirty_jpeg)
+        BASE64_STD.encode(&dirty_jpeg)
     );
 
     let (rcpts, env) = sanitize_rfc5322(raw_mime.as_bytes(), 500, &[]).unwrap();
@@ -90,6 +101,7 @@ fn sanitizer_strips_trace_headers_tracking_html_and_image_metadata() {
     assert!(!env.body_text.contains("steal()"));
     assert_eq!(env.attachments.len(), 1);
     assert_eq!(env.attachments[0].filename, "photo.jpg");
+    assert!(env.attachments[0].sanitized);
     assert!(!env.attachments[0].data.windows(4).any(|w| w == b"Exif"));
 }
 
@@ -107,8 +119,8 @@ struct MemImapBackend {
 }
 
 impl ImapMailboxBackend for MemImapBackend {
-    fn epoch_duration_secs(&self) -> u64 {
-        30
+    fn epoch_duration_ms(&self) -> u64 {
+        30_000
     }
 
     fn list_messages(&self) -> Result<Vec<ImapStoredMessage>, String> {
@@ -125,6 +137,16 @@ impl ImapMailboxBackend for MemImapBackend {
         Ok(())
     }
 
+    fn mark_unseen(&self, uids: &[u32]) -> Result<(), String> {
+        let mut g = self.msgs.lock().unwrap();
+        for m in g.iter_mut() {
+            if uids.contains(&m.uid) {
+                m.seen = false;
+            }
+        }
+        Ok(())
+    }
+
     fn burn_uids(&self, uids: &[u32]) -> Result<usize, String> {
         let mut g = self.msgs.lock().unwrap();
         let before = g.len();
@@ -136,9 +158,15 @@ impl ImapMailboxBackend for MemImapBackend {
 #[tokio::test]
 async fn live_loopback_smtp_and_imap_roundtrip() {
     let (tx, mut rx) = mpsc::channel(8);
-    let smtp = SmtpAirlockServer::bind("127.0.0.1:0".parse().unwrap(), tx, Arc::new(|| 77))
-        .await
-        .unwrap();
+    let smtp_cfg = SmtpAirlockConfig::new("session-secret-token-123").unwrap();
+    let smtp = SmtpAirlockServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        smtp_cfg,
+        tx,
+        Arc::new(|| 77),
+    )
+    .await
+    .unwrap();
     let smtp_addr = smtp.local_addr();
     let (shut_tx, shut_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -146,10 +174,17 @@ async fn live_loopback_smtp_and_imap_roundtrip() {
     });
 
     let mut client = TcpStream::connect(smtp_addr).await.unwrap();
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 4096];
     let _ = client.read(&mut buf).await.unwrap();
     client.write_all(b"EHLO localhost\r\n").await.unwrap();
     let _ = client.read(&mut buf).await.unwrap();
+    let auth_b64 = BASE64_STD.encode(b"\0op\0session-secret-token-123");
+    client
+        .write_all(format!("AUTH PLAIN {auth_b64}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("235"));
     client
         .write_all(b"MAIL FROM:<me@anon.local>\r\n")
         .await
@@ -181,7 +216,6 @@ async fn live_loopback_smtp_and_imap_roundtrip() {
     assert_eq!(queued.envelope.subject, "Airlock TCP Test");
     assert_eq!(queued.envelope.body_text, "Hello via loopback SMTP.");
 
-    // Feed sanitized envelope into IMAP backend and verify FETCH + EXPUNGE burn.
     let backend = Arc::new(MemImapBackend {
         msgs: Mutex::new(vec![ImapStoredMessage {
             uid: 101,
@@ -197,7 +231,8 @@ async fn live_loopback_smtp_and_imap_roundtrip() {
         }]),
     });
 
-    let imap = ImapAirlockServer::bind("127.0.0.1:0".parse().unwrap(), backend.clone())
+    let imap_cfg = ImapAirlockConfig::new("imap-secret-token-456").unwrap();
+    let imap = ImapAirlockServer::bind("127.0.0.1:0".parse().unwrap(), imap_cfg, backend.clone())
         .await
         .unwrap();
     let imap_addr = imap.local_addr();
@@ -208,9 +243,11 @@ async fn live_loopback_smtp_and_imap_roundtrip() {
 
     let mut ic = TcpStream::connect(imap_addr).await.unwrap();
     let _ = ic.read(&mut buf).await.unwrap();
-    ic.write_all(b"A1 LOGIN op tok\r\nA2 SELECT INBOX\r\nA3 FETCH 1 (BODY[])\r\n")
-        .await
-        .unwrap();
+    ic.write_all(
+        b"A1 LOGIN op imap-secret-token-456\r\nA2 SELECT INBOX\r\nA3 FETCH 1 (BODY[])\r\n",
+    )
+    .await
+    .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let n = ic.read(&mut buf).await.unwrap();
     let imap_out = String::from_utf8_lossy(&buf[..n]);

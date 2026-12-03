@@ -15,9 +15,9 @@
 
 **AnonMail** is a locally hosted, metadata-private email protocol (**NMEP/1**: Null-Mailbox Epoch Protocol v1) and Rust reference implementation designed to eliminate server mailboxes, routing headers, traffic spikes, and third-party cryptographic proof of authorship, while still letting anyone self-host a shareable Clearnet Email URL (`https://mail.example.org/u/alice` or `alice@mail.example.org`).
 
-Instead of storing accounts or encrypted blobs in persistent mail queues, NMEP/1 replaces delivery with fixed-size epochs: daemons submit 4096-byte encrypted slots or zero-vector chaff on a steady schedule using Verifiable Distributed Point Functions (VDPF), read their own rendezvous slots via information-theoretic 2-server XOR Private Information Retrieval (XOR-PIR), and commit received messages into a headerless dual-passphrase vault.
+Instead of storing accounts or encrypted blobs in persistent mail queues, NMEP/1 replaces delivery with fixed-size epochs: daemons submit 4096-byte encrypted slots or zero-vector chaff on a steady schedule using Verifiable Distributed Point Functions (VDPF) with 512-bit anti-poisoning proofs, read their own rendezvous slots at a constant `pir_batches_per_epoch` rate via information-theoretic 2-server XOR Private Information Retrieval (XOR-PIR), and commit received messages into a headerless dual-passphrase vault.
 
-Browse the plain-English and technical [Documentation Website](https://vindeckyy.github.io/anonmail/), or read the 22-page formal technical whitepaper in [paper/nmep-paper.pdf](paper/nmep-paper.pdf) ([LaTeX source](paper/nmep-paper.tex)), the normative wire specification in [SPEC.md](SPEC.md), the interface and contrast specification in [DESIGN.md](DESIGN.md), and the threat model in [SECURITY.md](SECURITY.md).
+Browse the plain-English and technical [Documentation Website](https://vindeckyy.github.io/anonmail/), or read the formal technical whitepaper in [paper/nmep-paper.pdf](paper/nmep-paper.pdf) ([LaTeX source](paper/nmep-paper.tex)), the normative wire specification in [SPEC.md](SPEC.md), the interface and contrast specification in [DESIGN.md](DESIGN.md), and the threat model in [SECURITY.md](SECURITY.md).
 
 [Documentation Website](https://vindeckyy.github.io/anonmail/) | [Who Is This For?](#who-is-this-for) | [Desktop App Preview and Downloads](#desktop-app-preview-and-downloads) | [Technical Whitepaper](#technical-whitepaper-null-mailbox-epoch-protocol-nmep1) | [How NMEP/1 Works](#how-nmep1-works) | [Quick Start](#quick-start) | [CLI and TUI Reference](#cli-and-tui-reference)
 
@@ -27,11 +27,11 @@ Standard encrypted webmail and PGP overlays protect message bodies while leaving
 
 | Audience or Operator | Concrete Problem | How AnonMail Fits |
 |---|---|---|
-| Investigative journalists, whistleblowers, and newsroom tip lines | Receiving tips or documents where a provider subpoena, DNS MX lookup, or non-repudiable PGP signature could identify a source | Clearnet Drop URLs (`https://host/u/tips`), symmetric designated-verifier `BLAKE3` MACs (`dv_mac`) with offline recipient forgery, and JPEG/PNG EXIF attachment stripping |
-| Self-hosters and homelab operators | Publishing a personal email address without running Postfix/Dovecot account databases, maintaining MX/SPF/DKIM records, or storing mail queues on a VPS disk | Single-command `anonmail host` behind Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel (`alice@domain` and `https://domain/u/alice`) backed by `mlock` volatile RAM slabs |
-| Legal, medical, and human-rights researchers | Protecting sensitive correspondence across border crossings or compelled device inspections | Fixed-size CSPRNG-initialized `DeniableVault` (`Outer` decoy vs `Inner` real `Argon2id` partitions) and `burn_after_read` block overwriting |
-| Privacy-conscious desktop and terminal mail users | Triaging folders, labels, search, and attachments without cloud webmail telemetry | Native Tauri v2 + React 19 desktop app (Linux, Windows, macOS), Ratatui terminal UI (`anonmail tui`), or a `127.0.0.1` SMTP/IMAP metadata airlock for Thunderbird, Neomutt, and aerc |
-| Applied cryptographers, protocol engineers, and students | Studying multi-server metadata-hiding primitives with runnable code rather than toy pseudocode | Tested-primitive Rust workspace (`BLAKE3` BGI16 VDPF + Eurocrypt 2022 `verify_cs`, branchless 2-server XOR-PIR, `X25519 + ML-KEM-768`, `4096 B` PURBs), reproducible `paper_bench.rs` suite, and 22-page LaTeX whitepaper |
+| Investigative journalists, whistleblowers, and newsroom tip lines | Receiving tips or documents where a provider subpoena, DNS MX lookup, or non-repudiable PGP signature could identify a source | Clearnet Drop URLs (`https://host/u/tips`) with strict CSP and constant-rate queueing, symmetric designated-verifier `BLAKE3` MACs (`dv_mac`) with offline recipient forgery, and strict JPEG/PNG attachment scrubbing |
+| Self-hosters and homelab operators | Publishing a personal email address without running Postfix/Dovecot account databases, maintaining MX/SPF/DKIM records, or storing mail queues on a VPS disk | Single-command `anonmail host` (default loopback `127.0.0.1:8080`) behind Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel (`alice@domain` and `https://domain/u/alice`) backed by page-aligned `mlock` volatile RAM slabs |
+| Legal, medical, and human-rights researchers | Protecting sensitive correspondence across border crossings or compelled device inspections | Fixed-size CSPRNG-initialized `DeniableVault` (`Argon2id` `131_072 KiB`, equalized dual-KDF open timing, secret permuted shared block pool, partition-neutral `"Unlocked Vault"` UI) and `burn_after_read` block overwriting |
+| Privacy-conscious desktop and terminal mail users | Triaging folders, labels, search, and attachments without cloud webmail telemetry | Native Tauri v2 + React 19 desktop app (Linux, Windows, macOS), Ratatui terminal UI (`anonmail tui`), or opt-in authenticated `127.0.0.1` SMTP/IMAP metadata airlocks for Thunderbird, Neomutt, and aerc |
+| Applied cryptographers, protocol engineers, and students | Studying multi-server metadata-hiding primitives with runnable code rather than toy pseudocode | Tested-primitive Rust workspace (`BLAKE3` BGI16 VDPF + 512-bit `verify_cs`, Noise-NK/KK, 2-phase commit-then-reveal sealing, branchless 2-server XOR-PIR, `X25519 + ML-KEM-768` GGM ratchets, `4096 B` PURBs), reproducible `paper_bench.rs`, and LaTeX whitepaper |
 
 For plain-English analogies, an interactive 4-step NMEP/1 protocol simulator, and step-by-step hosting manuals, open the [Documentation Website](https://vindeckyy.github.io/anonmail/).
 
@@ -39,7 +39,7 @@ For plain-English analogies, an interactive 4-step NMEP/1 protocol simulator, an
 
 - Standard port-25 MX federation with Gmail, Outlook, or corporate newsletters fits Proton Mail, Tuta, or standard Postfix/Dovecot servers better, because `NMEP/1` deliberately avoids plaintext SMTP relay queues.
 - Sub-second interactive chat or voice calls fit real-time messengers such as Signal or SimpleX better than scheduled `30 s` epoch ticks.
-- Production high-risk deployments requiring formally audited software should wait for independent review, because `v0.1.0` is an un-audited reference implementation; operators evaluating multi-host threat boundaries should configure cross-jurisdiction `--quorum-pair` relays with `--socks5` Tor routing as documented in [SECURITY.md](SECURITY.md).
+- Production high-risk deployments requiring an independent external third-party audit should wait for external review; operators evaluating multi-host threat boundaries should configure cross-jurisdiction pinned `--quorum-pair` relays (`host:port#pk=<base64url>`) with `--socks5` Tor routing as documented in [SECURITY.md](SECURITY.md).
 
 ## Desktop App Preview and Downloads
 
@@ -49,8 +49,8 @@ Download prebuilt Linux, Windows, and macOS desktop installers along with standa
 
 | Reading and Onboarding Views | Contacts and Proof Views |
 |---|---|
-| <img src="assets/screenshots/03-inbox-reader-light.png" alt="AnonMail desktop 3-pane Inbox and Message Reader switched to Archival Paper light theme with expanded cryptographic details" width="700" height="438"><br>**Archival Paper Light Mode** with three-pane Inbox triage and expanded `dv_mac` inspection. | <img src="assets/screenshots/04-contacts-beacons.png" alt="AnonMail Contacts and Beacons view displaying post-quantum fingerprint, Clearnet Beacon URLs, one-time nmep1 invite generation, and contact acceptance" width="700" height="438"><br>**Contacts and Beacons** displaying PQ fingerprint, Clearnet URLs, and `nmep1:` invite exchange. |
-| <img src="assets/screenshots/01-vault-onboarding.png" alt="AnonMail dual-partition vault onboarding gate in Obsidian dark theme with vault file path set to /home/alice/.anonmail/primary.vault" width="700" height="438"><br>**Dual-Partition Vault Gate** separating the outer decoy container from the inner real partition. | <img src="assets/screenshots/06-deniability-proof.png" alt="AnonMail Settings and Security view showing a green PASS verdict after running the local Authorship Deniability Proof" width="700" height="438"><br>**Authorship Deniability Proof** confirming recipient-forged PURBs verify indistinguishably (`PASS`). |
+| <img src="assets/screenshots/03-inbox-reader-light.png" alt="AnonMail desktop 3-pane Inbox and Message Reader switched to Archival Paper light theme with expanded cryptographic details" width="700" height="438"><br>**Archival Paper Light Mode** with three-pane Inbox triage and expanded `dv_mac` inspection. | <img src="assets/screenshots/04-contacts-beacons.png" alt="AnonMail Contacts and Beacons view displaying post-quantum fingerprint, Clearnet Beacon URLs, one-time nmep1 invite generation, and contact acceptance" width="700" height="438"><br>**Contacts and Beacons** displaying PQ fingerprint, rotating Clearnet URLs, quarantined intros, and `nmep1:` invite exchange. |
+| <img src="assets/screenshots/01-vault-onboarding.png" alt="AnonMail vault onboarding gate in Obsidian dark theme with vault file path set to /home/alice/.anonmail/primary.vault" width="700" height="438"><br>**Partition-Neutral Vault Gate** initializing fixed-size `Argon2id` (`128 MiB`) vaults and unlocking into `"Unlocked Vault"`. | <img src="assets/screenshots/06-deniability-proof.png" alt="AnonMail Settings and Security view showing a green PASS verdict after running the local Authorship Deniability Proof" width="700" height="438"><br>**Authorship Deniability Proof** confirming recipient-forged PURBs verify indistinguishably (`PASS`). |
 
 ### Prebuilt Release Downloads
 
@@ -65,7 +65,7 @@ All installers, standalone archives, and `SHA256SUMS.txt` checksum manifests are
 
 ## Technical Whitepaper: Null-Mailbox Epoch Protocol (NMEP/1)
 
-Access the full `22`-page protocol specification and evaluation: **[Typeset Whitepaper PDF (`paper/nmep-paper.pdf`)](paper/nmep-paper.pdf)**, **[LaTeX Source (`paper/nmep-paper.tex`)](paper/nmep-paper.tex)**, and **[Benchmark Suite (`crates/anonmail-cli/examples/paper_bench.rs`)](crates/anonmail-cli/examples/paper_bench.rs)**.
+Access the full protocol specification and evaluation: **[Typeset Whitepaper PDF (`paper/nmep-paper.pdf`)](paper/nmep-paper.pdf)**, **[LaTeX Source (`paper/nmep-paper.tex`)](paper/nmep-paper.tex)**, and **[Benchmark Suite (`crates/anonmail-cli/examples/paper_bench.rs`)](crates/anonmail-cli/examples/paper_bench.rs)**.
 
 <p align="center"><a href="paper/nmep-paper.pdf"><img src="assets/paper-page1.png" alt="First page of the AnonMail NMEP/1 LaTeX whitepaper showing title, abstract, and table of contents" width="760" height="984"></a></p>
 
@@ -75,10 +75,10 @@ Conventional email standards (SMTP, IMAP) and encrypted overlays (OpenPGP, S/MIM
 
 Every technical section of the whitepaper opens with a plain-language analogy before presenting exact wire encodings, security games, proof sketches, and engineering boundaries:
 
-1. **Blind writes and anti-poisoning volatile slabs (`VDPF` + `verify_cs`)**: Picture two escrow clerks holding a `1024`-slot ledger (`4096` B per slot) strictly in locked RAM (`libc::mlock` / `VirtualLock`). Each `30`-second epoch, a client expands two `128`-bit root seeds down a `10`-level `BLAKE3` binary tree so `1023` off-path leaves cancel under XOR and only secret slot `alpha` receives a `4096`-byte Padded Uniform Random Blob (`PURB`); idle daemons send `VdpfKey::generate_chaff` targeting zero (`0^4096`) in identical `4608`-byte Noise frames. At `60%` through each epoch, Peer 0 and Peer 1 compare a `32`-byte Eurocrypt 2022 `verify_cs` digest (`pi`, `cw_digest`) to discard multi-slot Byzantine tampering without learning `alpha`, and fill empty zero slots with coordinated OS CSPRNG bytes so sealed RAM stays near `~7.99` bits/byte entropy.
-2. **Information-theoretic private reads (`2-Server XOR-PIR`)**: Two librarians in separate rooms hold identical copies of the sealed slab. To fetch slot `alpha`, a client sends a coin-flip bitmask `q_0` to Peer 0 and flips only bit `alpha` in `q_1 = q_0 xor e_alpha` for Peer 1, padded into fixed `FIXED_PIR_BATCH_SIZE = 4` batches (`1024` B request, `16896` B response). Branchless `64`-bit word masking cancels all unrequested rows under `R_0 xor R_1`, yielding unconditional single-server read privacy (`I(alpha; q_b) = 0`) against unbounded quantum adversaries.
-3. **Post-quantum ratchets and offline authorship deniability (`X25519 + ML-KEM-768` + `dv_mac`)**: Out-of-band `nmep1:` invites and `1`-RTT oblivious introductions pair `X25519` with NIST FIPS 203 `ML-KEM-768` (`1184` B encapsulation key, `1088` B ciphertext) against retrospective quantum decryption, advancing slot coordinates and secrets across epochs with DH ratcheting bounded to `MAX_SKIP_EPOCHS = 32`. Instead of asymmetric signatures, every `4096`-byte PURB carries a symmetric keyed `BLAKE3` designated-verifier MAC (`dv_mac`), so a recipient can run `forge_incoming_purb_as_recipient` offline to produce an identically distributed incoming PURB.
-4. **Coercion-resistant storage, candid physical caveats, and Clearnet Email URLs**: Accepted mail resides in a headerless fixed-size `DeniableVault` (`64 + 2 * N * 4096` bytes, `8 MiB + 64 B` at `N = 1024`) initialized with OS CSPRNG bytes and isolating `Outer` (decoy) and `Inner` (real) `Argon2id` partitions (`65536 KiB`, `3` iterations) behind a loopback (`127.0.0.1`) airlock scrubbing trace headers, timezones, tracking HTML, and JPEG/PNG EXIF chunks. The whitepaper explicitly documents physical media caveats on APFS/ZFS/Btrfs copy-on-write snapshots, SSD FTL wear-leveling remapping, and multi-snapshot diffs, alongside self-hosted Clearnet Email URLs (`/.well-known/nmep/<handle>`, strict-CSP `/u/<handle>` browser drops, and `/nmep/v1/quorum` HTTP Noise RPC) that operate without central accounts.
+1. **Blind writes and 2-phase commit-then-reveal volatile slabs (`VDPF` + 512-bit `verify_cs`)**: Two independent relays hold a `1024`-slot ledger (`4096` B per slot) strictly in page-aligned locked RAM (`mmap` + `mlock` + `MADV_DONTDUMP`). Each `30`-second epoch, a client expands two `128`-bit root seeds down a `10`-level `BLAKE3` binary tree so `1023` off-path leaves cancel under XOR and only secret slot `alpha` receives a `4096`-byte PURB share; idle daemons send `VdpfKey::generate_chaff` targeting zero (`0^4096`) inside pinned Noise-NK `4608`-byte frames (`4361` B `VdpfKey` at `d = 10`). At `60%` through each epoch, Peer 0 and Peer 1 authenticate over Noise-KK on an isolated seal listener, commit to their write sets, accumulators, and `fill_seed` before revealing proofs, reject multi-slot Byzantine tampering with 512-bit `t_bit`-bound `H_leaf` (raising Wagner 4-XOR complexity above `2^170`), reject asymmetric cherry-picking, mask exchanged accumulators under a joint cover stream, and deterministically pad empty slots via `seed_0 || seed_1` so sealed RAM stays near `~7.99` bits/byte entropy.
+2. **Information-theoretic private reads (`2-Server XOR-PIR`) and N-of-N multi-quorum striping**: Two relays hold identical copies of the sealed slab. Clients fetch slots with coin-flip bitmasks `q_0` and `q_1 = q_0 xor e_alpha` in fixed `FIXED_PIR_BATCH_SIZE = 4` batches over dynamically sized frames (`pir_req_frame_bytes(d)` across `d = 3..=14`: `1024 B` at `d = 10`, `1280 B` at `d = 11`, `2304 B` at `d = 12`, `8448 B` at `d = 14`) scheduled at a constant `DEFAULT_PIR_BATCHES_PER_EPOCH = 2` round-robin rate regardless of contact count. When multiple Quorum Pairs are configured, `split_purb_xor_shares` splits every PURB into N-of-N uniform XOR shares so any `N - 1` colluding pairs learn zero bits.
+3. **Post-quantum GGM ratchets and offline authorship deniability (`X25519 + ML-KEM-768` + `dv_mac`)**: Out-of-band `nmep1:` invites (optionally authenticated) and `1`-RTT inner-AEAD oblivious introductions across `INTRO_BUCKET_SIZE = 8` slots pair `checked_x25519` with NIST FIPS 203 `ML-KEM-768` (`1184` B encapsulation key, `1088` B ciphertext) over a full-transcript combiner. Directional roots feed a 64-level forward-secure binary GGM epoch tree (`O(log delta)` jumps across `u64::MAX`, eliminating idle bricking), true skipped-key erasure within `MAX_SKIP_EPOCHS = 32`, root-key DH ratcheting, and periodic `ML-KEM-768` rekeying every `128` epochs. Every `4096`-byte PURB carries a symmetric keyed `BLAKE3` designated-verifier MAC (`dv_mac`), so a recipient can run non-mutating `forge_incoming_purb_as_recipient(&self, ...)` offline to produce an indistinguishably distributed incoming PURB.
+4. **Coercion-resistant storage, candid physical caveats, and rotating Clearnet Email URLs**: Accepted mail resides in a headerless fixed-size `DeniableVault` (`8,388,672` B at `N = 1024`, `0o600` perms) using `Argon2id` (`131_072 KiB` / `128 MiB`, `t = 3`, `p = 4`), equalized dual-KDF unlock timing, a secret permuted shared block pool, cover-block re-encryption, A/B atomic root/index commits with full AAD, per-message ephemeral keys, and suppressed `burn_after_read` snippets. Opt-in authenticated loopback (`127.0.0.1`) SMTP/IMAP airlocks enforce HTTP cross-protocol rejection and strict JPEG/PNG allowlists; rotating Clearnet Beacons (`/.well-known/nmep/<handle>`), strict-CSP constant-rate `/u/<handle>` drops, and pinned authenticated `POST /nmep/v1/quorum` RPCs operate without central accounts.
 
 ### Whitepaper Section Guide
 
@@ -86,44 +86,54 @@ Every technical section of the whitepaper opens with a plain-language analogy be
 |---|---|---|
 | **1. Introduction: Why Encrypted Email Still Fails Under Compulsion** | Which metadata survives SMTP, IMAP, OpenPGP, S/MIME, and hosted webmail? | Four-surface leakage taxonomy, five-layer NMEP/1 overview, and paper roadmap |
 | **2. Background, Intuitive Building Blocks, and Related Systems** | How do DPFs, XOR-PIR, ML-KEM-768, DV-MACs, and PURBs complement mixnets and DC-nets? | Five-primitive intuition relay and Table 1 comparing 7 systems across 8 axes |
-| **3. System Architecture, Threat Model, and Impossibility Limits** | What can non-colluding volatile quorums guarantee, and where do hard boundaries sit? | TikZ Figure 1 frame lifecycle, four adversary games (`Exp^sub`, `Exp^net`, `Exp^byz`, `Exp^loc`), `2`-of-`2` vs `2k`-of-`2k` collusion, and trilemma limits |
-| **4. Constant-Rate Blind Writes and Anti-Poisoning Volatile Slabs** | How do peers accept single-slot writes while rejecting slab poisoning without leaking slot indices? | Exact `BLAKE3` BGI16 construction, `verify_cs` epoch seal (Prop. 1, Thm. 1), post-seal CSPRNG fill, `mlock` discipline, and collision math |
-| **5. Information-Theoretic Private Reads via Batched Two-Server XOR-PIR** | How do clients poll slots privately against unbounded quantum observers? | `q_1 = q_0 xor e_alpha`, `FIXED_PIR_BATCH_SIZE = 4` padding, branchless `u64` masking, and Thm. 2 (`I(alpha; q_b) = 0`) |
-| **6. Post-Quantum Rendezvous Ratchet, PURB Geometry, and Deniability** | How are forward secrecy, quantum resistance, and non-attribution achieved together? | `1`-RTT `X25519 + ML-KEM-768` intro, `INTRO_BUCKET_SIZE = 4`, TikZ Figure 2 (`4096` B PURB + `merkle_root`), Prop. 2, and Thm. 3 (`Sim_recv`) |
-| **7. Coercion-Resistant Dual-Partition Storage and the Localhost Airlock** | How does local storage isolate decoy vs real mail, and what physical limits remain? | `64 + 2*N*4096` `DeniableVault`, `burn_after_read` overwrite, APFS/ZFS CoW, SSD FTL, multi-snapshot caveats, and `127.0.0.1` scrubbing airlock |
-| **8. Self-Hosted Clearnet Email URLs Without Central Mail Providers** | How can operators publish reachable web and daemon addresses without mail accounts? | `/.well-known/nmep/<handle>` `ClearnetBeacon`, strict-CSP `/u/<handle>` web drops, `/nmep/v1/quorum` HTTP Noise, and TikZ Figure 3 trust boundaries |
-| **9. Reference Implementation and Reproducible Evaluation** | What latency, memory, and wire bandwidth does the Rust + Tauri v2 codebase achieve? | 6-crate LoC summary, Table 2 measured microbenchmarks, Table 3 + TikZ Figure 4 bandwidth/RAM scaling (`1.52 KB/s` at `30 s`) |
-| **10. Limitations, Open Research Problems, and Conclusion** | Which open research problems remain beyond Release `v0.1.0`? | Blind VOPRF/RSA rate-limiting tokens, mobile background wake, multi-device stateless sync, and Tamarin/ProVerif verification |
+| **3. System Architecture, Threat Model, and Impossibility Limits** | What can non-colluding volatile quorums guarantee, and where do hard boundaries sit? | TikZ Figure 1 Noise-NK/KK lifecycle, four adversary games (`Exp^sub`, `Exp^net`, `Exp^byz`, `Exp^loc`), N-of-N multi-pair collusion, and trilemma limits |
+| **4. Constant-Rate Blind Writes and Anti-Poisoning Volatile Slabs** | How do peers accept single-slot writes while rejecting slab poisoning and selective sealing? | Exact `BLAKE3` BGI16 construction, 512-bit `verify_cs` (Prop. 1, Theorem 2 with Wagner `>= 2^128` bound), 2-phase commit-then-reveal seal, `mmap`+`mlock` discipline, and collision math |
+| **5. Information-Theoretic Private Reads via Batched Two-Server XOR-PIR** | How do clients poll slots privately at constant wire rate across depths `d = 3..=14`? | `q_1 = q_0 xor e_alpha`, `pir_req_frame_bytes(d)`, fixed `pir_batches_per_epoch` round-robin scheduling, N-of-N XOR sharing, and Theorem 3 (`I(alpha; q_b) = 0`) |
+| **6. Post-Quantum Rendezvous Ratchet, PURB Geometry, and Deniability** | How are forward secrecy, PQ PCS, and non-attribution achieved together? | Inner-AEAD `1`-RTT `X25519 + ML-KEM-768` intro, `INTRO_BUCKET_SIZE = 8`, 64-level GGM epoch tree, root-key DH + periodic ML-KEM rekey, TikZ Figure 2 (`4096` B PURB + length-framed commitment), Prop. 4, and Theorem 5 (offline deniability vs. online beacon boundary) |
+| **7. Coercion-Resistant Dual-Partition Storage and the Localhost Airlock** | How does local storage isolate partitions, and what physical limits remain? | `DeniableVault` (`128 MiB` Argon2id, equalized dual-open, permuted shared pool, A/B roots + full AAD), CoW/FTL/multi-snapshot caveats, and opt-in authenticated `127.0.0.1` airlock |
+| **8. Self-Hosted Clearnet Email URLs Without Central Mail Providers** | How can operators publish reachable web and daemon addresses safely? | Rotating `/.well-known/nmep/<handle>` beacons, quarantined unsolicited intros, zero-`'unsafe-inline'` constant-rate `/u/<handle>` drops, pinned `POST /nmep/v1/quorum` with replay cache, and TikZ Figure 3 trust boundaries |
+| **9. Reference Implementation and Reproducible Evaluation** | What latency, memory, and wire bandwidth does the remediated Rust + Tauri v2 codebase achieve? | 6-crate LoC summary, Table 2 measured microbenchmarks (including fresh `mlock` slab eval, equalized dual-open vault, Noise-NK/KK, and N-of-N XOR), Table 3 + TikZ Figure 4 bandwidth/RAM scaling, and complete KDF domain registry |
+| **10. Limitations, Open Research Problems, and Conclusion** | Which open research problems remain beyond Release `v0.1.0`? | Blind VOPRF/RSA rate-limiting tokens, mobile background wake, multi-device stateless sync, and Tamarin/ProVerif formalization |
 
 ### Measured Reference Microbenchmarks
 
-Measured directly via `cargo run --release -p anonmail-cli --example paper_bench` (`rustc 1.99.1 (58cf8f9c3 2026-10-13)`) on an `Apple M4` host (`macos` / `aarch64`, macOS `27.2`, `8` CPUs) with `mlock` active (`mlocked=true`) and `KdfPreset::Production` (`Argon2id` `65536 KiB`, `3` iterations; measured whole-file Shannon entropy `7.999978 bits/byte` across `8,388,672` B). Steady-state padded wire traffic totals `45,568` B/epoch (`1.52 KB/s` at default `30 s` cadence).
+Measured directly via `cargo run --release -p anonmail-cli --example paper_bench` (`rustc 1.99.1 (58cf8f9c3 2026-10-13)`) on an `Apple M4` host (`macos` / `aarch64`, macOS `27.2`, `8` CPUs) with page-aligned `mlock` active (`page_aligned=true, mlocked=true`) and `KdfPreset::Production` (`Argon2id` `131072 KiB`, `t = 3`, `p = 4`; measured whole-file Shannon entropy `7.999976 bits/byte` across `8,388,672` B with 4 messages stored per partition). At default `d = 10`, `30 s` cadence, and `DEFAULT_PIR_BATCHES_PER_EPOCH = 2`, padded client traffic totals `81,408` B/epoch inner (`2.71 KB/s`) and `82,608` B/epoch total TCP wire including `6` Noise-NK connections (`2.75 KB/s`; `B = 1` batch yields `45,568` B inner / `46,368` B TCP wire, `1.55 KB/s`).
 
 | Subsystem | Operation / Parameter | Exact Size / Metric | Samples (`N`) | Median | p95 |
 |---|---|---|---|---|---|
-| **VDPF Write** | `VdpfKey::generate_write` (`d=10, M=1024`) | `4329 B` `k0` (`4350 B` RPC) | `100` | `15.62 us` | `15.71 us` |
-| **VDPF Chaff** | `VdpfKey::generate_chaff` (`d=10, M=1024`) | `4329 B` `k0` (`4608 B` frame) | `100` | `16.19 us` | `16.29 us` |
-| **VDPF Eval** | `VdpfKey::eval_and_prove` (`d=10`, `4.0 MiB` slab) | `4350 B` RPC | `50` | `4.145 ms` | `4.511 ms` |
-| **VDPF Write** | `VdpfKey::generate_write` (`d=12, M=4096`) | `4365 B` `k0` (`4386 B` RPC) | `100` | `17.17 us` | `17.96 us` |
-| **VDPF Eval** | `VdpfKey::eval_and_prove` (`d=12`, `16.0 MiB` slab) | `4386 B` RPC | `30` | `16.509 ms` | `17.316 ms` |
-| **VDPF Write** | `VdpfKey::generate_write` (`d=14, M=16384`) | `4401 B` `k0` (`4422 B` RPC) | `100` | `15.92 us` | `16.04 us` |
-| **VDPF Eval** | `VdpfKey::eval_and_prove` (`d=14`, `64.0 MiB` slab) | `4422 B` RPC | `12` | `65.941 ms` | `67.094 ms` |
-| **XOR-PIR** | `PirQueryPair::generate` (`M=1024`) | `128 B` mask (`512 B` batch-4) | `200` | `1.00 us` | `1.04 us` |
-| **XOR-PIR** | `eval_pir_batch` (`batch=4, M=1024`) | `16384 B` payload (`16896 B` frame) | `100` | `301.98 us` | `402.92 us` |
-| **XOR-PIR** | `recombine_pir` (`M=1024`) | `4096 B` slot | `1000` | `0.12 us` | `0.17 us` |
-| **XOR-PIR** | `PirQueryPair::generate` (`M=4096`) | `512 B` mask (`2048 B` batch-4) | `200` | `1.50 us` | `1.50 us` |
-| **XOR-PIR** | `eval_pir_batch` (`batch=4, M=4096`) | `16384 B` payload | `60` | `1.357 ms` | `1.479 ms` |
-| **PQ Invite** | `PendingContactInvite::generate` | `1252 B` bundle (`1184 B` `ek`) | `200` | `46.38 us` | `47.25 us` |
-| **PQ Intro** | `BilateralRatchet::accept_invite` (`ML-KEM-768` + PURB) | `4096 B` Intro PURB | `200` | `97.71 us` | `100.38 us` |
-| **PQ Decaps** | `PendingContactInvite::complete_from_intro_purb` | `168 B` `BilateralRatchet` | `200` | `82.79 us` | `93.29 us` |
-| **Ratchet** | `BilateralRatchet::derive_send_for_epoch` | `2` slots + keys | `500` | `27.50 us` | `27.79 us` |
-| **Ratchet** | `BilateralRatchet::peek_recv_for_epoch` (window) | `<= 4` candidates | `500` | `33.88 us` | `38.08 us` |
-| **Deniable** | `forge_incoming_purb_as_recipient` (`3936 B` payload) | `4096 B` forged PURB | `200` | `50.79 us` | `56.04 us` |
-| **PURB AEAD** | `seal_purb_chunk` (`3936 B` payload, `XChaCha20` + `dv_mac`) | `4096 B` PURB | `1000` | `11.96 us` | `13.50 us` |
-| **PURB AEAD** | `open_purb_chunk` (`3936 B` payload, `XChaCha20` + `dv_mac`) | `4096 B` PURB | `1000` | `12.29 us` | `12.46 us` |
-| **Vault** | `DeniableVault::init` (`KdfPreset::Production`) | `8388672 B` (`8 MiB + 64 B`) | `5` | `199.180 ms` | `205.751 ms` |
-| **Vault** | `DeniableVault::open` (`Outer`, `Production`) | `1x` `Argon2id` (`65536 KiB`, `3` iters) | `5` | `78.302 ms` | `80.240 ms` |
-| **Vault** | `DeniableVault::open` (`Inner`, `Production`) | `2x` `Argon2id` (`65536 KiB`, `3` iters) | `5` | `160.217 ms` | `162.753 ms` |
+| **VDPF Write** | `VdpfKey::generate_write` (`d=8, M=256`) | `4325 B` `k0` (`4346 B` RPC) | `100` | `14.58 us` | `14.67 us` |
+| **VDPF Eval** | `eval_and_prove_for_peer` (`d=8`, fresh `mlock` slab) | `1.00 MiB` slab (reused: `1.028 ms`) | `30` | `1.110 ms` | `1.208 ms` |
+| **VDPF Write** | `VdpfKey::generate_write` (`d=10, M=1024`) | `4361 B` `k0` (`4382 B` RPC) | `100` | `14.42 us` | `16.17 us` |
+| **VDPF Chaff** | `VdpfKey::generate_chaff` (`d=10, M=1024`) | `4361 B` `k0` (`4608 B` frame) | `100` | `15.00 us` | `15.17 us` |
+| **VDPF Eval** | `eval_and_prove_for_peer` (`d=10`, reused slab) | `4.00 MiB` slab (`4382 B` RPC) | `50` | `4.245 ms` | `5.151 ms` |
+| **VDPF Eval** | `eval_and_prove_for_peer` (`d=10`, fresh `mlock` slab) | `4.00 MiB` alloc+eval+zeroize | `30` | `4.431 ms` | `4.875 ms` |
+| **VDPF Write** | `VdpfKey::generate_write` (`d=12, M=4096`) | `4397 B` `k0` (`4418 B` RPC) | `100` | `18.17 us` | `18.29 us` |
+| **VDPF Eval** | `eval_and_prove_for_peer` (`d=12`, fresh `mlock` slab) | `16.00 MiB` slab (reused: `16.890 ms`) | `25` | `18.047 ms` | `18.536 ms` |
+| **VDPF Write** | `VdpfKey::generate_write` (`d=14, M=16384`) | `4433 B` `k0` (`4454 B` RPC) | `100` | `14.96 us` | `16.42 us` |
+| **VDPF Eval** | `eval_and_prove_for_peer` (`d=14`, fresh `mlock` slab) | `64.00 MiB` slab (reused: `67.292 ms`) | `10` | `70.836 ms` | `72.340 ms` |
+| **XOR-PIR** | `PirQueryPair::generate` (`d=10, M=1024`) | `128 B` mask (`1024 B` frame) | `200` | `0.75 us` | `0.79 us` |
+| **XOR-PIR** | `eval_pir_batch` (`batch=4, d=10, M=1024`) | `16384 B` out (`16896 B` frame) | `100` | `418.90 us` | `450.17 us` |
+| **XOR-PIR** | `recombine_pir` (`4096 B` slot) | `4096 B` slot | `1000` | `0.12 us` | `0.12 us` |
+| **XOR-PIR** | `eval_pir_batch` (`batch=4, d=11, M=2048`) | `256 B` mask (`1280 B` frame) | `50` | `840.10 us` | `905.04 us` |
+| **XOR-PIR** | `eval_pir_batch` (`batch=4, d=12, M=4096`) | `512 B` mask (`2304 B` frame) | `50` | `1.717 ms` | `2.052 ms` |
+| **XOR-PIR** | `eval_pir_batch` (`batch=4, d=14, M=16384`) | `2048 B` mask (`8448 B` frame) | `20` | `6.968 ms` | `7.220 ms` |
+| **PQ Invite** | `PendingContactInvite::generate` (`0` hints) | `1252 B` bundle (`1184 B` `ek`) | `200` | `75.23 us` | `76.00 us` |
+| **PQ Invite** | `PendingContactInvite::generate` (`1` hint) | `1267 B` bundle (`1696` URI chars) | `200` | `67.79 us` | `75.92 us` |
+| **PQ Intro** | `BilateralRatchet::accept_invite` (encaps + inner AEAD) | `4096 B` Intro PURB | `200` | `250.77 us` | `302.33 us` |
+| **PQ Decaps** | `PendingContactInvite::complete_from_intro_purb` | `1022 B` `BilateralRatchet` | `200` | `133.08 us` | `154.58 us` |
+| **GGM Ratchet** | `BilateralRatchet::derive_send_for_epoch` (`+1` epoch) | `2` slots + keys | `500` | `1.04 us` | `2.42 us` |
+| **GGM Ratchet** | `BilateralRatchet::derive_send_for_epoch` (`+100k` jump) | `O(log delta)` jump | `100` | `6.60 us` | `8.38 us` |
+| **GGM Ratchet** | `BilateralRatchet::peek_recv_for_epoch` (window) | non-mutating `&self` | `500` | `2.00 us` | `2.17 us` |
+| **PQ PCS** | `ML-KEM-768` periodic PQ rekey roundtrip (full) | Offer + Accept + Commit | `100` | `113.44 us` | `133.17 us` |
+| **Deniable** | `forge_incoming_purb_as_recipient` (`3936 B`, `&self`) | `4096 B` forged PURB | `200` | `83.12 us` | `92.25 us` |
+| **PURB AEAD** | `seal_purb_chunk` (`3936 B` payload, `XChaCha20` + `dv_mac`) | `4096 B` PURB | `1000` | `13.75 us` | `13.96 us` |
+| **PURB AEAD** | `open_purb_chunk` (`3936 B` payload, `XChaCha20` + `dv_mac`) | `4096 B` PURB | `1000` | `11.83 us` | `13.04 us` |
+| **Vault** | `DeniableVault::init` (`Production`, `128 MiB` x 2) | `8388672 B` (`8 MiB + 64 B`) | `5` | `404.334 ms` | `408.392 ms` |
+| **Vault** | `DeniableVault::open` (`Outer`, dual `Argon2id`, `4` msgs) | `2x` `131072 KiB`, `t=3, p=4` | `5` | `328.457 ms` | `335.205 ms` |
+| **Vault** | `DeniableVault::open` (`Inner`, dual `Argon2id`, `4` msgs) | `2x` `131072 KiB`, `t=3, p=4` | `5` | `331.873 ms` | `335.647 ms` |
+| **Multi-Pair** | `split_purb_xor_shares` (`N=2` / `N=4` Quorum Pairs) | `4096 B` N-of-N XOR shares | `500` | `13.71 us` / `36.88 us` | `13.83 us` / `38.71 us` |
+| **Wire** | Noise-NK handshake + `4608 B` / `256 B` RPC (loopback) | `160 B` hello + `40 B` frame | `50` | `519.00 us` | `596.71 us` |
+| **Wire** | Noise-KK mutual seal handshake (loopback) | `160 B` mutual hello | `50` | `615.37 us` | `643.38 us` |
 
 ### Build the PDF and Reproduce Benchmarks
 
@@ -131,7 +141,7 @@ Measured directly via `cargo run --release -p anonmail-cli --example paper_bench
 # Build paper/nmep-paper.pdf directly with Tectonic (tested on Tectonic 0.17.0)
 tectonic -X compile paper/nmep-paper.tex
 # Or using the Makefile inside paper/
-make -C paper
+make -C paper && make -C paper clean
 
 # Run the reproducible microbenchmark suite in release mode
 cargo run --release -p anonmail-cli --example paper_bench
@@ -142,12 +152,12 @@ cargo run --release -p anonmail-cli --example paper_bench
 | Property | SMTP + TLS | OpenPGP / S/MIME | Hosted Encrypted Webmail | AnonMail (`NMEP/1`) |
 |---|---|---|---|---|
 | Persistent account table on server | Yes | Yes | Yes | No (`0` account rows or DNS MX records) |
-| Server-side disk storage of ciphertexts | Yes | Yes | Yes | No (`libc::mlock` volatile RAM slabs only) |
-| Hidden send vs idle timing and size | No | No | No | Constant-rate zero-vector VDPF ticks and `4096B` PURBs |
-| Byzantine slab-poisoning rejection | N/A | N/A | N/A | Eurocrypt 2022 zero-leakage `verify_cs` proof at close |
-| Private recipient read index | No | No | No | 2-server XOR-PIR over fixed 4-mask batches |
-| Third-party authorship deniability | No | Non-repudiable signatures | Optional PGP signatures | Symmetric designated-verifier `BLAKE3` MACs |
-| Coerced device plausible deniability | No | Passphrase only | Account seizure | Fixed-size CSPRNG vault with outer decoy and inner real partitions |
+| Server-side disk storage of ciphertexts | Yes | Yes | Yes | No (page-aligned `mmap` + `mlock` volatile RAM slabs only) |
+| Hidden send vs. idle timing and size | No | No | No | Constant-rate zero-vector VDPF ticks, fixed `pir_batches_per_epoch`, `4096 B` PURBs |
+| Byzantine slab-poisoning rejection | N/A | N/A | N/A | 512-bit `verify_cs` leaf proof + 2-phase commit-then-reveal Noise-KK seal |
+| Private recipient read index | No | No | No | 2-server XOR-PIR over fixed 4-mask batches (`pir_req_frame_bytes(d)`) |
+| Third-party authorship deniability | No | Non-repudiable signatures | Optional PGP signatures | Symmetric designated-verifier `BLAKE3` MACs (offline deniability) |
+| Coerced device plausible deniability | No | Passphrase only | Account seizure | Fixed-size CSPRNG vault with permuted shared block pool, equalized `128 MiB` Argon2id open, partition-neutral UI |
 
 ## How NMEP/1 Works
 
@@ -157,21 +167,21 @@ Every Quorum Pair consists of two non-colluding relays holding epoch slabs stric
 %%{init: {"flowchart": {"diagramPadding": 20, "nodeSpacing": 36, "rankSpacing": 30, "wrappingWidth": 360}}}%%
 flowchart TB
   S["Sender Local Daemon / Web Drop"]
-  subgraph Q["Quorum Pair (mlock RAM Slabs)"]
+  subgraph Q["Quorum Pair (Page-Aligned mlock RAM Slabs)"]
     direction LR
     P0["Quorum Peer 0: VDPF k0 + PIR R0"]
     P1["Quorum Peer 1: VDPF k1 + PIR R1"]
-    P0 <-->|"Mutual (pi, cw) Seal + CSPRNG Fill"| P1
+    P0 <-->|"Noise-KK 2-Phase Commit/Reveal + Seeded Pad"| P1
   end
   R["Recipient Local Daemon"]
-  V["Dual-Passphrase Deniable Vault"]
+  V["Headerless Dual-Passphrase Deniable Vault"]
 
-  S -->|"4608B Padded VDPF Shares (Noise TCP or /nmep/v1/quorum)"| Q
+  S -->|"4608B Padded VDPF Shares (Pinned Noise-NK or /nmep/v1/quorum)"| Q
   Q -->|"16896B Padded 2-Server XOR-PIR Batches (R0, R1)"| R
-  R -->|"ML-KEM-768 + XChaCha20-Poly1305"| V
+  R -->|"ML-KEM-768 + GGM Ratchet + XChaCha20-Poly1305"| V
 ```
 
-During each epoch window, idle nodes transmit zero-vector VDPF shares serialized identically (`4608` bytes framed) to active 4096-byte PURB chunk transmissions. At `60%` through an epoch, Quorum Peer 0 and Quorum Peer 1 cross-check `verify_cs` digests to reject any multi-slot write corruption, fill unutilized zero slots with coordinated OS CSPRNG bytes so sealed RAM maintains uniform entropy (`> 7.95` bits/byte), and answer padded 2-server XOR-PIR queries on the next client tick.
+During each epoch window, idle nodes transmit zero-vector VDPF shares serialized identically (`4608` bytes framed) to active 4096-byte PURB chunk transmissions. At `60%` through an epoch, Quorum Peer 0 and Quorum Peer 1 authenticate over Noise-KK on an isolated seal port, exchange Phase A hiding commitments before revealing 512-bit `verify_cs` digests to reject multi-slot tampering or unilateral pruning, deterministically pad all-zero slots from joint `fill_seed_0 || fill_seed_1` so sealed RAM maintains uniform entropy (`> 7.95` bits/byte), and answer padded 2-server XOR-PIR queries on the next client tick.
 
 ```mermaid
 %%{init: {"flowchart": {"diagramPadding": 56, "nodeSpacing": 48, "rankSpacing": 36, "wrappingWidth": 260}}}%%
@@ -181,20 +191,20 @@ flowchart TB
     CA["Sender or Idle Daemon"]
     W0["Quorum Peer 0: Eval Share k0"]
     W1["Quorum Peer 1: Eval Share k1"]
-    CA -->|"SubmitWrite(E, k0) [4608B]"| W0
-    CA -->|"SubmitWrite(E, k1) [4608B]"| W1
+    CA -->|"SubmitWrite(E, k0) [4608B Noise-NK]"| W0
+    CA -->|"SubmitWrite(E, k1) [4608B Noise-NK]"| W1
   end
 
-  subgraph P2["2. Epoch E (60%): Mutual Anti-Poisoning Seal"]
+  subgraph P2["2. Epoch E (60%): Noise-KK 2-Phase Seal"]
     direction LR
-    S0["Quorum Peer 0: Check (pi, cw)"] <-->|"Mutual Seal + Chaff Fill"| S1["Quorum Peer 1: Check (pi, cw)"]
+    S0["Quorum Peer 0: Commit/Reveal (pi, cw)"] <-->|"Cover-Masked Accum + Seeded Pad"| S1["Quorum Peer 1: Commit/Reveal (pi, cw)"]
   end
 
-  subgraph P3["3. Epoch E+1 (10%): Batched 4-Mask XOR-PIR Read"]
+  subgraph P3["3. Epoch E+1 (10%): Constant-Rate XOR-PIR Read"]
     direction TB
     CB["Recipient Daemon: R0 xor R1 = PURB"]
-    Q1["Quorum Peer 1: Eval Mask q1 [1024B]"]
-    Q0["Quorum Peer 0: Eval Mask q0 [1024B]"]
+    Q1["Quorum Peer 1: Eval Mask q1 [pir_req_frame(d)]"]
+    Q0["Quorum Peer 0: Eval Mask q0 [pir_req_frame(d)]"]
     Q0 -->|"PirBatchResponse(R0) [16896B]"| CB
     Q1 -->|"PirBatchResponse(R1) [16896B]"| CB
   end
@@ -206,28 +216,28 @@ flowchart TB
 
 Anyone can expose a clearnet address such as `https://mail.example.org/u/alice` or `alice@mail.example.org` with a single command (`anonmail host`):
 
-1. `GET /.well-known/nmep/<handle>` serves an immutable `ClearnetBeacon` JSON containing the host's reusable `nmep1:` post-quantum identity (`X25519 + ML-KEM-768`) and reachable quorum endpoints.
-2. `GET /u/<handle>` and `POST /u/<handle>/drop` serve a strict-CSP HTML5 web drop form (`default-src 'none'`, zero external scripts) that encapsulates submissions in RAM, blind-writes them into the epoch slab over VDPF, and discards HTTP metadata immediately without logging client IPs or message bodies.
-3. `POST /nmep/v1/quorum` transports single-shot Noise-encrypted frames over HTTP/1.1 or HTTPS (`rustls` + `webpki-roots`), letting Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel terminate TLS in front of any `anonmail` node.
+1. `GET /.well-known/nmep/<handle>` serves a rotating `ClearnetBeacon` JSON (rotating every `240` epochs by default, exposing `expires_epoch`) containing the host's `nmep1:` post-quantum identity (`X25519 + ML-KEM-768`) and reachable pinned quorum endpoints. Unsolicited clearnet introductions land in a bounded quarantine (`32` entries) reviewed via `anonmail intros`, `approve-intro`, and `reject-intro`.
+2. `GET /u/<handle>` and `POST /u/<handle>/drop` serve a strict-CSP HTML5 web drop form (`default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`, zero `'unsafe-inline'`) with CSRF token validation, sliding-window rate limits (`8/min` per bucket, `32/min` global), `SanitizedEnvelope` input scrubbing, and constant-rate epoch draining in volatile RAM without logging client IPs or message bodies.
+3. `POST /nmep/v1/quorum` transports pinned, single-shot authenticated Noise frames over TLS 1.3-only HTTPS (`rustls` + `webpki-roots`) with a `120 s` timestamp window and bounded replay cache (`4096` entries), letting Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel terminate TLS in front of any `anonmail` node (unauthenticated HTTP `GET` key discovery and `401` key swaps are removed).
 4. Senders with local daemons can pass any Clearnet Email URL (`https://.../u/alice`) or alias (`alice@domain`) directly to `anonmail send`, the TUI Compose modal, or SMTP `RCPT TO` without a prior manual invite step.
 
-For single-command local setup, `anonmail host` spawns an embedded Quorum Pair automatically. To keep a subpoena on your own gateway server from seeing both VDPF shares simultaneously, pass `--quorum-pair` pointing to two or more remote `anonmail quorum-node` hosts across independent jurisdictions.
+For local testing, `anonmail host` spawns an embedded collocated Quorum Pair and displays a non-dismissible collocated-quorum warning. To separate trust across jurisdictions so a gateway subpoena never sees both VDPF shares, pass pinned `--quorum-pair` entries (`<pair_id>,<peer0#pk=...>,<peer1#pk=...>`) pointing to independent remote `anonmail quorum-node` hosts.
 
 ## Workspace Architecture
 
 | Crate / Document | Responsibility | Source |
 |---|---|---|
-| `anonmail-crypto` | `LockedEpochSlab`, BLAKE3 BGI16 VDPF with `verify_cs`, XOR-PIR, `4096B` PURBs, Merkle chunking, `X25519 + ML-KEM-768` ratchets, and designated-verifier MACs | [crates/anonmail-crypto](crates/anonmail-crypto/src/lib.rs) |
-| `anonmail-vault` | Fixed-size headerless storage (`64B` salt + dual `Argon2id` partitions over `XChaCha20-Poly1305`) with OS CSPRNG block erasure on burn | [crates/anonmail-vault](crates/anonmail-vault/src/lib.rs) |
-| `anonmail-airlock` | Loopback-only SMTP (`127.0.0.1:2525`) and IMAP (`127.0.0.1:1143`) bridge plus trace, timezone, tracking HTML, and JPEG/PNG EXIF scrubber | [crates/anonmail-airlock](crates/anonmail-airlock/src/lib.rs) |
-| `anonmail-daemon` | Headerless Noise TCP/HTTP transport, `SOCKS5` client, volatile Quorum Peer server, Clearnet Gateway HTTP server, and constant-rate `DaemonEngine` | [crates/anonmail-daemon](crates/anonmail-daemon/src/lib.rs) |
-| `anonmail-cli` | Unified `anonmail` CLI binary and Ratatui terminal UI (`Obsidian Slate` dark and `Archival Paper` light themes) | [crates/anonmail-cli](crates/anonmail-cli/src/main.rs) |
-| `anonmail-desktop` | Tauri v2 desktop binary, `DesktopController` RPC bridge, and `--headless-bridge` loopback HTTP server | [crates/anonmail-desktop](crates/anonmail-desktop) |
-| `desktop` | React 19 + TypeScript + Vite desktop mail client (`Obsidian` dark and `Archival Paper` light themes) | [desktop](desktop) |
-| `SPEC.md` | Normative `NMEP/1` wire format, constants, cryptography, and threat limits | [SPEC.md](SPEC.md) |
+| `anonmail-crypto` | Page-aligned `LockedEpochSlab`, BLAKE3 BGI16 VDPF with 512-bit `verify_cs`, dynamic XOR-PIR, `4096B` PURBs, length-framed chunk commitments, `X25519 + ML-KEM-768` GGM ratchets, periodic PQ rekey, and offline deniability simulator | [crates/anonmail-crypto](crates/anonmail-crypto/src/lib.rs) |
+| `anonmail-vault` | Fixed-size headerless storage (`64B` salt + `131_072 KiB` Argon2id, equalized dual-open, permuted shared block pool, A/B roots with full AAD, per-message ephemeral keys, CSPRNG erasure on burn) | [crates/anonmail-vault](crates/anonmail-vault/src/lib.rs) |
+| `anonmail-airlock` | Opt-in authenticated loopback SMTP (`127.0.0.1:2525`) and IMAP (`127.0.0.1:1143`) with HTTP cross-protocol rejection, strict JPEG/PNG allowlists, HTML/trace scrubbing, and inbound re-sanitization | [crates/anonmail-airlock](crates/anonmail-airlock/src/lib.rs) |
+| `anonmail-daemon` | Pinned Noise-NK/KK TCP and authenticated HTTP `/nmep/v1/quorum`, IPv6 + `IsolateSOCKSAuth` `SOCKS5`, 2-phase commit-then-reveal `QuorumPeerServer`, constant-rate `ClearnetGatewayServer`, and N-of-N multi-quorum `DaemonEngine` | [crates/anonmail-daemon](crates/anonmail-daemon/src/lib.rs) |
+| `anonmail-cli` | Unified `anonmail` CLI binary (safe passphrase input via TTY/`0600` file/stdin/env), Ratatui TUI (`Obsidian Slate` dark and `Archival Paper` light themes, burn confirmation modal, RAII guard), and `paper_bench` | [crates/anonmail-cli](crates/anonmail-cli/src/lib.rs) |
+| `anonmail-desktop` | Tauri v2 desktop binary (strict CSP without `'unsafe-inline'`), `DesktopController` RPC bridge, and bearer-authenticated `--headless-bridge` loopback HTTP server | [crates/anonmail-desktop](crates/anonmail-desktop) |
+| `desktop` | React 19 + TypeScript + Vite desktop mail client (`Obsidian` dark and `Archival Paper` light themes, partition-neutral `"Unlocked Vault"` UI, click-to-preview attachments) | [desktop](desktop) |
+| `SPEC.md` | Normative `NMEP/1` wire format, constants, cryptography, complete KDF domain registry, and threat limits | [SPEC.md](SPEC.md) |
 | `DESIGN.md` | TUI, Clearnet Web Drop, Desktop, and Documentation Website design rationale and verified WCAG AA contrast tables | [DESIGN.md](DESIGN.md) |
 | `SECURITY.md` | Vulnerability reporting policy, primitive inventory, and explicit threat boundaries | [SECURITY.md](SECURITY.md) |
-| `paper/` | `22`-page `NMEP/1` technical whitepaper (`nmep-paper.tex`, compiled `nmep-paper.pdf`, `Makefile`) | [paper/nmep-paper.pdf](paper/nmep-paper.pdf) |
+| `paper/` | Formal `NMEP/1` technical whitepaper (`nmep-paper.tex`, compiled `nmep-paper.pdf`, `Makefile`) | [paper/nmep-paper.pdf](paper/nmep-paper.pdf) |
 | `docs/` | 7-page Obsidian/Archival Paper static documentation website ([Documentation Website](https://vindeckyy.github.io/anonmail/)) | [docs/index.html](docs/index.html) |
 
 ## Quick Start
@@ -246,17 +256,17 @@ The compiled executable is written to `./target/release/anonmail`.
 
 ### Self-Host a Clearnet Email URL
 
-Initialize a fixed-size dual-passphrase vault with two distinct passphrases (`--outer-pass` for decoy mail and `--inner-pass` for real mail), then start `anonmail host`:
+Passphrases are never accepted as raw command-line arguments (preventing leakage via `/proc/<pid>/cmdline` or `ps`). Supply passphrases interactively via hidden TTY prompts, via `0600`-permission files (`--outer-pass-file`, `--inner-pass-file`, `--passphrase-file`), via `--passphrase-stdin`, or via environment variables (`ANONMAIL_PASSPHRASE`, `ANONMAIL_OUTER_PASSPHRASE`, `ANONMAIL_INNER_PASSPHRASE`).
 
 ```bash
+# Interactive hidden TTY prompts for primary and secondary vault passphrases
 ./target/release/anonmail init \
-  --vault ~/.anonmail/alice.vault \
-  --outer-pass "decoy-passphrase" \
-  --inner-pass "real-inner-passphrase"
+  --vault ~/.anonmail/alice.vault
 
+# Or supply 0600-permission passphrase files for non-interactive automation
 ./target/release/anonmail host \
   --vault ~/.anonmail/alice.vault \
-  --passphrase "real-inner-passphrase" \
+  --passphrase-file ~/.anonmail/vault.pass \
   --handle alice \
   --http-bind 127.0.0.1:8080 \
   --public-url https://mail.example.org/u/alice \
@@ -264,6 +274,9 @@ Initialize a fixed-size dual-passphrase vault with two distinct passphrases (`--
   --smtp 127.0.0.1:2525 \
   --imap 127.0.0.1:1143 \
   --control-file ~/.anonmail/alice.ctl
+
+# Retrieve generated loopback SMTP/IMAP session credentials when --smtp/--imap are enabled
+./target/release/anonmail airlock-creds --control-file ~/.anonmail/alice.ctl
 ```
 
 Terminate HTTPS publicly with a reverse proxy such as Caddy:
@@ -287,27 +300,42 @@ Visitors can now open `https://mail.example.org/u/alice` in a browser to drop an
   --burn-after-read \
   --control-file ~/.anonmail/bob.ctl
 
-# Or generate an out-of-band 1:1 invite URI for private peer sessions
-./target/release/anonmail invite --petname bob --control-file ~/.anonmail/alice.ctl
-./target/release/anonmail accept --petname alice --uri "nmep1:..." --control-file ~/.anonmail/bob.ctl
+# Or generate an out-of-band 1:1 invite URI (optionally --authenticated with an OOB token)
+./target/release/anonmail invite --petname bob --authenticated --control-file ~/.anonmail/alice.ctl
+./target/release/anonmail accept --petname alice --uri "nmep1:..." --auth-token "<64-hex>" --control-file ~/.anonmail/bob.ctl
+
+# Review quarantined unsolicited clearnet introductions
+./target/release/anonmail intros --control-file ~/.anonmail/alice.ctl
+./target/release/anonmail approve-intro <intro_id_hex> --petname carol --control-file ~/.anonmail/alice.ctl
 ```
 
 ### Run Dedicated Non-Colluding Quorum Nodes
 
-Run Peer 0 and Peer 1 on separate hosts (exposing optional `/nmep/v1/quorum` HTTP RPC or raw Noise TCP, and optionally routing client connections through a Tor `SOCKS5` listener):
+Run Peer 0 and Peer 1 on separate hosts with dedicated `--seal-listen` Noise-KK ports and pinned static X25519 keys (`#pk=<base64url>` or `?pk=<base64url>`):
 
 ```bash
-# Host A (Quorum Peer 1, volatile RAM only)
-anonmail quorum-node --listen 0.0.0.0:7101 --peer-bit 1 --pair-peer 127.0.0.1:7100 --epoch-ms 30000
+# Host A (Quorum Peer 1, volatile RAM only; prints its base64url static pubkey at startup)
+anonmail quorum-node \
+  --listen 0.0.0.0:7101 \
+  --seal-listen 10.0.0.2:7151 \
+  --peer-bit 1 \
+  --partner-pubkey <PEER0_BASE64URL_PK> \
+  --epoch-ms 30000
 
-# Host B (Quorum Peer 0, epoch seal coordinator + HTTP quorum RPC)
-anonmail quorum-node --listen 0.0.0.0:7100 --peer-bit 0 --pair-peer host-a:7101 --epoch-ms 30000 --http-bind 127.0.0.1:7200
+# Host B (Quorum Peer 0, epoch seal coordinator + optional HTTP quorum RPC)
+anonmail quorum-node \
+  --listen 0.0.0.0:7100 \
+  --seal-listen 10.0.0.1:7150 \
+  --peer-bit 0 \
+  --pair-peer 10.0.0.2:7151#pk=<PEER1_BASE64URL_PK> \
+  --epoch-ms 30000 \
+  --http-bind 127.0.0.1:7200
 
-# Local client daemon connecting through Quorum Pairs and optional SOCKS5 Tor proxy
+# Local client daemon connecting through pinned Quorum Pairs and optional Tor SOCKS5 proxy
 anonmail daemon \
   --vault ~/.anonmail/alice.vault \
-  --passphrase "real-inner-passphrase" \
-  --quorum-pair q1,https://peer0.host-b.org/nmep/v1/quorum,host-a:7101 \
+  --passphrase-file ~/.anonmail/vault.pass \
+  --quorum-pair "q1,https://peer0.host-b.org/nmep/v1/quorum?pk=<PEER0_PK>,host-a:7101#pk=<PEER1_PK>" \
   --socks5 127.0.0.1:9050 \
   --epoch-ms 30000 \
   --control-file ~/.anonmail/alice.ctl
@@ -319,18 +347,22 @@ anonmail daemon \
 
 | Command | Action |
 |---|---|
-| `anonmail init` | Initialize a CSPRNG-padded dual-passphrase vault file |
-| `anonmail host` | Run a single-command self-hosted Clearnet HTTP gateway, daemon, and optional embedded quorum pair |
-| `anonmail quorum-node` | Run a standalone `mlock()`ed volatile Quorum Peer relay |
-| `anonmail daemon` | Run the local constant-rate epoch daemon and optional loopback SMTP/IMAP airlock |
-| `anonmail invite` | Generate a one-time `nmep1:` post-quantum contact bundle |
-| `anonmail accept` | Accept an `nmep1:` bundle or Clearnet Email URL (`https://.../u/handle`) |
-| `anonmail send` | Queue a plaintext or attachment-carrying email (scrubbing EXIF/PNG metadata) |
-| `anonmail inbox` | List decrypted messages in the currently unlocked partition (`Outer` decoy or `Inner` real) |
-| `anonmail read <id_hex>` | Read a message and shred blocks with CSPRNG bytes if marked `burn_after_read` |
+| `anonmail init` | Initialize a CSPRNG-padded dual-passphrase or `--single-partition` vault (`0600` perms, TTY/`--outer-pass-file`/`--inner-pass-file`/`--passphrase-stdin`/env) |
+| `anonmail host` | Run a self-hosted Clearnet HTTP gateway (default `127.0.0.1:8080`), daemon, and optional embedded quorum pair |
+| `anonmail quorum-node` | Run a standalone page-aligned `mlock()`ed volatile Quorum Peer relay with isolated Noise-KK `--seal-listen` |
+| `anonmail daemon` | Run the local constant-rate epoch daemon with pinned `--quorum-pair` entries and opt-in authenticated `--smtp`/`--imap` airlocks |
+| `anonmail invite` | Generate a one-time `nmep1:` post-quantum contact bundle (add `--authenticated` for OOB auth token protection) |
+| `anonmail accept` | Accept an `nmep1:` bundle (with optional `--auth-token`) or Clearnet Email URL (`https://.../u/handle`) |
+| `anonmail intros` | List quarantined unsolicited clearnet introductions awaiting review |
+| `anonmail approve-intro <id>` | Approve a quarantined clearnet introduction and promote it to an active contact |
+| `anonmail reject-intro <id>` | Reject and discard a quarantined clearnet introduction |
+| `anonmail airlock-creds` | Display generated loopback SMTP and IMAP session credentials when airlocks are enabled |
+| `anonmail send` | Queue a plaintext or attachment-carrying email (strict JPEG/PNG metadata scrubbing) |
+| `anonmail inbox` | List decrypted messages stored in the unlocked vault |
+| `anonmail read <id_hex>` | Read a message and shred blocks with CSPRNG bytes if marked `burn_after_read` (pass `--no-burn` to defer) |
 | `anonmail burn <id_hex>` | Overwrite a message's vault blocks with OS CSPRNG noise immediately |
 | `anonmail verify-deniability` | Run a local proof forging an incoming PURB with shared designated-verifier keys |
-| `anonmail status` | Print unlocked partition, current epoch, real/chaff tick counts, and airlock addresses |
+| `anonmail status` | Print partition-neutral `"Unlocked Vault"` status, current epoch, real/chaff tick counts, quarantine count, and airlock addresses |
 | `anonmail tui` | Launch the interactive Ratatui terminal mail client |
 
 ### TUI Keyboard Controls
@@ -339,17 +371,17 @@ anonmail daemon \
 |---|---|
 | `Tab` / `Shift+Tab` | Move focus across Contacts, Inbox, Reader panes, and modal fields |
 | `j` / `Down`, `k` / `Up` | Move list selection or scroll decrypted message body |
-| `Enter` | Open selected message or submit active modal |
+| `Enter` | Open selected message (showing the `BurnReadConfirm` modal if flagged `burn_after_read`) or submit active modal |
 | `c` | Open Compose modal (`To` petname or clearnet URL, `Subject`, `Space` burn toggle, `Body`) |
 | `i` / `a` | Open Create Invite (`i`) or Accept Invite (`a`) modal |
 | `b` | Open Burn Confirmation modal to shred selected vault blocks |
 | `r` | Refresh contacts, inbox, and epoch counters from the daemon |
 | `t` | Switch live between `Obsidian Slate` (dark) and `Archival Paper` (light) palettes |
-| `Esc` / `q` | Close active modal (`Esc`) or exit TUI (`q`) |
+| `Esc` / `q` | Close active modal (`Esc`) or exit TUI cleanly (`q`, with RAII terminal restore) |
 
 ## Desktop Mail Client (Tauri v2 + React)
 
-AnonMail includes a cross-platform desktop mail application built with Tauri v2 (`crates/anonmail-desktop`) and React 19 + TypeScript (`desktop/`). It connects directly to the local `anonmail-vault`, `anonmail-airlock`, and `anonmail-daemon` crates through `DesktopController` while keeping all cryptographic operations local on disk and in locked RAM.
+AnonMail includes a cross-platform desktop mail application built with Tauri v2 (`crates/anonmail-desktop`) and React 19 + TypeScript (`desktop/`). It connects directly to the local `anonmail-vault`, `anonmail-airlock`, and `anonmail-daemon` crates through `DesktopController` while keeping all cryptographic operations local on disk and in locked RAM, defaulting to `30_000 ms` epoch cadence and strict Tauri CSP without `'unsafe-inline'`.
 
 ### Prerequisites and Launch (Linux, Windows, macOS)
 
@@ -371,15 +403,18 @@ npm --prefix desktop test
 
 ### Headless Bridge Inspection Mode (`--headless-bridge`)
 
-For automated browser verification, contrast auditing, or headless inspection without launching a native WebView window, `anonmail-desktop` exposes a loopback-only HTTP/1.1 bridge:
+For automated browser verification, contrast auditing, or headless inspection without launching a native WebView window, `anonmail-desktop` exposes an authenticated loopback-only HTTP/1.1 bridge:
 
 ```bash
 npm --prefix desktop install && npm --prefix desktop run build
 cargo build -p anonmail-desktop
-./target/debug/anonmail-desktop --headless-bridge 127.0.0.1:4173 --dist-dir desktop/dist
+./target/debug/anonmail-desktop \
+  --headless-bridge 127.0.0.1:4173 \
+  --bridge-token-file ~/.anonmail/bridge.token \
+  --dist-dir desktop/dist
 ```
 
-The `--headless-bridge` listener validates the bind address through `anonmail_airlock::ensure_loopback` so it rejects non-loopback interfaces, serves compiled frontend assets from `--dist-dir`, and forwards `POST /api/rpc` JSON requests to the same `DesktopController` handler used by Tauri's `desktop_rpc` IPC command.
+The `--headless-bridge` listener validates the bind address through `anonmail_airlock::ensure_loopback`, serves compiled frontend assets with strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; ...; frame-ancestors 'none'`), and requires `Authorization: Bearer <token>` on every `POST /api/rpc` request (writing the per-launch token to a `0600` file when `--bridge-token-file` is passed).
 
 ### Cross-Platform Tauri Bundling Notes
 
@@ -397,17 +432,17 @@ Automated cross-platform desktop verification across `ubuntu-latest`, `windows-l
 
 | Area | Desktop Capability |
 |---|---|
-| Dual-partition vault gate | Initialize dual-passphrase vaults (`Create New Deniable Vault` with outer decoy and inner real passphrases plus optional fast-KDF mode), access an existing vault (`Unlock Existing Vault`), and lock or switch partitions from the header |
+| Partition-neutral vault gate | Initialize fixed-size vaults (`Create New Vault` under production `131_072 KiB` Argon2id; zero fast-KDF bypass), unlock an existing vault (`Unlock Existing Vault`), clear React passphrase inputs immediately on submit, and display neutral `"Unlocked Vault"` and `"Lock Vault"` controls in the header |
 | Mail triage and folders | Collapsible left rail for `Inbox`, `Drafts`, `Sent`, `Starred`, `Burn-on-read`, `Archive`, and `Trash`, custom labels, instant search (`/`), filter chips (`All`, `Unread`, `Attachments`, `Burn-on-read`), bulk selection actions, and `Comfortable` / `Compact` density toggles |
 | Docked floating compose | Bottom-right compose window with contact or Clearnet URL `To` selection, draft persistence and resume, `Burn-on-read` flag, attachment EXIF/PNG scrubbing preview (`scrub_attachment_preview`), and encrypted queueing (`Cmd/Ctrl+Enter`) |
-| Reader and privacy gate | Burn-on-read gate (`Decrypt and Shred Vault Blocks`), expandable cryptographic and deniability metadata panel, inline PNG/JPEG attachment previews with download, and reply, forward, archive, trash, or shred actions |
-| Contacts and Clearnet beacons | Create and copy `nmep1:` post-quantum contact invites, accept `nmep1:` URIs or Clearnet Email URLs (`https://.../u/handle`), and inspect contact fingerprints and sync epochs |
-| Network, Airlock, and proofs | Live `Epoch Heartbeat` polling, interactive `Send Loopback NMEP/1 Test Drop` validation, Clearnet Gateway configuration, loopback SMTP/IMAP airlock details (`127.0.0.1`), and local `Run Authorship Deniability Proof` verification |
+| Reader and privacy gate | Burn-on-read gate (`Decrypt and Shred Vault Blocks`), expandable cryptographic and deniability metadata panel, explicit click-to-preview on sanitized PNG/JPEG attachments with safe download, and reply, forward, archive, trash, or shred actions |
+| Contacts and Clearnet beacons | Create and copy `nmep1:` post-quantum contact invites, accept `nmep1:` URIs or Clearnet Email URLs (`https://.../u/handle`), review quarantined clearnet introductions, and inspect symmetric contact fingerprints and sync epochs |
+| Network, Airlock, and proofs | Live `Epoch Heartbeat` polling (`30_000 ms` default), non-dismissible collocated quorum warning, interactive `Send Loopback NMEP/1 Test Drop` validation, Clearnet Gateway configuration, opt-in authenticated loopback SMTP/IMAP airlocks (`127.0.0.1`), and local `Run Authorship Deniability Proof` verification |
 | Themes and accessibility | Live header and `t` shortcut switching between `Obsidian` dark and `Archival Paper` light themes, three-state responsive layout (`< 720px`, `720px..1100px`, `>= 1100px`), keyboard shortcuts, `3px` `:focus-visible` outlines, and `prefers-reduced-motion` support |
 
 ## Verification Suite
 
-Execute formatting, strict Clippy lints, all workspace Rust tests, and the desktop React test suite:
+Execute formatting, strict Clippy lints, all workspace Rust tests (including adversarial remediation proofs and automated spec-consistency verification), and the desktop React test suite:
 
 ```bash
 cargo fmt --all -- --check
@@ -420,21 +455,19 @@ Core protocol, vault, daemon, CLI, and desktop suites cover the following integr
 
 | Crate / Package | Test File / Module | Verified Invariant |
 |---|---|---|
-| `anonmail-crypto` | `tests/vdpf_adversarial.rs` | Real vs chaff byte-length/structural indistinguishability, point-write exactness, zero-vector chaff, and `verify_cs` slab-poisoning rejection |
-| `anonmail-crypto` | `tests/pir_tests.rs` | Constant-time 2-server XOR-PIR slot recovery and uniform query independence |
-| `anonmail-crypto` | `tests/ratchet_deniability.rs` | `X25519 + ML-KEM-768` intro, forward-secret epoch hopping, bounded skip window, and recipient-side PURB forgery (`forge_incoming_purb_as_recipient`) |
-| `anonmail-vault` | `tests/vault_forensics.rs` | Decoy/real partition isolation, uniform CSPRNG disk entropy, and burn-on-read block overwriting |
-| `anonmail-vault` | `tests/vault_extensions.rs` | Folder filtering (`Inbox`, `Sent`, `Drafts`, `Archive`, `Trash`), bulk status updates, draft block shredding on overwrite, and outbound `Sent` persistence |
-| `anonmail-airlock` | `tests/sanitizer_tests.rs` | Non-loopback bind rejection, trace/HTML/JPEG EXIF/PNG chunk scrubbing, and live localhost SMTP/IMAP roundtrip |
-| `anonmail-daemon` | `tests/e2e_subpoena_sim.rs` | Passive wire-tap equality across idle and multi-chunk send epochs, poisoned write rejection, post-seal uniform RAM slab entropy, and IMAP `FETCH` delivery |
-| `anonmail-daemon` | `tests/clearnet_url_e2e.rs` | `.well-known/nmep/<handle>` discovery, strict-CSP HTML drop form, HTTP `/nmep/v1/quorum` RPC, and multi-sender cold clearnet delivery |
-| `anonmail-cli` | `src/tui.rs` (`tui::tests`) | Wide (`120x36`) and narrow (`80x24`) responsive layout, offline/empty/waiting/burn states, modal keyboard flows, and live dark/light theme toggle |
-| `anonmail-desktop` | `tests/desktop_controller_e2e.rs` | `DesktopController` dual-partition isolation, draft/send/burn lifecycle, JPEG EXIF scrubbing, live loopback VDPF + PIR delivery, deniability proof, and `--headless-bridge` loopback HTTP RPC |
-| `desktop` | `src/test/app.test.tsx` | React 3-pane triage, onboarding validation, burn-on-read privacy gate, floating compose EXIF scrub, contacts/network/proof views, theme toggle, and Tauri vs HTTP RPC fallback |
+| `anonmail-crypto` | `tests/vdpf_adversarial.rs`, `tests/audit_remediation_proofs.rs` | 512-bit `verify_cs` poisoning rejection, canonical control bits, page-aligned `LockedEpochSlab`, inner-AEAD intro encryption, `checked_x25519`, 64-level GGM epoch tree, root-key DH & ML-KEM PQ PCS, and unbiased slot hopping |
+| `anonmail-crypto` | `tests/pir_tests.rs` | Constant-time 2-server XOR-PIR slot recovery, dynamic `pir_req_frame_bytes(d)` across `d = 3..=14`, and uniform query independence |
+| `anonmail-crypto` | `tests/ratchet_deniability.rs` | `X25519 + ML-KEM-768` intro, irreversible consumed-epoch forward secrecy, bounded skip window, and non-mutating recipient-side PURB forgery (`forge_incoming_purb_as_recipient`) |
+| `anonmail-vault` | `tests/vault_forensics.rs`, `tests/vault_extensions.rs`, `tests/audit_remediation_proofs.rs` | Permuted shared-pool layout, equalized dual-Argon2id `open()` timing, `FastTest` production rejection, A/B atomic root/index commits + full AAD, cover-block re-encryption, per-message `msg_key`, suppressed `burn_after_read` snippets, and `0o600` file perms |
+| `anonmail-airlock` | `tests/sanitizer_tests.rs`, `tests/audit_remediation_proofs.rs` | Loopback enforcement, required SMTP/IMAP auth + HTTP cross-protocol rejection, strict JPEG/PNG allowlists, inbound re-sanitization, and IMAP `\Seen` / `burn_after_read` persistence |
+| `anonmail-daemon` | `tests/e2e_subpoena_sim.rs`, `tests/clearnet_url_e2e.rs`, `tests/remediation_wire_quorum.rs`, `tests/remediation_clearnet_engine.rs` | Pinned Noise-NK/KK MITM defense, 2-phase commit-then-reveal sealing, `SubpoenaSnapshot` live inspection, constant `pir_batches_per_epoch` round-robin scheduling, N-of-N XOR multi-quorum striping, IPv6/`IsolateSOCKSAuth` SOCKS5, rotating beacons, quarantined intros, strict-CSP constant-rate Web Drop, and pinned authenticated `POST /nmep/v1/quorum` |
+| `anonmail-cli` | `src/tui.rs`, `tests/audit_remediation_proofs.rs`, `tests/spec_consistency_proof.rs` | Safe passphrase input (zero argv passphrases), partition-neutral `"Unlocked Vault"` CLI/TUI chrome, TUI burn confirmation modal + RAII guard, and automated KDF domain / VDPF size / doc-hygiene consistency proof (`FINDING-57`) |
+| `anonmail-desktop` | `tests/desktop_controller_e2e.rs`, `tests/audit_remediation_proofs.rs` | `DesktopController` isolation, `30_000 ms` default cadence, non-dismissible collocated quorum warning, strict Tauri CSP, and bearer-authenticated `--headless-bridge` loopback HTTP RPC |
+| `desktop` | `src/test/app.test.tsx`, `src/test/audit_remediation.test.tsx` | React 3-pane triage, partition-neutral `"Unlocked Vault"` UI, burn-on-read privacy gate, click-to-preview sanitized attachments, collocated quorum warning, and theme toggle |
 
 ## Security Boundaries
 
-NMEP/1 removes persistent server state, client timing variance while online, and non-repudiable sender signatures, within three boundaries documented in [SECURITY.md](SECURITY.md): an unlocked host compromised by kernel malware can expose open memory; simultaneous real-time collusion across every configured Quorum Pair can correlate active transport circuits; and shutting a daemon down exposes coarse online/offline uptime windows. Independent cryptographic review is recommended prior to high-risk deployment.
+NMEP/1 removes persistent server state, client timing variance while online, and non-repudiable sender signatures, within four explicit boundaries documented in [SECURITY.md](SECURITY.md): an unlocked host compromised by kernel malware can expose open memory; simultaneous real-time collusion across all `2k` peers of every configured Quorum Pair can correlate active transport circuits; Copy-on-Write filesystems, OS snapshots, and SSD FTL remapping limit physical multi-snapshot deniability; and shutting a daemon down exposes coarse online/offline uptime windows. Independent external cryptographic review is recommended prior to high-risk deployment.
 
 ## License
 

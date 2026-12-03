@@ -10,6 +10,7 @@ chacha20poly1305.workspace = true
 x25519-dalek.workspace = true
 fips203.workspace = true
 rand_core.workspace = true
+subtle.workspace = true
 zeroize.workspace = true
 serde.workspace = true
 postcard.workspace = true

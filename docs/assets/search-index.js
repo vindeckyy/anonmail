@@ -38,8 +38,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Core Concepts",
     href: "concepts.html#epochs-and-chaff",
     title: "Fixed Epochs and Constant-Rate Chaff",
-    snippet: "How 30-second ticks and zero-vector chaff pad active and idle links into identical 4608-byte frames at 1.52 KB/s.",
-    keywords: "epoch chaff constant rate timing traffic analysis 4608 30s"
+    snippet: "How 30-second ticks, constant PIR batches (B=2), and zero-vector chaff pad active and idle links into identical 4608-byte frames at 2.75 KB/s.",
+    keywords: "epoch chaff constant rate timing traffic analysis 4608 30s 2.75"
   },
   {
     page: "Core Concepts",
@@ -52,8 +52,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Core Concepts",
     href: "concepts.html#verify-cs-anti-poisoning",
     title: "Zero-Leakage Anti-Poisoning (verify_cs)",
-    snippet: "How Peer 0 and Peer 1 compare Eurocrypt 2022 verify_cs proofs at 60% of each epoch to discard multi-slot tampering and fill empty slots with CSPRNG noise.",
-    keywords: "verify_cs byzantine poison seal csprng entropy 60%"
+    snippet: "How Peer 0 and Peer 1 run a Noise-KK 2-phase commit-then-reveal seal with 512-bit verify_cs proofs at 60% of each epoch to discard multi-slot tampering.",
+    keywords: "verify_cs 512-bit noise-kk two-phase byzantine poison seal csprng entropy 60%"
   },
   {
     page: "Core Concepts",
@@ -66,8 +66,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Core Concepts",
     href: "concepts.html#post-quantum-ratchet",
     title: "Hybrid X25519 + ML-KEM-768 Ratchets and Slot Hopping",
-    snippet: "Out-of-band nmep1 invites, 1-RTT oblivious intros, dual candidate slot hopping, and 32-epoch forward secrecy.",
-    keywords: "x25519 ml-kem-768 fips 203 post-quantum ratchet invite intro slot hopping"
+    snippet: "Out-of-band nmep1 invites, inner-AEAD 8-slot oblivious intros, 64-level GGM epoch tree, root-key DH + periodic ML-KEM-768 rekeying, and forward secrecy.",
+    keywords: "x25519 ml-kem-768 fips 203 ggm post-quantum ratchet invite intro slot hopping rekey"
   },
   {
     page: "Core Concepts",
@@ -80,8 +80,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Core Concepts",
     href: "concepts.html#vault-and-airlock",
     title: "Dual-Passphrase Deniable Vault, Burn-on-Read, and Airlock",
-    snippet: "Headerless 8 MiB + 64 B Argon2id vault separating Outer decoy and Inner real partitions plus 127.0.0.1 EXIF and header scrubbing.",
-    keywords: "vault argon2id outer inner decoy burn-on-read exif airlock scrubber"
+    snippet: "Headerless 8 MiB + 64 B permuted shared-pool 128 MiB Argon2id vault with equalized dual-open plus opt-in authenticated 127.0.0.1 EXIF and header scrubbing.",
+    keywords: "vault argon2id 128 mib permuted pool outer inner decoy burn-on-read exif airlock scrubber"
   },
   {
     page: "Desktop App Manual",
@@ -94,15 +94,15 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Desktop App Manual",
     href: "desktop-guide.html#build-from-source",
     title: "Build Desktop App From Source and Headless Bridge",
-    snippet: "Compile desktop/ React assets and crates/anonmail-desktop with Tauri v2, or run --headless-bridge on 127.0.0.1:4173.",
-    keywords: "build source tauri react vite webkitgtk headless-bridge"
+    snippet: "Compile desktop/ React assets and crates/anonmail-desktop with Tauri v2 (strict CSP), or run authenticated --headless-bridge with --bridge-token-file.",
+    keywords: "build source tauri react vite webkitgtk headless-bridge bridge-token-file csp"
   },
   {
     page: "Desktop App Manual",
     href: "desktop-guide.html#vault-onboarding",
-    title: "Vault Creation and Outer Decoy vs Inner Real Switching",
-    snippet: "Initialize a dual-passphrase vault, choose production vs fast-KDF evaluation mode, and switch partitions via Lock / Switch Partition.",
-    keywords: "vault onboarding outer decoy inner real passphrase switch lock"
+    title: "Vault Creation and Partition-Neutral Unlock",
+    snippet: "Initialize a fixed-size production 128 MiB Argon2id vault, unlock with equalized timing, and use partition-neutral Unlocked Vault and Lock Vault controls.",
+    keywords: "vault onboarding unlocked vault partition neutral passphrase lock"
   },
   {
     page: "Desktop App Manual",
@@ -129,8 +129,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Desktop App Manual",
     href: "desktop-guide.html#contacts-and-beacons",
     title: "Contacts, nmep1 Invites, and Clearnet Beacons",
-    snippet: "Share reusable Clearnet Email URLs, generate one-time nmep1 post-quantum invites, and verify contact fingerprints.",
-    keywords: "contacts beacons nmep1 invite fingerprint clearnet url"
+    snippet: "Share rotating Clearnet Email URLs, quarantine unsolicited clearnet introductions, generate one-time nmep1 invites, and verify symmetric fingerprints.",
+    keywords: "contacts beacons quarantine intros approve-intro reject-intro nmep1 invite fingerprint clearnet url"
   },
   {
     page: "Desktop App Manual",
@@ -220,22 +220,22 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "CLI & Airlock",
     href: "cli-and-airlock.html#cli-vault-and-daemons",
     title: "CLI Reference: init, host, quorum-node, daemon",
-    snippet: "Flag-by-flag reference for vault initialization, clearnet hosting, volatile quorum peers, and the local epoch daemon.",
-    keywords: "init host quorum-node daemon flags outer-pass inner-pass epoch-ms domain-bits retention"
+    snippet: "Flag-by-flag reference for vault init, clearnet hosting, Noise-KK quorum peers, and daemon with safe TTY/0600 passphrase files and pinned endpoints.",
+    keywords: "init host quorum-node daemon flags passphrase-file outer-pass-file inner-pass-file seal-listen partner-pubkey epoch-ms domain-bits retention"
   },
   {
     page: "CLI & Airlock",
     href: "cli-and-airlock.html#cli-contacts-and-mail",
-    title: "CLI Reference: invite, accept, send, inbox, read, burn",
-    snippet: "Flag-by-flag reference for contact invites, cold clearnet sends, attachments, inbox listing, burn-on-read, and manual shredding.",
-    keywords: "invite accept send inbox read burn no-burn attach burn-after-read petname"
+    title: "CLI Reference: invite, accept, intros, send, inbox, read, burn",
+    snippet: "Flag-by-flag reference for authenticated invites, quarantined clearnet intros, cold sends, attachments, inbox listing, burn-on-read, and manual shredding.",
+    keywords: "invite accept intros approve-intro reject-intro authenticated auth-token send inbox read burn no-burn attach burn-after-read petname"
   },
   {
     page: "CLI & Airlock",
     href: "cli-and-airlock.html#cli-diagnostics-and-tui",
-    title: "CLI Reference: verify-deniability, status, tui",
-    snippet: "Run offline deniability verification, check daemon epoch metrics, and operate the Ratatui terminal UI with full keybindings.",
-    keywords: "verify-deniability status tui ratatui terminal keybindings"
+    title: "CLI Reference: airlock-creds, verify-deniability, status, tui",
+    snippet: "Fetch per-session airlock credentials, run offline deniability verification, check partition-neutral status, and operate Ratatui TUI with burn modal.",
+    keywords: "airlock-creds verify-deniability status tui ratatui terminal keybindings"
   },
   {
     page: "CLI & Airlock",
@@ -269,15 +269,15 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "CLI & Airlock",
     href: "cli-and-airlock.html#scrubbed-metadata",
     title: "Exact Headers, HTML, and Image Metadata Scrubbed",
-    snippet: "Complete list of stripped RFC 5322 headers, HTML tags, JPEG APP1..APP15/COM markers, and PNG tEXt/eXIf/tIME/pHYs chunks.",
-    keywords: "scrubbed metadata exif gps xmp icc received message-id dkim png jpeg sanitizer"
+    snippet: "Strict allowlist stripping of RFC 5322 headers, HTML tags, JPEG APP0..APP15/COM/post-EOI, and PNG ancillary chunks on outbound and inbound paths.",
+    keywords: "scrubbed metadata exif gps xmp icc received message-id dkim png jpeg allowlist sanitizer"
   },
   {
     page: "Protocol & Architecture",
     href: "protocol-architecture.html#wire-frame-sizes",
     title: "Wire Handshake and Fixed Frame Sizes",
-    snippet: "Exact byte sizes: 48 B ephemeral X25519 handshake, 4608 B write, 256 B ack, 1024 B PIR query, and 16896 B PIR response.",
-    keywords: "wire frame sizes 4608 256 1024 16896 noise x25519 padding"
+    snippet: "Exact byte sizes: 80 B each way Noise-NK/KK handshakes, 4608 B write, 256 B ack, dynamic 1024..8448 B PIR query, and 16896 B PIR response.",
+    keywords: "wire frame sizes 4608 256 1024 8448 16896 noise-nk noise-kk x25519 padding"
   },
   {
     page: "Protocol & Architecture",
@@ -290,8 +290,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Protocol & Architecture",
     href: "protocol-architecture.html#vault-geometry",
     title: "Headerless 8 MiB + 64 B Vault Geometry",
-    snippet: "Exact 8,388,672-byte layout: 64 B salts, 1024 Outer blocks, 1024 Inner blocks, 16 index slots per partition, 7.999978 bits/byte entropy.",
-    keywords: "vault geometry 8 mib 64 b 8388672 blocks index_slots entropy"
+    snippet: "Exact 8,388,672-byte v2 layout: 64 B salts, unified 2048-block permuted shared pool, A/B roots with full AAD, 7.999976 bits/byte entropy.",
+    keywords: "vault geometry 8 mib 64 b 8388672 blocks permuted pool entropy"
   },
   {
     page: "Protocol & Architecture",
@@ -311,14 +311,14 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Protocol & Architecture",
     href: "protocol-architecture.html#bandwidth-and-ram-scaling",
     title: "Bandwidth and Locked RAM Scaling",
-    snippet: "Steady-state 45,568 B/epoch (1.52 KB/s at 30 s) and locked RAM footprint across d=10 (128 MiB), d=12 (512 MiB), and d=14 (2048 MiB).",
-    keywords: "bandwidth scaling 1.52 kb/s ram 128 mib 512 mib 2048 mib"
+    snippet: "Steady-state 82,608 B/epoch TCP wire (2.75 KB/s at 30 s, B=2) and locked RAM footprint across d=8 (32 MiB), d=10 (128 MiB), d=12 (512 MiB), and d=14 (2048 MiB).",
+    keywords: "bandwidth scaling 2.75 kb/s ram 32 mib 128 mib 512 mib 2048 mib"
   },
   {
     page: "Protocol & Architecture",
     href: "protocol-architecture.html#whitepaper-and-spec",
-    title: "22-Page Whitepaper PDF and Normative SPEC.md",
-    snippet: "Direct links to paper/nmep-paper.pdf, paper/nmep-paper.tex, SPEC.md, and benchmark reproduction commands.",
+    title: "26-Page Whitepaper PDF and Normative SPEC.md",
+    snippet: "Direct links to paper/nmep-paper.pdf (26 pages), paper/nmep-paper.tex, SPEC.md, and benchmark reproduction commands.",
     keywords: "whitepaper pdf latex spec.md tectonic benchmark reproduce"
   },
   {

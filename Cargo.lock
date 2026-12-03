@@ -63,9 +63,12 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "mail-parser",
+ "rand_core",
  "serde",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -79,10 +82,12 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -97,6 +102,7 @@ dependencies = [
  "postcard",
  "rand_core",
  "serde",
+ "subtle",
  "thiserror 2.0.21",
  "x25519-dalek",
  "zeroize",
@@ -112,11 +118,13 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chacha20poly1305",
+ "libc",
  "postcard",
  "rand_core",
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -136,10 +144,12 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "clap",
+ "libc",
  "postcard",
  "rand_core",
  "serde",
  "serde_json",
+ "subtle",
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",
@@ -152,12 +162,15 @@ name = "anonmail-vault"
 version = "0.1.0"
 dependencies = [
  "anonmail-crypto",
+ "anonmail-vault",
  "argon2",
+ "blake3",
  "chacha20poly1305",
  "postcard",
  "rand_core",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -246,6 +259,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.2.17",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -253,6 +267,9 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "async-channel"
@@ -399,6 +416,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]

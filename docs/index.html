@@ -62,7 +62,7 @@
         </nav>
         <div class="sidebar-meta">
           <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
-          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 26-Page Whitepaper PDF</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
           <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
         </div>
@@ -121,7 +121,7 @@
                 <span class="lens-tag">[Under the Hood]</span>
               </div>
               <div class="lens-body">
-                <p>NMEP/1 replaces SMTP/IMAP relay queues and persistent account tables with five coordinated mechanisms implemented in Rust: constant-rate BGI16 Verifiable Distributed Point Function (VDPF) blind writes with Eurocrypt 2022 <code>verify_cs</code> proofs into <code>mlock()</code>ed RAM slabs, batched 2-server XOR Private Information Retrieval (XOR-PIR), hybrid <code>X25519 + ML-KEM-768</code> per-epoch ratchets with symmetric designated-verifier <code>BLAKE3</code> MACs (<code>dv_mac</code>), a fixed-size dual-passphrase <code>DeniableVault</code>, and a strictly loopback <code>127.0.0.1</code> metadata-scrubbing airlock.</p>
+                <p>NMEP/1 replaces SMTP/IMAP relay queues and persistent account tables with five coordinated mechanisms implemented in Rust: constant-rate BGI16 Verifiable Distributed Point Function (VDPF) blind writes with 512-bit <code>verify_cs</code> proofs and mutually authenticated Noise <code>KK</code> 2-phase commit-then-reveal sealing into page-aligned <code>mlock()</code>ed RAM slabs, fixed-batch 2-server XOR Private Information Retrieval (XOR-PIR) with optional N-of-N XOR multi-quorum splitting, hybrid <code>X25519 + ML-KEM-768</code> 64-level GGM epoch ratchets with symmetric designated-verifier <code>BLAKE3</code> MACs (<code>dv_mac</code>), a fixed-size permuted shared-pool <code>128 MiB</code> Argon2id <code>DeniableVault</code>, and an opt-in authenticated loopback <code>127.0.0.1</code> metadata-scrubbing airlock.</p>
               </div>
             </div>
           </div>
@@ -164,7 +164,7 @@
                   <td>No</td>
                   <td>No</td>
                   <td>No</td>
-                  <td>2-server XOR-PIR over fixed 4-mask batches</td>
+                  <td>2-server XOR-PIR over constant per-epoch 4-mask batches (round-robin)</td>
                 </tr>
                 <tr>
                   <td>Third-party authorship deniability</td>
@@ -178,7 +178,7 @@
                   <td>No</td>
                   <td>Single passphrase</td>
                   <td>Account seizure</td>
-                  <td>Fixed-size CSPRNG vault with Outer decoy and Inner real partitions</td>
+                  <td>Fixed-size permuted shared-pool CSPRNG vault with equalized dual-Argon2id unlock</td>
                 </tr>
               </tbody>
             </table>
@@ -202,7 +202,7 @@
             </div>
             <div class="workflow-item">
               <h3>Terminal UI, CLI, and Thunderbird / Neomutt / aerc</h3>
-              <p>Operate headlessly over SSH with <code>anonmail tui</code> and scripted subcommands, or point Thunderbird, Neomutt, or aerc at the strictly local <code>127.0.0.1:2525</code> SMTP and <code>127.0.0.1:1143</code> IMAP sanitizing airlock.</p>
+              <p>Operate headlessly over SSH with <code>anonmail tui</code> and 17 CLI subcommands, or opt into authenticated local <code>127.0.0.1:2525</code> SMTP and <code>127.0.0.1:1143</code> IMAP airlocks for Thunderbird, Neomutt, or aerc.</p>
               <a href="cli-and-airlock.html">Open CLI and Airlock Reference</a>
             </div>
             <div class="workflow-item">
@@ -253,7 +253,7 @@
           <ul>
             <li>If you need to exchange regular mail with Gmail, Outlook, banks, or corporate newsletters over port-25 MX records, use Proton Mail, Tuta, or a standard Postfix and Dovecot server. NMEP/1 deliberately avoids plaintext SMTP relay queues.</li>
             <li>If you need sub-second back-and-forth chat or voice calls, use a real-time messenger such as Signal or SimpleX rather than scheduled 30-second epoch ticks.</li>
-            <li>If your threat model requires formally audited software right now, wait for an independent third-party cryptographic review. Release <code>v0.1.0</code> is an un-audited reference implementation.</li>
+            <li>If your threat model requires an independent external third-party cryptographic audit, wait for external review before deploying in high-risk settings. This codebase includes comprehensive automated adversarial tests and remediations from internal security review, yet release <code>v0.1.0</code> has not undergone an external third-party audit.</li>
             <li>If you want network-level subpoena separation from your own clearnet gateway host, configure remote cross-jurisdiction <code>--quorum-pair</code> relays with Tor <code>--socks5 127.0.0.1:9050</code> instead of relying solely on the embedded single-command local quorum.</li>
           </ul>
           <p>Read the complete threat boundary matrix and physical storage caveats in <a href="security-and-troubleshooting.html">Security and Troubleshooting</a>.</p>

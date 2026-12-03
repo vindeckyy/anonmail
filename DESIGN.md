@@ -51,7 +51,7 @@ Every pairing below was verified with `antislop-human/contrast-check.py` (minimu
 |---|---|
 | `Tab` / `Shift+Tab` | Move focus forward or backward across Contacts, Inbox, Reader, and modal fields |
 | `j` / `Down`, `k` / `Up` | Move selection down or up inside the focused list or scroll body |
-| `Enter` | Open selected message (triggering burn-on-read confirmation if flagged) or submit active modal |
+| `Enter` | Open selected message (showing the `BurnReadConfirm` modal if flagged `burn_after_read`) or submit active modal |
 | `c` | Open Compose modal (`To`, `Subject`, `Burn-on-Read` `Space` toggle, `Body`) |
 | `i` | Open Create Invite modal (`nmep1:` post-quantum contact bundle) |
 | `a` | Open Accept Invite modal (`Petname` + `nmep1:` URI) |
@@ -63,8 +63,9 @@ Every pairing below was verified with `antislop-human/contrast-check.py` (minimu
 
 ## Required States (R-27)
 
+- **Partition-neutral chrome and RAII cleanup**: The TUI status bar displays `[Unlocked Vault]` without leaking Outer vs. Inner partition identity, enforces an explicit burn-on-read confirmation modal (`BurnReadConfirm`), and installs an RAII terminal guard so panics or early exits always leave raw mode and alternate screen cleanly.
 - **Empty Contacts**: `"No contacts yet. Press [i] to generate an nmep1 invite or [a] to accept one."`
-- **Empty Inbox**: `"No messages in this vault partition. Press [c] to queue an email or wait for the next epoch seal."`
+- **Empty Inbox**: `"No messages in this vault. Press [c] to queue an email or wait for the next epoch seal."`
 - **Waiting / Loading**: Epoch Heartbeat displays real pending outbound chunk count (`Queued: N chunks, awaiting Epoch #E seal in Ts`) with zero invented placeholder metrics.
 - **Error State**: Inline banner prefixed `[ERR]` naming the concrete failure (such as daemon socket offline or empty required form field) and the exact recovery command.
 
@@ -72,7 +73,7 @@ Every pairing below was verified with `antislop-human/contrast-check.py` (minimu
 
 The self-hosted HTTP gateway renders an offline-capable HTML5 Clearnet Drop page sharing the exact `Obsidian Slate` and `Archival Paper` WCAG AA palettes (`ENERGY 1 / RHYTHM 2 / MOTION 1`):
 
-- **Semantic document structure (`R-39`)**: Declares `<html lang="en">`, unique `<title>`, `<header>`, `<nav>`, `<main>`, `<footer>`, single `<h1>`, sequential `<h2>` headings, visible `<label for>` bindings on every control, and strict CSP (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; base-uri 'none'`).
+- **Semantic document structure (`R-39`)**: Declares `<html lang="en">`, unique `<title>`, `<header>`, `<nav>`, `<main>`, `<footer>`, single `<h1>`, sequential `<h2>` headings, visible `<label for>` bindings on every control, and strict CSP (`default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`) with static same-origin CSS/JS assets, CSRF protection, and sliding-window rate limits.
 - **Interaction affordances and reduced motion (`R-19`, `R-32`, `R-39`)**: Applies `cursor: pointer` across enabled buttons/links/checkbox labels, `:focus-visible` `3px` high-contrast outlines, distinct `:hover` and `:active` states, and `@media (prefers-reduced-motion: reduce)` disabling transitions.
 - **Responsive three-state reflow (`R-03`, `44x44px` tap targets)**: Uses fluid `clamp()` type and collapses cleanly across `< 640px` (single column stack), `640px..960px` (two-column verification strip above compose form), and `>= 960px` (asymmetric side-by-side layout), enforcing `min-height: 44px; min-width: 44px;` with `>= 10px` gaps on all interactive controls.
 - **Functional theme toggle (`R-21`, `R-34`)**: Ships working client-side theme switching between `data-theme="dark"` (`Obsidian Slate`) and `data-theme="light"` (`Archival Paper`), verified across both modes.
@@ -98,7 +99,7 @@ To prevent cloning another mail product (`R-30`) and satisfy `R-31`, every visua
 | Dual functional palettes | Shipping both `Obsidian` (dark default) and `Archival Paper` (light mode) supports low-light and daylight rooms with matching contrast guarantees (`R-21`, `R-25`, `R-34`) |
 | Typography hierarchy | System sans-serif prose paired with monospace strictly for hex fingerprints, `nmep1:` URIs, epoch counters, and shortcut labels preserves legibility without terminal-only styling (`R-06`) |
 | Custom geometric SVG icons | Inline geometric SVG icons (`aria-hidden="true"`) paired with explicit text labels communicate folders, locks, burns, and network controls without stock icon packs or emojis (`R-04`) |
-| Explicit cryptographic gates | Dedicated views for dual-partition vault setup, `Burn-on-read` shred confirmation, `Epoch Heartbeat` telemetry, and local authorship deniability verification keep protocol boundaries clear in daily use |
+| Explicit cryptographic gates | Dedicated views for vault setup, `Burn-on-read` shred confirmation, click-to-preview sanitized attachments, `Epoch Heartbeat` telemetry (`30_000 ms` default), non-dismissible collocated quorum warnings, quarantined clearnet intro review, and local authorship deniability verification keep protocol boundaries clear in daily use |
 | Bounded elevation | Thin surface borders carry standard pane separation while elevated shadows apply only to the docked floating compose window and modal overlays (`R-12`, `R-19`) |
 
 ### Verified WCAG AA Color Palettes (Obsidian and Archival Paper)
@@ -173,7 +174,8 @@ Standard `Tab` and `Shift+Tab` traversal moves through all interactive controls 
 
 | State or Requirement | Desktop Behavior |
 |---|---|
-| Onboarding and partition gate | Presents `Create New Deniable Vault` (outer decoy passphrase, inner real passphrase, and optional fast-KDF evaluation checkbox) alongside `Unlock Existing Vault`, with live validation errors and `Lock / Switch Partition` in the header |
+| Onboarding and partition-neutral header | Presents `Create New Vault` (primary and secondary passphrases derived strictly under production Argon2id `131_072 KiB`, `t = 3`, `p = 4`; no fast-KDF bypass) alongside `Unlock Existing Vault`, clearing React passphrase state immediately on submit and displaying partition-neutral `Unlocked Vault` and `Lock Vault` controls in the header |
+| Security warnings and CSP | Enforces strict Tauri CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'`), displays a non-dismissible warning when Peer 0 and Peer 1 are collocated, gates sanitized JPEG/PNG attachment rendering behind explicit click-to-preview, and authenticates `--headless-bridge` via a per-launch `0o600` bearer token |
 | Empty states | Empty folders, filtered searches, message reader, and contacts display clear next-step instructions instead of blank panels |
 | Loading and waiting states | Live `Epoch Heartbeat` telemetry polls real RPC state (`epoch_now`, `last_sealed_epoch`, `real_ticks`, `chaff_ticks`, and `queued_outbound_chunks`) with zero invented counters |
 | Error states | RPC errors, form validation issues, and burn warnings display inline using alert colors (`#F07167` or `#B42318`) with actionable recovery controls |
@@ -187,7 +189,7 @@ Standard `Tab` and `Shift+Tab` traversal moves through all interactive controls 
 | `Docs` GitHub Pages badge (`R-09`, `R-31`) | Links readers straight from the repository header to the 7-page static documentation site (`https://vindeckyy.github.io/anonmail/`) in matching `#0F1215` and `#D49B35` Obsidian Slate styling with explicit `width="122"` and `height="20"` attributes (`R-40`). |
 | `Paper` whitepaper badge (`R-09`, `R-31`) | Links directly to `paper/nmep-paper.pdf` in matching `#0F1215` and `#D49B35` Obsidian Slate badge styling with explicit `width="120"` and `height="20"` attributes (`R-40`). |
 | Full-width hero shot (`02-inbox-compose-dark.png`) | Leads the README with the primary three-pane `Inbox`, `MessageReader`, and EXIF-scrubbing `FloatingCompose` dock in `Obsidian` dark mode so core triage and sanitization appear immediately (`R-31`, `R-40`). |
-| Whitepaper page-1 preview (`assets/paper-page1.png`) | Displays a clickable `760x984` (`R-40`) first-page thumbnail inside the README whitepaper section so readers inspect the title, abstract, and table of contents before opening the full `22`-page PDF (`R-09`, `R-31`). |
+| Whitepaper page-1 preview (`assets/paper-page1.png`) | Displays a clickable `760x984` (`R-40`) first-page thumbnail inside the README whitepaper section so readers inspect the title, abstract, and table of contents before opening the full `26`-page PDF (`R-09`, `R-31`). |
 | `2x2` comparison grid (`03`, `01`, `04`, `06`) | Pairs `Archival Paper` light mode, dual-partition vault onboarding, `Contacts & Beacons`, and the `Authorship Deniability Proof` `PASS` state at `700x438` (`R-40`) with concise captions (`R-09`) instead of verbose prose stacks. |
 | `Network & Airlock` architecture shot (`05-network-airlock.png`) | Placed inside the desktop client section to link Tauri v2 build setup directly to live `Epoch Heartbeat` telemetry, quorum pair status, and `127.0.0.1` SMTP/IMAP airlock bindings (`R-31`). |
 

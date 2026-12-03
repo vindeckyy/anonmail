@@ -596,8 +596,8 @@
           "</div>" +
           "<p>" +
           (state.poison
-            ? "At 60% of the epoch, Peer 0 and Peer 1 compare their 32-byte Eurocrypt 2022 verify_cs proofs (pi_0 vs pi_1). Because the malicious key touched multiple slots, pi_0 != pi_1. Both peers drop the poisoned write before XORing into the mlock()ed epoch accumulator, leaving honest mail untouched."
-            : "At 60% of the epoch, Peer 0 and Peer 1 compare (pi, cw_digest) for every submitted write without learning slot alpha. Because pi_0 == pi_1, valid deltas XOR into A^(0) and A^(1), peers combine SealedSlab = A^(0) XOR A^(1), and any empty all-zero slots receive coordinated OS CSPRNG bytes so RAM stays near 8.0 bits/byte entropy.") +
+            ? "At 60% of the epoch, Peer 0 and Peer 1 run a 2-phase commit-then-reveal exchange over their isolated Noise-KK channel, comparing 512-bit t_bit-bound verify_cs proofs (pi_0 vs pi_1). Because the malicious key touched multiple slots, pi_0 != pi_1. Both peers drop the poisoned write before XORing into the mlock()ed epoch accumulator, leaving honest mail untouched."
+            : "At 60% of the epoch, Peer 0 and Peer 1 run a 2-phase commit-then-reveal exchange over their isolated Noise-KK channel, comparing (pi, cw_digest) for every submitted write without learning slot alpha. Because pi_0 == pi_1, valid deltas XOR into A^(0) and A^(1), peers combine SealedSlab = A^(0) XOR A^(1) with a baseline cover mask, and empty slots receive deterministic seed_0 || seed_1 CSPRNG fill before transactional SealFinalizeAck.") +
           "</p>" +
           '<div class="sim-hex-grid">' +
           '<div class="sim-hex-row"><div class="sim-hex-label">Peer 0 verify_cs digest pi_0</div><div class="sim-hex-val">' + pi0 + "</div></div>" +
@@ -623,9 +623,9 @@
           '<span class="status-token status-pass">[1024 B REQ / 16896 B RESP]</span>' +
           "</div>" +
           "<p>" +
-          "At the start of Epoch #4109, the recipient derives their expected rendezvous slot from the post-quantum ratchet, flips a coin for all 1024 bits to build mask q0, flips only target bit " +
+          "At the start of Epoch #4109, the recipient derives their expected rendezvous slot from the 64-level GGM post-quantum ratchet, flips a coin for all 1024 bits to build mask q0, flips only target bit " +
           slotIdx +
-          " to build q1 = q0 XOR e_alpha, and pads every request to FIXED_PIR_BATCH_SIZE = 4 queries. Each peer XORs every selected 4096-byte row in constant time and returns a 16896-byte frame." +
+          " to build q1 = q0 XOR e_alpha, and sends a constant schedule of DEFAULT_PIR_BATCHES_PER_EPOCH = 2 batches (4 masks each) inside pir_req_frame_bytes(d) = 1024 B frames. Each peer XORs every selected 4096-byte row in constant time and returns a 16896-byte frame." +
           "</p>" +
           '<div class="sim-hex-grid">' +
           '<div class="sim-hex-row"><div class="sim-hex-label">Query mask q0 sent to Peer 0</div><div class="sim-hex-val">' + mask0 + "</div></div>" +
@@ -654,8 +654,8 @@
           "</div>" +
           "<p>" +
           (isReal && !state.poison
-            ? "The recipient opens the 4096-byte PURB with XChaCha20-Poly1305 key purb_key_e and verifies the 32-byte symmetric BLAKE3 tag dv_mac under dv_mac_key_e, then commits the decrypted mail into the active partition of their fixed-size DeniableVault. Because no asymmetric signature exists, the recipient holds the exact same symmetric MAC key and can forge an equally valid incoming PURB offline."
-            : "The recovered slot contains CSPRNG noise rather than a valid AEAD ciphertext for purb_key_e, so open_purb_chunk silently ignores it without revealing whether a message existed. Even when a real message arrives, authorship remains deniable because dv_mac is symmetric.") +
+            ? "The recipient opens the 4096-byte PURB with XChaCha20-Poly1305 key purb_key_e (binding version 0x02 and epoch AAD) and verifies the 32-byte symmetric BLAKE3 tag dv_mac under dv_mac_key_e, then commits the decrypted mail into the active partition of their fixed-size permuted-pool DeniableVault. Because no asymmetric signature exists, the recipient holds the exact same symmetric MAC key and can call non-mutating forge_incoming_purb_as_recipient(&self, ...) offline."
+            : "The recovered slot contains CSPRNG noise rather than a valid AEAD ciphertext for purb_key_e, so open_purb_chunk silently ignores it without revealing whether a message existed. Even when a real message arrives, offline authorship remains deniable because dv_mac is symmetric.") +
           "</p>" +
           '<div class="sim-hex-grid">' +
           '<div class="sim-hex-row"><div class="sim-hex-label">Shared epoch MAC key dv_mac_key_e</div><div class="sim-hex-val">Known equally to Sender and Recipient (derived from X25519 + ML-KEM-768)</div></div>' +
@@ -789,9 +789,9 @@
         summary:
           "A network observer records packet timings, byte lengths, and stream frequencies on links entering and leaving a client daemon or relay host.",
         protected: [
-          "Every epoch tick sends fixed-size frames: 4608 B write, 256 B ack, 1024 B PIR batch request, and 16896 B PIR response (45,568 B/epoch total).",
-          "Active mail sending and idle ticks produce identical byte counts and steady 30-second cadence (1.52 KB/s).",
-          "Raw TCP wire transport uses a 48-byte ephemeral X25519 exchange with zero TLS certificates or SNI headers.",
+          "Every epoch tick sends a constant schedule (default B = 2 PIR batches) of fixed-size frames: 4608 B write, 256 B ack, pir_req_frame_bytes(d) = 1024 B PIR batch request, and 16896 B PIR response (81,408 B inner / 82,608 B total TCP wire per epoch).",
+          "Active mail sending and idle ticks produce identical byte counts and steady 30-second cadence (2.75 KB/s at B = 2, or 1.55 KB/s at B = 1), independent of contact count.",
+          "Raw TCP wire transport uses a pinned 80-byte-each-way Noise-NK handshake (160 B total) with zero TLS certificates or SNI headers.",
           "Message payloads sit inside 4096-byte XChaCha20-Poly1305 PURBs padded with OS CSPRNG bytes."
         ],
         exposed: [
@@ -808,18 +808,18 @@
         summary:
           "An inspector seizes your laptop at a border crossing, images the disk, and compels you to provide a passphrase for your AnonMail vault file.",
         protected: [
-          "The vault file has fixed size (8 MiB + 64 B at N = 1024) initialized with OS CSPRNG noise (7.999978 bits/byte measured Shannon entropy) and zero cleartext headers or magic bytes.",
-          "Supplying the Outer passphrase opens a complete, functional decoy partition derived via Argon2id (65536 KiB, 3 iterations) while the Inner partition remains statistically indistinguishable from unused random capacity.",
-          "Burned and burn_after_read messages overwrite their assigned 4096-byte vault blocks with fresh OS CSPRNG bytes and call sync_all().",
-          "Because messages carry symmetric dv_mac tags instead of PGP signatures, even decrypted correspondence cannot serve as third-party cryptographic proof of sender authorship."
+          "The vault file has fixed size (8 MiB + 64 B at N = 1024, 0o600 permissions) initialized with OS CSPRNG noise (7.999976 bits/byte measured Shannon entropy) and zero cleartext headers or magic bytes.",
+          "Supplying the Outer passphrase opens a complete, functional decoy partition while open() runs both 128 MiB Argon2id derivations unconditionally (~328 ms vs ~332 ms on Apple M4) and displays a partition-neutral Unlocked Vault status with zero UI hints of a second partition.",
+          "Both partitions share a single 2N-block pool indexed through secret per-partition keyed Feistel permutations with cover-block re-encryption, per-message ephemeral msg_key, and suppressed burn_after_read preview snippets.",
+          "Because messages carry symmetric dv_mac tags instead of PGP signatures, even decrypted correspondence cannot serve as third-party offline cryptographic proof of sender authorship."
         ],
         exposed: [
           "Copy-on-write filesystems (APFS local Time Machine snapshots, ZFS snapshots, Btrfs CoW) and SSD FTL wear-leveling can retain older copies of overwritten blocks.",
-          "Comparing two forensic disk images captured at different points in time can reveal changed block offsets in the second half of the vault file if Inner mail changed while Outer mail did not.",
-          "An unlocked desktop app or shell history carrying raw passphrases exposes secrets in live RAM or command logs."
+          "Multi-snapshot differential forensics: capturing two forensic disk images across time can still reveal that encrypted vault blocks changed between snapshots even if visible Outer mail did not change.",
+          "An unlocked desktop app exposes active keys in live RAM."
         ],
         mitigation:
-          "Lock or quit AnonMail before transit, avoid passing passphrases in shell history, disable local filesystem snapshots on the vault directory, and maintain plausible Outer partition activity."
+          "Lock or quit AnonMail before transit, supply passphrases via hidden TTY prompts or 0o600 files (never raw CLI arguments), disable local filesystem snapshots on the vault directory, and maintain plausible Outer partition activity."
       },
       poisoner: {
         title: "Byzantine Slab-Poisoning Client",
@@ -828,13 +828,13 @@
         summary:
           "A malicious sender submits malformed DPF keys attempting to corrupt multiple slots simultaneously and deny service to honest users in the same epoch.",
         protected: [
-          "Every VDPF key includes a 32-byte Eurocrypt 2022 zero-leakage verification seed verify_cs.",
-          "At 60% through each epoch, Peer 0 and Peer 1 evaluate all 1024 leaves and compare (pi_0, cw_digest_0) against (pi_1, cw_digest_1) per write_id.",
+          "Every VDPF key includes a 512-bit (64-byte) t_bit-bound verification seed verify_cs with canonical control-bit checks and Wagner generalized birthday soundness >= 2^128.",
+          "At 60% through each epoch, Peer 0 and Peer 1 evaluate all 1024 leaves and run a mutually authenticated Noise-KK 2-phase commit-then-reveal seal comparing (pi_0, cw_digest_0) against (pi_1, cw_digest_1) per write_id.",
           "Any multi-slot tampering causes pi_0 != pi_1 with overwhelming probability, and both peers discard and zeroize the bad write before merging into the epoch accumulator.",
-          "Honest single-slot writes still verify cleanly without disclosing their target slot index."
+          "Honest single-slot writes still verify cleanly without disclosing their target slot index, and a single malicious peer cannot selectively isolate individual writes."
         ],
         exposed: [
-          "A Byzantine client can still consume relay CPU evaluation time (~4.145 ms per d=10 write on Apple M4) or submit many honest single-slot writes to raise slot collision probability, because v0.1.0 does not yet include anonymous VOPRF rate-limiting tokens."
+          "A Byzantine client can still consume relay CPU evaluation time (~4.431 ms fresh mlock slab / ~4.245 ms reused per d=10 write on Apple M4) or submit many honest single-slot writes to raise slot collision probability, because v0.1.0 does not yet include anonymous VOPRF rate-limiting tokens."
         ],
         mitigation:
           "Monitor relay CPU load, apply network-level rate limits at your reverse proxy or firewall, and stripe traffic across multiple Quorum Pairs."
@@ -848,7 +848,7 @@
         protected: [
           "Post-quantum PURB confidentiality remains intact: colluding peers still cannot decrypt X25519 + ML-KEM-768 ratcheted payloads or forge dv_mac tags.",
           "Per-epoch slot hopping prevents colluding peers from linking slot coordinates at epoch t to epoch t + 1.",
-          "Using multiple independent Quorum Pairs prevents a single colluding pair from observing all striped chunks."
+          "Configuring k >= 2 independent Quorum Pairs activates N-of-N XOR secret sharing across pairs, so any k - 1 colluding pairs recover only uniform random shares."
         ],
         exposed: [
           "Colluding peers can XOR k0 and k1 to see which client circuit wrote to ephemeral slot alpha (and distinguish real writes from zero-vector chaff).",

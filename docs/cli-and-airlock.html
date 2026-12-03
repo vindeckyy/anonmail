@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CLI Reference and Localhost Airlock | AnonMail Documentation</title>
-  <meta name="description" content="Complete flag-by-flag reference for all 13 anonmail CLI subcommands, Ratatui TUI shortcuts, Thunderbird, Neomutt, and aerc setup over 127.0.0.1 SMTP/IMAP, and exact metadata scrubbed by the airlock.">
+  <meta name="description" content="Complete flag-by-flag reference for all 17 anonmail CLI subcommands, Ratatui TUI shortcuts, authenticated Thunderbird, Neomutt, and aerc setup over 127.0.0.1 SMTP/IMAP, and exact metadata scrubbed by the airlock.">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <link rel="stylesheet" href="assets/styles.css">
 </head>
@@ -62,7 +62,7 @@
         </nav>
         <div class="sidebar-meta">
           <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
-          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 26-Page Whitepaper PDF</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
           <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
         </div>
@@ -72,26 +72,27 @@
     <main id="main-content" class="doc-main" tabindex="-1">
       <article class="doc-article">
         <h1>CLI Reference and Localhost Airlock</h1>
-        <p class="lead">Every <code>anonmail</code> subcommand explained flag by flag, followed by complete setup guides for connecting Thunderbird, Neomutt, and aerc through the strictly local <code>127.0.0.1:2525</code> SMTP and <code>127.0.0.1:1143</code> IMAP sanitizing airlock.</p>
+        <p class="lead">All 17 <code>anonmail</code> subcommands explained flag by flag, followed by authenticated setup guides for connecting Thunderbird, Neomutt, and aerc through the opt-in loopback <code>127.0.0.1:2525</code> SMTP and <code>127.0.0.1:1143</code> IMAP sanitizing airlock.</p>
 
         <details class="inline-toc">
           <summary>On this page</summary>
           <ul class="inline-toc-list">
             <li><a href="#cli-conventions">Control files and conventions</a></li>
             <li><a href="#cli-vault-and-daemons">init, host, quorum-node, daemon</a></li>
-            <li><a href="#cli-contacts-and-mail">invite, accept, send, inbox, read, burn</a></li>
-            <li><a href="#cli-diagnostics-and-tui">verify-deniability, status, tui</a></li>
+            <li><a href="#cli-contacts-and-mail">invite, accept, intros, approve-intro, reject-intro, send, inbox, read, burn</a></li>
+            <li><a href="#cli-diagnostics-and-tui">airlock-creds, verify-deniability, status, tui</a></li>
             <li><a href="#airlock-overview">How the 127.0.0.1 airlock works</a></li>
             <li><a href="#setup-thunderbird">Thunderbird setup</a></li>
             <li><a href="#setup-neomutt">Neomutt setup</a></li>
             <li><a href="#setup-aerc">aerc setup</a></li>
-            <li><a href="#scrubbed-metadata">Exact metadata scrubbed</a></li>
+            <li><a href="#scrubbed-metadata">Scrubbed metadata</a></li>
           </ul>
         </details>
 
         <section id="cli-conventions" class="doc-section">
-          <h2>Control Files, Passphrases, and Loopback Safety</h2>
-          <p>When you run <code>anonmail host</code> or <code>anonmail daemon</code>, the background engine writes a local control descriptor file (defaulting to <code>~/.anonmail/daemon.ctl</code>) containing the loopback RPC socket address and session token. Client commands (<code>invite</code>, <code>accept</code>, <code>send</code>, <code>inbox</code>, <code>read</code>, <code>burn</code>, <code>status</code>, and <code>tui</code>) talk to that running daemon via <code>--control-file</code> without asking for your vault passphrase again.</p>
+          <h2>Control Files, Safe Passphrase Input, and Loopback Safety</h2>
+          <p>When you run <code>anonmail host</code> or <code>anonmail daemon</code>, the background engine creates a local <code>0o600</code> (owner-only, created with <code>O_NOFOLLOW</code> on Unix) control descriptor file (defaulting to <code>~/.anonmail/daemon.ctl</code>) containing the loopback RPC socket address and session token. Client commands (<code>invite</code>, <code>accept</code>, <code>intros</code>, <code>approve-intro</code>, <code>reject-intro</code>, <code>airlock-creds</code>, <code>send</code>, <code>inbox</code>, <code>read</code>, <code>burn</code>, <code>status</code>, and <code>tui</code>) talk to that running daemon via <code>--control-file</code> without asking for your vault passphrase again.</p>
+          <p>AnonMail never accepts raw passphrases as command-line arguments (preventing leakage via <code>ps</code>, <code>/proc/*/cmdline</code>, and shell history). Supply passphrases via hidden interactive TTY prompts (default), <code>0o600</code> files (<code>--passphrase-file</code>, <code>--outer-pass-file</code>, <code>--inner-pass-file</code>), <code>--passphrase-stdin</code>, or environment variables (<code>ANONMAIL_PASSPHRASE</code>, <code>ANONMAIL_OUTER_PASSPHRASE</code>, <code>ANONMAIL_INNER_PASSPHRASE</code>).</p>
           <p>To build the CLI binary from source, run:</p>
           <div class="code-block">
             <div class="code-head">
@@ -108,66 +109,76 @@
 
           <div class="cmd-card">
             <h3><code>anonmail init</code></h3>
-            <p>Creates a brand-new fixed-size headerless dual-passphrase vault filled with OS CSPRNG random bytes prior to writing encrypted Outer and Inner index blocks.</p>
+            <p>Creates a brand-new fixed-size headerless <code>0o600</code> vault filled with OS CSPRNG random bytes prior to writing encrypted index blocks under production <code>Argon2id</code> (<code>131072 KiB</code>, <code>t = 3</code>, <code>p = 4</code>). Weak test KDF presets are compiled out of non-test builds.</p>
             <dl class="flag-list">
               <dt>--vault &lt;PATH&gt; (required)</dt>
               <dd>File path where the vault file will be created, such as <code>~/.anonmail/alice.vault</code>.</dd>
-              <dt>--outer-pass &lt;STRING&gt; (required)</dt>
-              <dd>Passphrase that opens the Outer decoy partition. Must differ from <code>--inner-pass</code>.</dd>
-              <dt>--inner-pass &lt;STRING&gt; (required)</dt>
-              <dd>Passphrase that opens the Inner real partition.</dd>
+              <dt>--outer-pass-file &lt;PATH&gt; (optional)</dt>
+              <dd>Reads the primary/outer passphrase from a <code>0o600</code> file (omit to enter interactively on a hidden TTY or set <code>ANONMAIL_OUTER_PASSPHRASE</code>).</dd>
+              <dt>--inner-pass-file &lt;PATH&gt; (optional)</dt>
+              <dd>Reads the secondary/inner passphrase from a <code>0o600</code> file (must differ from the primary passphrase; omit to prompt interactively or set <code>ANONMAIL_INNER_PASSPHRASE</code>).</dd>
+              <dt>--passphrase-stdin (optional switch)</dt>
+              <dd>Reads passphrase line(s) from standard input instead of an interactive TTY prompt.</dd>
+              <dt>--single-partition (optional switch)</dt>
+              <dd>Initializes a single-partition vault without a secondary passphrase (still occupying the identical fixed file size and CSPRNG noise floor).</dd>
               <dt>--blocks-per-partition &lt;USIZE&gt; (default: 1024)</dt>
               <dd>Number of <code>4096 B</code> blocks per partition (minimum <code>32</code>). Default <code>1024</code> allocates <code>64 + 2 * 1024 * 4096 = 8,388,672 B</code> (<code>8 MiB + 64 B</code>).</dd>
-              <dt>--fast-kdf (optional switch)</dt>
-              <dd>Uses reduced Argon2id parameters (<code>1024 KiB</code>, 1 iteration) strictly for automated test suites. Omit for real vaults so production Argon2id (<code>65536 KiB</code>, 3 iterations) applies.</dd>
             </dl>
           </div>
 
           <div class="cmd-card">
             <h3><code>anonmail host</code></h3>
-            <p>Starts a single-command self-hosted Clearnet Email node serving <code>/.well-known/nmep/&lt;handle&gt;</code>, <code>/u/&lt;handle&gt;</code>, and <code>/nmep/v1/quorum</code> alongside your local epoch daemon. If no <code>--quorum-pair</code> is supplied, spawns an embedded volatile <code>mlock()</code>ed Quorum Pair automatically.</p>
+            <p>Starts a single-command self-hosted Clearnet Email node serving <code>/.well-known/nmep/&lt;handle&gt;</code>, <code>/u/&lt;handle&gt;</code>, and pinned <code>POST /nmep/v1/quorum</code> alongside your local epoch daemon. If no <code>--quorum-pair</code> is supplied, spawns an embedded volatile <code>mlock()</code>ed Quorum Pair and logs a non-dismissible collocated-quorum security warning.</p>
             <dl class="flag-list">
               <dt>--vault &lt;PATH&gt; (required)</dt>
               <dd>Path to your existing vault file.</dd>
-              <dt>--passphrase &lt;STRING&gt; (required)</dt>
-              <dd>Passphrase for whichever partition (Outer or Inner) you want active during this run.</dd>
+              <dt>--passphrase-file &lt;PATH&gt; / --passphrase-stdin (optional)</dt>
+              <dd>Reads the unlock passphrase from a <code>0o600</code> file or stdin; omit both to prompt on a hidden TTY or supply <code>ANONMAIL_PASSPHRASE</code>.</dd>
               <dt>--handle &lt;STRING&gt; (required)</dt>
               <dd>Public handle name published at <code>/u/&lt;handle&gt;</code> and <code>/.well-known/nmep/&lt;handle&gt;</code>.</dd>
-              <dt>--http-bind &lt;SOCKET_ADDR&gt; (default: 0.0.0.0:8080)</dt>
-              <dd>Local interface and port for the HTTP gateway. Use <code>127.0.0.1:8080</code> when placing Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel in front.</dd>
+              <dt>--http-bind &lt;SOCKET_ADDR&gt; (default: 127.0.0.1:8080)</dt>
+              <dd>Local interface and port for the HTTP gateway (defaults safely to loopback <code>127.0.0.1:8080</code> for placing Caddy, Nginx, Cloudflare Tunnel, or Tailscale Funnel in front).</dd>
               <dt>--public-url &lt;URL&gt; (default: empty)</dt>
               <dd>External HTTPS address advertised in your Clearnet Beacon, such as <code>https://mail.example.org/u/alice</code>.</dd>
-              <dt>--quorum-pair &lt;ID,PEER0,PEER1&gt; (repeatable, optional)</dt>
-              <dd>External Quorum Pair coordinates (comma-separated pair ID, Peer 0 address or <code>/nmep/v1/quorum</code> URL, and Peer 1 address). Supply one or more remote pairs to separate relay trust from your web gateway.</dd>
+              <dt>--public-quorum-url &lt;URL&gt; (repeatable, optional)</dt>
+              <dd>Explicitly published pinned public quorum URLs advertised inside the <code>ClearnetBeacon</code> JSON.</dd>
+              <dt>--quorum-pair &lt;ID,PEER0#pk=...,PEER1#pk=...&gt; (repeatable, optional)</dt>
+              <dd>Pinned remote Quorum Pair coordinates (comma-separated pair ID, Peer 0 endpoint with <code>#pk=</code> or <code>?pk=</code> static X25519 key, and Peer 1 endpoint with pinned key). Repeat to activate N-of-N XOR secret sharing across pairs.</dd>
               <dt>--epoch-ms &lt;U64&gt; (default: 30000)</dt>
               <dd>Epoch duration in milliseconds (30 seconds default). Must match your chosen Quorum Pairs.</dd>
               <dt>--domain-bits &lt;U8&gt; (default: 10)</dt>
               <dd>Slab depth <code>d</code> (<code>3..=14</code>), giving <code>2^d</code> slots per epoch (<code>1024</code> slots at default <code>10</code>).</dd>
+              <dt>--persist-beacon (optional switch)</dt>
+              <dd>Persists the generated handle beacon record into the unlocked vault file across restarts.</dd>
+              <dt>--beacon-rotation-epochs &lt;U64&gt; (default: 240)</dt>
+              <dd>Number of epochs between automatic Clearnet Beacon keypair rotations (keeps one prior beacon active during a grace window).</dd>
               <dt>--smtp &lt;LOOPBACK_ADDR&gt; (optional)</dt>
-              <dd>Enables the sanitizing SMTP airlock strictly on a loopback address such as <code>127.0.0.1:2525</code>.</dd>
+              <dd>Enables the opt-in authenticated sanitizing SMTP airlock strictly on a loopback address such as <code>127.0.0.1:2525</code>. Inspect session credentials with <code>anonmail airlock-creds</code>.</dd>
               <dt>--imap &lt;LOOPBACK_ADDR&gt; (optional)</dt>
-              <dd>Enables the local IMAP airlock strictly on a loopback address such as <code>127.0.0.1:1143</code>.</dd>
+              <dd>Enables the opt-in authenticated local IMAP airlock strictly on a loopback address such as <code>127.0.0.1:1143</code>.</dd>
               <dt>--socks5 &lt;SOCKET_ADDR&gt; (optional)</dt>
-              <dd>Routes outbound quorum connections through a SOCKS5 proxy such as Tor at <code>127.0.0.1:9050</code>.</dd>
+              <dd>Routes outbound quorum and clearnet discovery connections through a SOCKS5 proxy (IPv4/IPv6 + Tor <code>IsolateSOCKSAuth</code>) such as Tor at <code>127.0.0.1:9050</code>.</dd>
               <dt>--control-bind &lt;SOCKET_ADDR&gt; (default: 127.0.0.1:0)</dt>
               <dd>Loopback address for the local CLI/TUI control listener (<code>:0</code> picks an ephemeral OS port).</dd>
               <dt>--control-file &lt;PATH&gt; (default: ~/.anonmail/daemon.ctl)</dt>
-              <dd>Path where the running control socket metadata is stored.</dd>
-              <dt>--fast-kdf (optional switch)</dt>
-              <dd>Matches vaults initialized with <code>--fast-kdf</code>.</dd>
+              <dd>Path where the <code>0o600</code> running control socket metadata is stored.</dd>
             </dl>
           </div>
 
           <div class="cmd-card">
             <h3><code>anonmail quorum-node</code></h3>
-            <p>Runs a standalone volatile RAM-only Quorum Peer relay (zero accounts, zero disk queues, locked in physical memory via <code>libc::mlock</code>).</p>
+            <p>Runs a standalone volatile RAM-only Quorum Peer relay (zero accounts, zero disk queues, locked in physical memory via anonymous <code>mmap</code> + <code>libc::mlock</code> + <code>MADV_DONTDUMP</code>/<code>MADV_NOCORE</code>).</p>
             <dl class="flag-list">
               <dt>--listen &lt;SOCKET_ADDR&gt; (required)</dt>
-              <dd>TCP bind address for headerless Noise quorum RPC traffic, such as <code>0.0.0.0:7100</code>.</dd>
+              <dd>TCP bind address for pinned Noise-NK client RPC traffic, such as <code>0.0.0.0:7100</code>. Prints this peer's static X25519 public key at startup.</dd>
+              <dt>--seal-listen &lt;SOCKET_ADDR&gt; (optional)</dt>
+              <dd>Dedicated isolated TCP listener for mutually authenticated Noise-KK inter-peer 2-phase sealing (default: same IP, ephemeral port).</dd>
               <dt>--peer-bit &lt;0 | 1&gt; (required)</dt>
-              <dd>Assigns Peer 0 (coordinates the 60% epoch seal handshake) or Peer 1 (answers seal exchanges).</dd>
-              <dt>--pair-peer &lt;HOST:PORT&gt; (required)</dt>
-              <dd>Network address of the partner peer in this Quorum Pair.</dd>
+              <dd>Assigns Peer 0 (coordinates the 60% epoch 2-phase commit-then-reveal seal) or Peer 1 (answers authenticated seal exchanges).</dd>
+              <dt>--pair-peer &lt;HOST:PORT[#pk=...]&gt; (optional/required for paired operation)</dt>
+              <dd>Seal listener endpoint of the partner peer in this Quorum Pair, optionally embedding <code>#pk=&lt;base64url&gt;</code>.</dd>
+              <dt>--partner-pubkey &lt;BASE64URL&gt; (optional)</dt>
+              <dd>Partner peer's pinned static X25519 public key (required unless embedded in <code>--pair-peer</code>).</dd>
               <dt>--epoch-ms &lt;U64&gt; (default: 30000)</dt>
               <dd>Epoch duration in milliseconds (must match partner peer and connecting daemons).</dd>
               <dt>--domain-bits &lt;U8&gt; (default: 10)</dt>
@@ -175,22 +186,22 @@
               <dt>--retention &lt;USIZE&gt; (default: 32)</dt>
               <dd>Number of sealed epoch slabs kept in locked RAM before zeroizing oldest epochs (<code>32 * 4 MiB = 128 MiB</code> at <code>d = 10</code>).</dd>
               <dt>--http-bind &lt;SOCKET_ADDR&gt; (optional)</dt>
-              <dd>Exposes <code>POST /nmep/v1/quorum</code> over HTTP so a TLS reverse proxy can front this Quorum Peer.</dd>
+              <dd>Exposes pinned authenticated <code>POST /nmep/v1/quorum</code> over HTTP so a TLS 1.3 reverse proxy can front this Quorum Peer.</dd>
             </dl>
           </div>
 
           <div class="cmd-card">
             <h3><code>anonmail daemon</code></h3>
-            <p>Runs the constant-rate epoch daemon against one or more explicit remote Quorum Pairs, with optional loopback SMTP/IMAP airlock, optional Tor SOCKS5 proxy, and optional clearnet gateway flags.</p>
+            <p>Runs the constant-rate epoch daemon against one or more pinned remote Quorum Pairs, with optional opt-in authenticated loopback SMTP/IMAP airlocks, optional Tor SOCKS5 proxy, and optional clearnet gateway flags.</p>
             <dl class="flag-list">
-              <dt>--vault &lt;PATH&gt;, --passphrase &lt;STRING&gt; (required)</dt>
-              <dd>Vault path and Outer or Inner passphrase.</dd>
-              <dt>--quorum-pair &lt;ID,PEER0,PEER1&gt; (required, repeatable)</dt>
-              <dd>At least one Quorum Pair specification is mandatory in <code>daemon</code> mode.</dd>
-              <dt>--epoch-ms, --domain-bits, --smtp, --imap, --socks5, --control-bind, --control-file, --fast-kdf</dt>
+              <dt>--vault &lt;PATH&gt; (required), --passphrase-file / --passphrase-stdin (optional)</dt>
+              <dd>Vault path and safe passphrase input (defaults to hidden TTY prompt or <code>ANONMAIL_PASSPHRASE</code>).</dd>
+              <dt>--quorum-pair &lt;ID,PEER0#pk=...,PEER1#pk=...&gt; (required, repeatable)</dt>
+              <dd>At least one pinned Quorum Pair specification is mandatory in <code>daemon</code> mode; passing multiple pairs enables N-of-N XOR secret sharing.</dd>
+              <dt>--epoch-ms, --domain-bits, --smtp, --imap, --socks5, --control-bind, --control-file</dt>
               <dd>Identical meaning and defaults as in <code>anonmail host</code>.</dd>
-              <dt>--handle &lt;STRING&gt;, --http-bind &lt;SOCKET_ADDR&gt;, --public-url &lt;URL&gt; (optional)</dt>
-              <dd>When both <code>--handle</code> and <code>--http-bind</code> are passed, also starts the clearnet HTTP beacon and web drop listener.</dd>
+              <dt>--handle, --http-bind, --public-url, --public-quorum-url, --persist-beacon, --beacon-rotation-epochs (optional)</dt>
+              <dd>When both <code>--handle</code> and <code>--http-bind</code> are passed, also starts the clearnet HTTP rotating beacon and strict-CSP web drop listener.</dd>
             </dl>
           </div>
         </section>
@@ -200,10 +211,12 @@
 
           <div class="cmd-card">
             <h3><code>anonmail invite</code></h3>
-            <p>Generates a one-time post-quantum <code>nmep1:</code> invite URI and stores the pending contact inside your unlocked vault partition.</p>
+            <p>Generates a one-time post-quantum <code>nmep1:</code> invite URI and stores the pending contact inside your unlocked vault.</p>
             <dl class="flag-list">
               <dt>--petname &lt;STRING&gt; (required)</dt>
               <dd>Local nickname for the contact (such as <code>bob</code>).</dd>
+              <dt>--authenticated (optional switch)</dt>
+              <dd>Issues a 32-byte out-of-band authentication token that the acceptor must pass via <code>--auth-token</code>, preventing first-writer hijacking on private invites.</dd>
               <dt>--control-file &lt;PATH&gt; (optional)</dt>
               <dd>Path to daemon control file if not using <code>~/.anonmail/daemon.ctl</code>.</dd>
             </dl>
@@ -211,14 +224,29 @@
 
           <div class="cmd-card">
             <h3><code>anonmail accept</code></h3>
-            <p>Accepts either a one-time <code>nmep1:...</code> invite string or a Clearnet Email URL (<code>https://mail.example.org/u/alice</code> or <code>alice@mail.example.org</code>), resolves <code>/.well-known/nmep/&lt;handle&gt;</code> when needed, derives the hybrid <code>X25519 + ML-KEM-768</code> root key, and queues the 1-RTT Intro PURB.</p>
+            <p>Accepts either a one-time <code>nmep1:...</code> invite string or a Clearnet Email URL (<code>https://mail.example.org/u/alice</code> or <code>alice@mail.example.org</code>), resolves <code>/.well-known/nmep/&lt;handle&gt;</code> through the running daemon (honoring daemon <code>--socks5</code>), derives the hybrid <code>X25519 + ML-KEM-768</code> root key, and queues the inner-AEAD 1-RTT Intro PURB.</p>
             <dl class="flag-list">
               <dt>--petname &lt;STRING&gt; (required)</dt>
               <dd>Local nickname to assign to this contact.</dd>
               <dt>--uri &lt;STRING&gt; (required)</dt>
               <dd>An <code>nmep1:...</code> bundle, Clearnet Email URL, or <code>handle@domain</code> alias.</dd>
+              <dt>--auth-token &lt;64-CHAR-HEX&gt; (optional)</dt>
+              <dd>Out-of-band 32-byte authentication token when accepting an <code>--authenticated</code> invite.</dd>
               <dt>--control-file &lt;PATH&gt; (optional)</dt>
               <dd>Override control file path.</dd>
+            </dl>
+          </div>
+
+          <div class="cmd-card">
+            <h3><code>anonmail intros</code>, <code>approve-intro</code>, and <code>reject-intro</code></h3>
+            <p>Manages unsolicited clearnet beacon introductions held in quarantine (bounded at <code>MAX_QUARANTINED_INTROS = 32</code>) before promoting any sender into your active contacts.</p>
+            <dl class="flag-list">
+              <dt>anonmail intros [--control-file &lt;PATH&gt;]</dt>
+              <dd>Lists quarantined incoming introductions with their hex ID, sanitized sender alias, and symmetric post-quantum fingerprint.</dd>
+              <dt>anonmail approve-intro &lt;intro_id_hex&gt; [--petname &lt;STRING&gt;] [--control-file &lt;PATH&gt;]</dt>
+              <dd>Promotes a quarantined introduction into an active bilateral ratchet contact under an optional custom petname.</dd>
+              <dt>anonmail reject-intro &lt;intro_id_hex&gt; [--control-file &lt;PATH&gt;]</dt>
+              <dd>Discards and zeroizes a quarantined introduction without creating a contact.</dd>
             </dl>
           </div>
 
@@ -279,18 +307,23 @@
           <h2>Diagnostics and Interactive TUI Subcommands</h2>
 
           <div class="cmd-card">
+            <h3><code>anonmail airlock-creds</code></h3>
+            <p>Queries the running daemon over <code>--control-file</code> and prints the per-session generated username and secret authentication token required by the opt-in loopback SMTP and IMAP airlocks (when started with <code>--smtp</code> or <code>--imap</code>).</p>
+          </div>
+
+          <div class="cmd-card">
             <h3><code>anonmail verify-deniability</code></h3>
-            <p>Takes no flags. Runs a self-contained offline demonstration: establishes a fresh <code>X25519 + ML-KEM-768</code> bilateral ratchet, seals one genuine sender PURB, forges a distinct incoming PURB using only recipient keys (<code>forge_incoming_purb_as_recipient</code>), and asserts both pass AEAD decryption and <code>dv_mac</code> verification.</p>
+            <p>Takes no flags. Runs a self-contained offline demonstration: establishes a fresh <code>X25519 + ML-KEM-768</code> bilateral ratchet, seals one genuine sender PURB, forges a distinct incoming PURB using only recipient keys via non-mutating <code>forge_incoming_purb_as_recipient(&amp;self, ...)</code>, and asserts both pass AEAD decryption and <code>dv_mac</code> verification.</p>
           </div>
 
           <div class="cmd-card">
             <h3><code>anonmail status</code></h3>
-            <p>Queries the running daemon over <code>--control-file</code> and prints active partition (<code>Outer</code> or <code>Inner</code>), current epoch number and cadence, last sealed epoch, real vs chaff tick counts, queued outbound chunks, quorum pair and contact counts, Clearnet URL, and SMTP/IMAP airlock ports.</p>
+            <p>Queries the running daemon over <code>--control-file</code> and prints a partition-neutral <code>Unlocked Vault</code> state (never revealing Outer vs Inner partition identity), current epoch number and cadence, last sealed epoch, real vs chaff tick counts, queued outbound chunks, quorum pair and contact counts, Clearnet URL, collocated-quorum warning status, and SMTP/IMAP airlock ports.</p>
           </div>
 
           <div class="cmd-card">
             <h3><code>anonmail tui</code></h3>
-            <p>Launches the full-screen Ratatui terminal mail client (accepting optional <code>--control-file</code>) with responsive wide (<code>&gt;= 96</code> cols) and narrow (<code>80x24</code>) layouts plus live Obsidian Slate dark / Archival Paper light theme switching.</p>
+            <p>Launches the full-screen Ratatui terminal mail client (accepting optional <code>--control-file</code>) with responsive wide (<code>&gt;= 96</code> cols) and narrow (<code>80x24</code>) layouts, an RAII terminal-restore guard that cleanly restores raw mode even on panic, an explicit <code>BurnReadConfirm</code> modal gate before decrypting burn-flagged messages, and live Obsidian Slate dark / Archival Paper light theme switching.</p>
           </div>
 
           <div class="table-wrap">
@@ -312,7 +345,7 @@
                 </tr>
                 <tr>
                   <td><kbd>Enter</kbd></td>
-                  <td>Open selected message (or submit active modal form)</td>
+                  <td>Open selected message (opens <code>BurnReadConfirm</code> gate on burn-flagged messages, or submits active modal)</td>
                 </tr>
                 <tr>
                   <td><kbd>c</kbd></td>
@@ -351,8 +384,8 @@
                 <span class="lens-tag">[In Plain English]</span>
               </div>
               <div class="lens-body">
-                <p>If you prefer using Mozilla Thunderbird, Neomutt, or aerc, pass <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code> to <code>anonmail host</code> or <code>anonmail daemon</code>. Those ports listen strictly on your own loopback interface (<code>127.0.0.1</code>) and refuse any network-facing address at startup, so no external machine can connect to them.</p>
-                <p>To send to a paired contact named <code>bob</code>, address your email to <code>bob@anon.local</code>. To cold-send to someone's Clearnet Email URL, address it directly to <code>alice@mail.example.org</code>. Adding custom header <code>X-AnonMail-Burn: true</code> marks the outgoing message for burn-on-read. Deleting and expunging a message over IMAP shreds its blocks in your local vault.</p>
+                <p>If you prefer using Mozilla Thunderbird, Neomutt, or aerc, opt into the airlocks by passing <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code> to <code>anonmail host</code> or <code>anonmail daemon</code>. Those ports are disabled by default, listen strictly on your loopback interface (<code>127.0.0.1</code>), require a per-session random authentication token (retrieved via <code>anonmail airlock-creds</code>), and immediately disconnect cross-protocol HTTP browser smuggling attempts.</p>
+                <p>To send to a paired contact named <code>bob</code>, address your email to <code>bob@anon.local</code>. To cold-send to someone's Clearnet Email URL, address it directly to <code>alice@mail.example.org</code>. Adding custom header <code>X-AnonMail-Burn: true</code> marks the outgoing message for burn-on-read. Reading a burn-flagged message via IMAP or deleting and expunging a message shreds its blocks in your local vault.</p>
               </div>
             </div>
             <div class="lens-block lens-tech">
@@ -360,7 +393,7 @@
                 <span class="lens-tag">[Under the Hood]</span>
               </div>
               <div class="lens-body">
-                <p><code>SmtpAirlockServer</code> advertises <code>250-SIZE 4194304</code>, <code>8BITMIME</code>, and <code>AUTH PLAIN</code>, strips the sender address (<code>MAIL FROM</code>), parses RFC 5322/MIME via <code>sanitize_rfc5322</code>, and routes targets via <code>sanitize_recipient_target</code> (stripping <code>@anon.local</code> / <code>@local</code> to local petnames while preserving external <code>&lt;handle&gt;@&lt;domain&gt;</code> aliases). <code>ImapAirlockServer</code> serves <code>IMAP4rev1 AUTH=PLAIN</code> exposing <code>INBOX</code>, renders synthetic UTC-quantized RFC 5322 messages (<code>Date: ... +0000</code>, <code>Message-ID: &lt;nmep-&lt;uid&gt;@anon.local&gt;</code>), and executes <code>backend.burn_uids()</code> upon <code>EXPUNGE</code> or <code>CLOSE</code>.</p>
+                <p><code>SmtpAirlockServer</code> enforces constant-time <code>AUTH PLAIN</code> / <code>AUTH LOGIN</code> against the session-generated random token, disconnects immediately on HTTP verb prefixes (<code>GET</code>, <code>POST</code>, <code>PUT</code>, <code>HEAD</code>, <code>OPTIONS</code>, <code>CONNECT</code>, <code>DELETE</code>, <code>PATCH</code>) to block browser DNS-rebinding smuggling, advertises <code>250-SIZE 4194304</code> and <code>8BITMIME</code>, strips <code>MAIL FROM</code>, parses RFC 5322/MIME via <code>sanitize_rfc5322</code>, and routes targets via <code>sanitize_recipient_target</code>. <code>ImapAirlockServer</code> requires authenticated <code>LOGIN</code> / <code>AUTHENTICATE PLAIN</code>, serves <code>INBOX</code> with synthetic UTC-quantized RFC 5322 headers, re-sanitizes attachments on inbound read, tracks <code>\Seen</code> and shreds <code>burn_after_read</code> messages on fetch, and executes <code>backend.burn_uids()</code> upon <code>EXPUNGE</code> or <code>CLOSE</code>.</p>
               </div>
             </div>
           </div>
@@ -369,36 +402,37 @@
         <section id="setup-thunderbird" class="doc-section">
           <h2>Client Setup: Mozilla Thunderbird</h2>
           <ol>
-            <li>Start your daemon with <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code>.</li>
+            <li>Start your daemon with <code>--smtp 127.0.0.1:2525 --imap 127.0.0.1:1143</code> and run <code>anonmail airlock-creds</code> to copy your per-session username (<code>anonmail</code>) and generated random password token.</li>
             <li>In Thunderbird, open <strong>Account Settings -&gt; Account Actions -&gt; Add Mail Account</strong>.</li>
-            <li>Enter Name <code>Local Operator</code>, Email address <code>local@anon.local</code>, and Password <code>local</code> (authentication is local-only over loopback; your real passphrase stays inside the daemon). Click <strong>Configure manually</strong>.</li>
-            <li>Set Incoming Protocol to <code>IMAP</code>, Hostname <code>127.0.0.1</code>, Port <code>1143</code>, Connection security <code>None</code> (safe strictly because traffic never leaves <code>127.0.0.1</code>), Authentication method <code>Normal password</code>, Username <code>local</code>.</li>
-            <li>Set Outgoing Hostname to <code>127.0.0.1</code>, Port <code>2525</code>, Connection security <code>None</code>, Authentication method <code>Normal password</code>, Username <code>local</code>.</li>
+            <li>Enter Name <code>Local Operator</code>, Email address <code>anonmail@anon.local</code>, and paste the generated airlock password token from <code>anonmail airlock-creds</code>. Click <strong>Configure manually</strong>.</li>
+            <li>Set Incoming Protocol to <code>IMAP</code>, Hostname <code>127.0.0.1</code>, Port <code>1143</code>, Connection security <code>None</code> (safe strictly because traffic never leaves <code>127.0.0.1</code>), Authentication method <code>Normal password</code>, Username <code>anonmail</code>.</li>
+            <li>Set Outgoing Hostname to <code>127.0.0.1</code>, Port <code>2525</code>, Connection security <code>None</code>, Authentication method <code>Normal password</code>, Username <code>anonmail</code>.</li>
             <li>Click <strong>Done</strong> and confirm Thunderbird's loopback unencrypted-connection warning. Send mail to <code>&lt;petname&gt;@anon.local</code> or <code>&lt;handle&gt;@&lt;domain&gt;</code>.</li>
           </ol>
         </section>
 
         <section id="setup-neomutt" class="doc-section">
           <h2>Client Setup: Neomutt</h2>
-          <p>Save the configuration below to <code>~/.config/neomutt/anonmail.rc</code> and launch with <code>neomutt -F ~/.config/neomutt/anonmail.rc</code>.</p>
+          <p>Run <code>anonmail airlock-creds</code> to obtain the session password token, save the configuration below to <code>~/.config/neomutt/anonmail.rc</code> (with <code>chmod 600</code>), and launch with <code>neomutt -F ~/.config/neomutt/anonmail.rc</code>.</p>
           <div class="code-block">
             <div class="code-head">
               <span class="code-lang">neomuttrc (~/.config/neomutt/anonmail.rc)</span>
               <button type="button" class="copy-btn">Copy</button>
             </div>
             <pre><code>set realname = "Local Operator"
-set from = "local@anon.local"
+set from = "anonmail@anon.local"
 
-# Strictly loopback IMAP airlock (127.0.0.1:1143)
-set imap_user = "local"
-set imap_pass = "local"
+# Strictly loopback IMAP airlock (127.0.0.1:1143) using per-session token
+set imap_user = "anonmail"
+set imap_pass = "`anonmail airlock-creds | awk '/Password:/ {print $2}'`"
 set folder = "imap://127.0.0.1:1143/"
 set spoolfile = "+INBOX"
 set ssl_starttls = no
 set ssl_force_tls = no
 
 # Strictly loopback SMTP airlock (127.0.0.1:2525)
-set smtp_url = "smtp://local:local@127.0.0.1:2525/"
+set smtp_url = "smtp://anonmail@127.0.0.1:2525/"
+set smtp_pass = "$imap_pass"
 set smtp_authenticators = "plain"
 
 # Do not store unencrypted copies outside the DeniableVault
@@ -412,17 +446,17 @@ macro compose B "&lt;edit-headers&gt;G oX-AnonMail-Burn: true&lt;Esc&gt;:wq&lt;E
 
         <section id="setup-aerc" class="doc-section">
           <h2>Client Setup: aerc</h2>
-          <p>Add the stanza below to <code>~/.config/aerc/accounts.conf</code> (ensure <code>chmod 600 ~/.config/aerc/accounts.conf</code> so aerc accepts the file).</p>
+          <p>Fetch your per-session token from <code>anonmail airlock-creds</code>, replace <code>&lt;AIRLOCK_TOKEN&gt;</code> in <code>~/.config/aerc/accounts.conf</code> (or use <code>source-cred-cmd</code> / <code>outgoing-cred-cmd</code>), and ensure <code>chmod 600 ~/.config/aerc/accounts.conf</code>.</p>
           <div class="code-block">
             <div class="code-head">
               <span class="code-lang">ini (~/.config/aerc/accounts.conf)</span>
               <button type="button" class="copy-btn">Copy</button>
             </div>
             <pre><code>[AnonMail]
-source         = imap+insecure://local:local@127.0.0.1:1143
-outgoing       = smtp+insecure://local:local@127.0.0.1:2525
+source         = imap+insecure://anonmail:&lt;AIRLOCK_TOKEN&gt;@127.0.0.1:1143
+outgoing       = smtp+insecure://anonmail:&lt;AIRLOCK_TOKEN&gt;@127.0.0.1:2525
 default        = INBOX
-from           = Local Operator &lt;local@anon.local&gt;
+from           = Local Operator &lt;anonmail@anon.local&gt;
 copy-to        =
 postpone       =</code></pre>
           </div>
@@ -430,7 +464,7 @@ postpone       =</code></pre>
 
         <section id="scrubbed-metadata" class="doc-section">
           <h2>Exact Metadata Scrubbed by <code>anonmail-airlock</code></h2>
-          <p>Every message entering through <code>127.0.0.1:2525</code> SMTP passes through <code>crates/anonmail-airlock/src/sanitizer.rs</code> before leaving your client, and attachments sent via <code>anonmail send</code> or the Desktop Compose dock pass through the same image scrubbers:</p>
+          <p>Every message entering through <code>127.0.0.1:2525</code> SMTP passes through <code>crates/anonmail-airlock/src/sanitizer.rs</code> before leaving your client, attachments sent via <code>anonmail send</code> or the Desktop Compose dock pass through the same strict allowlist image scrubbers, and inbound attachments are re-sanitized again before rendering:</p>
 
           <div class="table-wrap">
             <table>
@@ -464,13 +498,13 @@ postpone       =</code></pre>
                 </tr>
                 <tr>
                   <td>JPEG Images (<code>0xFF 0xD8</code>)</td>
-                  <td><code>APP1..APP15</code> (<code>0xE1..0xEF</code>: EXIF camera model, serial number, GPS coordinates, XMP, ICC profile) and <code>COM</code> (<code>0xFE</code>) comment markers</td>
-                  <td>Stripped cleanly by <code>scrub_jpeg_metadata</code> while preserving JFIF and entropy-coded scan image data (<code>0xDA</code>).</td>
+                  <td>Strict segment allowlist across all scans (including progressive JPEGs): drops <code>APP0..APP15</code> (<code>0xE0..0xEF</code>: JFIF, EXIF camera/GPS, XMP, ICC), <code>COM</code> (<code>0xFE</code>), unknown markers, and post-<code>EOI</code> trailing bytes</td>
+                  <td>Retains only essential coding tables, frame headers, and entropy-coded scan segments through <code>EOI</code> via <code>scrub_jpeg_metadata</code>.</td>
                 </tr>
                 <tr>
                   <td>PNG Images</td>
-                  <td><code>tEXt</code>, <code>zTXt</code>, <code>iTXt</code> (text/author notes), <code>eXIf</code>, <code>tIME</code> (modification clock), and <code>pHYs</code> (DPI/display hint) chunks</td>
-                  <td>Stripped cleanly by <code>scrub_png_metadata</code> while preserving image structure (<code>IHDR</code>, <code>IDAT</code>, <code>IEND</code>).</td>
+                  <td>Strict critical-chunk allowlist: retains only <code>IHDR</code>, <code>PLTE</code>, <code>tRNS</code>, <code>IDAT</code>, and <code>IEND</code> with verified CRC32 checksums; strips all ancillary metadata (<code>tEXt</code>, <code>zTXt</code>, <code>iTXt</code>, <code>eXIf</code>, <code>tIME</code>, <code>pHYs</code>, <code>iCCP</code>, private chunks) and post-<code>IEND</code> tails</td>
+                  <td>Reconstructed strictly from validated critical chunks by <code>scrub_png_metadata</code>.</td>
                 </tr>
               </tbody>
             </table>

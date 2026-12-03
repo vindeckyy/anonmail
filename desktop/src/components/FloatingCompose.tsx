@@ -27,6 +27,7 @@ export interface ComposeDraftState {
     original_bytes: number;
     cleaned_bytes: number;
     metadata_stripped: boolean;
+    sanitized: boolean;
   }>;
 }
 
@@ -69,6 +70,17 @@ export function FloatingCompose({
   const toInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (!open) {
+      setDraftIdHex(undefined);
+      setTo("");
+      setSubject("");
+      setBodyText("");
+      setBurnAfterRead(false);
+      setAttachments([]);
+      setValidationError(null);
+      setDockSize("normal");
+      return;
+    }
     setDraftIdHex(initialState.draft_id_hex);
     setTo(initialState.to);
     setSubject(initialState.subject);
@@ -77,9 +89,7 @@ export function FloatingCompose({
     setAttachments(initialState.attachments);
     setValidationError(null);
     setDockSize("normal");
-    if (open) {
-      setTimeout(() => toInputRef.current?.focus(), 0);
-    }
+    setTimeout(() => toInputRef.current?.focus(), 0);
   }, [initialState, open]);
 
   useEffect(() => {
@@ -131,7 +141,13 @@ export function FloatingCompose({
         (acc, item) => acc + Math.max(0, item.original_bytes - item.cleaned_bytes),
         0
       );
-      if (strippedTotal > 0) {
+      const anyUnscrubbed = scrubbedList.some((item) => !item.sanitized);
+      if (anyUnscrubbed) {
+        onNotify(
+          "info",
+          "Attached file(s): unscrubbed format (metadata stripping applies only to JPEG, PNG, and plain text)."
+        );
+      } else if (strippedTotal > 0) {
         onNotify("info", `Attachment sanitized: ${formatBytes(strippedTotal)} metadata stripped.`);
       } else {
         onNotify("info", `Attachment sanitized (${scrubbedList.length} file ready).`);
@@ -397,11 +413,13 @@ export function FloatingCompose({
                         <strong>{att.filename}</strong>
                         <span>
                           {formatBytes(att.cleaned_bytes)}
-                          {att.metadata_stripped
-                            ? strippedBytes > 0
-                              ? ` (${formatBytes(strippedBytes)} metadata stripped)`
-                              : " (metadata stripped)"
-                            : " (clean)"}
+                          {!att.sanitized
+                            ? " (unscrubbed)"
+                            : att.metadata_stripped
+                              ? strippedBytes > 0
+                                ? ` (${formatBytes(strippedBytes)} metadata stripped)`
+                                : " (metadata stripped)"
+                              : " (sanitized)"}
                         </span>
                       </span>
                       <button

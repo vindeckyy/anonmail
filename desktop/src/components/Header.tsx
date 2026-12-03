@@ -61,9 +61,9 @@ export function Header({
             <SealMarkIcon size={20} />
           </span>
           <span className="brand-title">AnonMail</span>
-          {unlocked && overview?.active_partition && (
-            <span className="partition-tag" title="Active decrypted partition">
-              {overview.active_partition}
+          {unlocked && (
+            <span className="partition-tag" title="Vault status">
+              Unlocked Vault
             </span>
           )}
         </div>
@@ -114,7 +114,7 @@ export function Header({
             disabled={locking}
           >
             <LockIcon size={16} />
-            <span>{locking ? "Locking..." : "Lock / Switch Partition"}</span>
+            <span>{locking ? "Locking..." : "Lock Vault"}</span>
           </button>
         )}
       </div>

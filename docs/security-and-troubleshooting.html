@@ -62,7 +62,7 @@
         </nav>
         <div class="sidebar-meta">
           <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.1.0</a>
-          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 22-Page Whitepaper PDF</a>
+          <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 26-Page Whitepaper PDF</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
           <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
         </div>
@@ -111,7 +111,7 @@
           <h2>Audit Status and Vulnerability Reporting</h2>
           <div class="callout callout-warn">
             <div class="callout-title">Reference Implementation Notice (v0.1.0)</div>
-            <p>AnonMail uses peer-reviewed cryptographic primitives (<code>BLAKE3</code>, <code>XChaCha20-Poly1305</code>, <code>X25519</code>, NIST FIPS 203 <code>ML-KEM-768</code>, and <code>Argon2id</code>), yet release <code>v0.1.0</code> has not undergone an independent third-party security audit. Review <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md"><code>SPEC.md</code></a> and <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md"><code>SECURITY.md</code></a> before relying on it in high-risk operational settings.</p>
+            <p>AnonMail uses peer-reviewed cryptographic primitives (<code>BLAKE3</code>, <code>XChaCha20-Poly1305</code>, <code>X25519</code>, NIST FIPS 203 <code>ML-KEM-768</code>, and <code>Argon2id</code>) and ships with automated adversarial regression tests remediating internal security review findings, yet release <code>v0.1.0</code> has not undergone an independent external third-party audit. Review <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md"><code>SPEC.md</code></a> and <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md"><code>SECURITY.md</code></a> before relying on it in high-risk operational settings.</p>
           </div>
           <p>Report security issues privately via <a href="https://github.com/vindeckyy/anonmail/security/advisories/new">GitHub Security Advisories</a> instead of opening public issues. Include affected crate names, reproduction steps, and suggested fixes where available.</p>
         </section>
@@ -132,7 +132,7 @@
                 <span class="lens-tag">[Under the Hood]</span>
               </div>
               <div class="lens-body">
-                <p><code>LockedEpochSlab::try_lock_memory</code> calls <code>libc::mlock</code> (and <code>madvise(MADV_DONTDUMP)</code> on Linux). Raise <code>RLIMIT_MEMLOCK</code> to at least <code>256 MiB</code> for <code>d = 10</code> (or <code>768 MiB</code> for <code>d = 12</code>) via systemd <code>LimitMEMLOCK</code> or <code>/etc/security/limits.conf</code>.</p>
+                <p><code>LockedEpochSlab::new</code> allocates page-aligned anonymous <code>mmap</code> buffers (or <code>VirtualAlloc</code> on Windows), marks them <code>madvise(MADV_DONTDUMP)</code> on Linux (<code>MADV_NOCORE</code> on BSD/macOS), and locks them via <code>libc::mlock</code> (<code>VirtualLock</code> on Windows). Raise <code>RLIMIT_MEMLOCK</code> to at least <code>256 MiB</code> for <code>d = 10</code> (or <code>768 MiB</code> for <code>d = 12</code>) via systemd <code>LimitMEMLOCK</code> or <code>/etc/security/limits.conf</code>.</p>
               </div>
             </div>
           </div>
@@ -169,8 +169,8 @@ ulimit -l
           <p>At the default <code>30 s</code> epoch cadence:</p>
           <ul>
             <li>A short text email fits inside 1 chunk and arrives in 1 epoch cycle (about 30 seconds).</li>
-            <li>A <code>100 KB</code> scrubbed JPEG splits into <code>26</code> chunks and completes delivery in <code>26</code> epochs (roughly 13 minutes) while maintaining completely flat <code>1.52 KB/s</code> wire traffic.</li>
-            <li>If a chunk is missing or altered in transit, <code>ChunkAssembler</code> rejects reassembly deterministically because the <code>BLAKE3</code> <code>merkle_root</code> header does not match.</li>
+            <li>A <code>100 KB</code> scrubbed JPEG splits into <code>26</code> chunks and completes delivery in <code>26</code> epochs (roughly 13 minutes) while maintaining completely flat <code>2.75 KB/s</code> TCP wire traffic at the default <code>B = 2</code> PIR batch schedule (<code>1.55 KB/s</code> at <code>B = 1</code>).</li>
+            <li>If a chunk is missing or altered in transit, <code>ChunkAssembler</code> rejects reassembly deterministically because the length-framed <code>BLAKE3</code> <code>merkle_root</code> header does not match.</li>
           </ul>
         </section>
 
@@ -191,7 +191,7 @@ ulimit -l
                 <span class="lens-tag">[Under the Hood]</span>
               </div>
               <div class="lens-body">
-                <p>Both volatile relay memory (<code>DEFAULT_RETENTION_EPOCHS = 32</code> in <code>anonmail quorum-node --retention</code>) and forward-secret ratchet lookahead (<code>MAX_SKIP_EPOCHS = 32</code> in <code>BilateralRatchet</code>) bound key and slab history to protect past epochs after compromise. Raising <code>--epoch-ms 60000</code> doubles the 32-epoch window to 32 minutes while halving constant-rate bandwidth to <code>0.76 KB/s</code>.</p>
+                <p>Both volatile relay memory (<code>anonmail quorum-node --retention</code>, default <code>32</code> slabs) and the bounded skipped-key receive window (<code>MAX_SKIP_EPOCHS = 32</code> in <code>BilateralRatchet</code>) bound key and slab history to protect past epochs after compromise, while the 64-level GGM epoch tree still allows arbitrarily long offline gaps without bricking future communication once online again. Raising <code>--epoch-ms 60000</code> doubles the 32-epoch window to 32 minutes while halving default <code>B = 2</code> constant-rate TCP bandwidth to <code>1.38 KB/s</code>.</p>
               </div>
             </div>
           </div>
@@ -203,7 +203,7 @@ ulimit -l
           <ul>
             <li>Copy-on-write (CoW) filesystems such as macOS APFS (especially local Time Machine snapshots), ZFS snapshots, and Btrfs allocate fresh disk extents on write and can retain older copies of the vault file until snapshots are pruned.</li>
             <li>Solid-state drives (SSDs) use Flash Translation Layer (FTL) wear-leveling that remaps logical block writes onto different physical flash pages, leaving unreferenced blocks in spare over-provisioned space until TRIM/garbage collection runs.</li>
-            <li>Multi-snapshot differential forensics: if an adversary images your vault file twice (before and after Inner partition use) and sees block offsets changing in the second half of the file while Outer mail did not change, that diff hints that the Inner partition was written.</li>
+            <li>Multi-snapshot differential forensics: while the v2 vault replaces fixed split halves with a secret permuted shared pool plus cover-block re-encryption on mutations, an adversary who captures two forensic disk images across time can still observe that vault blocks mutated between snapshots even if visible Outer mail did not change.</li>
           </ul>
           <p>To reduce physical leakage, pair AnonMail with full-disk encryption, disable automated cloud sync and local filesystem snapshots on the folder holding your <code>.vault</code> file, and store high-sensitivity vaults on dedicated non-CoW or ephemeral RAM-backed media where practical.</p>
         </section>
@@ -213,7 +213,7 @@ ulimit -l
           <ul>
             <li>If startup fails with <code>refusing non-loopback bind address</code>, change <code>--smtp</code>, <code>--imap</code>, or <code>--headless-bridge</code> to a loopback interface (<code>127.0.0.1</code> or <code>[::1]</code>). Airlock ports intentionally reject <code>0.0.0.0</code> or LAN IPs so plaintext local mail cannot traverse a network.</li>
             <li>If CLI subcommands report that the daemon socket is unreachable, confirm your <code>anonmail host</code> or <code>anonmail daemon</code> process is still running, check that you passed the exact same <code>--control-file</code> path used at launch, and verify status with <code>anonmail status --control-file ~/.anonmail/alice.ctl</code>.</li>
-            <li>If <code>anonmail init</code> refuses to initialize with <code>outer and inner passphrases must differ</code>, provide two completely distinct strings for <code>--outer-pass</code> and <code>--inner-pass</code>.</li>
+            <li>If <code>anonmail init</code> refuses to initialize with <code>outer and inner passphrases must differ</code>, provide two completely distinct passphrases at the interactive TTY prompt (or in your <code>--outer-pass-file</code> and <code>--inner-pass-file</code> <code>0o600</code> files), or pass <code>--single-partition</code> when only one partition is needed.</li>
           </ul>
         </section>
 

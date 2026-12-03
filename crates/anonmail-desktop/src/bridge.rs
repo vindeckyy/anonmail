@@ -1,24 +1,94 @@
 use crate::controller::DesktopController;
-use crate::rpc::{DesktopRpcRequest, DesktopRpcResponse, ErrorDto};
+use crate::rpc::{hex_encode, DesktopRpcRequest, DesktopRpcResponse, ErrorDto};
 use anonmail_airlock::ensure_loopback;
+use rand_core::{OsRng, RngCore};
 use std::{
+    fs::OpenOptions,
+    io::Write,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{watch, Semaphore},
 };
+use zeroize::Zeroizing;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 32;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+const BRIDGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+    object-src 'none'; frame-ancestors 'none'";
 
 pub struct HeadlessBridgeServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     controller: DesktopController,
     dist_dir: Option<PathBuf>,
+    auth_token: Arc<Zeroizing<String>>,
+    conn_limit: Arc<Semaphore>,
+}
+
+fn generate_bridge_token() -> Zeroizing<String> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    Zeroizing::new(hex_encode(&*bytes))
+}
+
+fn ct_eq_token(candidate: &str, expected: &str) -> bool {
+    let a = candidate.as_bytes();
+    let b = expected.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let len_eq = (a.len() as u64).ct_eq(&(b.len() as u64));
+    let mut diff = 0u8;
+    for (idx, &eb) in b.iter().enumerate() {
+        let cb = a.get(idx).copied().unwrap_or(0);
+        diff |= cb ^ eb;
+    }
+    bool::from(len_eq & diff.ct_eq(&0u8))
+}
+
+fn is_valid_loopback_host(host: &str, port: u16) -> bool {
+    let expected_v4 = format!("127.0.0.1:{port}");
+    let expected_v6 = format!("[::1]:{port}");
+    host.eq_ignore_ascii_case(&expected_v4) || host.eq_ignore_ascii_case(&expected_v6)
+}
+
+fn is_valid_loopback_origin(origin: &str, port: u16) -> bool {
+    let expected_v4 = format!("http://127.0.0.1:{port}");
+    let expected_v6 = format!("http://[::1]:{port}");
+    origin.eq_ignore_ascii_case(&expected_v4) || origin.eq_ignore_ascii_case(&expected_v6)
+}
+
+fn is_valid_json_content_type(ct: &str) -> bool {
+    let mut parts = ct.split(';');
+    let media = parts.next().unwrap_or("").trim();
+    if !media.eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+    for param in parts {
+        let p = param.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !p.eq_ignore_ascii_case("charset=utf-8") && !p.eq_ignore_ascii_case("charset=\"utf-8\"")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl HeadlessBridgeServer {
@@ -40,11 +110,49 @@ impl HeadlessBridgeServer {
             local_addr,
             controller,
             dist_dir: canonical_dist,
+            auth_token: Arc::new(generate_bridge_token()),
+            conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn auth_token(&self) -> &str {
+        self.auth_token.as_str()
+    }
+
+    pub fn write_token_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating token directory: {e}"))?;
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to write bridge token to a symlink".to_string());
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| format!("failed opening token file {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed setting 0600 on token file: {e}"))?;
+        }
+        file.write_all(self.auth_token.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("failed writing bridge token file: {e}"))
     }
 
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
@@ -60,10 +168,16 @@ impl HeadlessBridgeServer {
                     if !peer.ip().is_loopback() {
                         continue;
                     }
+                    let Ok(permit) = self.conn_limit.clone().try_acquire_owned() else {
+                        continue;
+                    };
                     let ctrl = self.controller.clone();
                     let dist = self.dist_dir.clone();
+                    let token = self.auth_token.clone();
+                    let bound_port = self.local_addr.port();
                     tokio::spawn(async move {
-                        let _ = handle_http_conn(stream, ctrl, dist).await;
+                        let _permit = permit;
+                        let _ = handle_http_conn(stream, bound_port, ctrl, dist, token).await;
                     });
                 }
             }
@@ -74,14 +188,31 @@ impl HeadlessBridgeServer {
 
 async fn handle_http_conn(
     mut stream: TcpStream,
+    bound_port: u16,
     controller: DesktopController,
     dist_dir: Option<PathBuf>,
+    expected_token: Arc<Zeroizing<String>>,
 ) -> Result<(), std::io::Error> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end;
     loop {
-        let n = stream.read(&mut tmp).await?;
+        let read_res = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp)).await;
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let _ = write_response(
+                    &mut stream,
+                    408,
+                    "text/plain; charset=utf-8",
+                    b"Request Timeout",
+                    None,
+                )
+                .await;
+                return Ok(());
+            }
+        };
         if n == 0 {
             return Ok(());
         }
@@ -96,6 +227,7 @@ async fn handle_http_conn(
                 431,
                 "text/plain; charset=utf-8",
                 b"Headers too large",
+                None,
             )
             .await?;
             return Ok(());
@@ -111,19 +243,69 @@ async fn handle_http_conn(
     let path = raw_target.split('?').next().unwrap_or("/");
 
     let mut content_len = 0usize;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut authorization: Option<String> = None;
+    let mut custom_token: Option<String> = None;
+
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("Content-Length") {
-                content_len = val.trim().parse::<usize>().unwrap_or(0);
+            let k = name.trim();
+            let v = val.trim();
+            if k.eq_ignore_ascii_case("Content-Length") {
+                content_len = v.parse::<usize>().unwrap_or(usize::MAX);
+            } else if k.eq_ignore_ascii_case("Host") {
+                if host_header.is_some() {
+                    write_response(
+                        &mut stream,
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"Duplicate Host header",
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                host_header = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("Origin") {
+                origin_header = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("Sec-Fetch-Site") {
+                sec_fetch_site = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("Content-Type") {
+                content_type = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("Authorization") {
+                authorization = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("X-AnonMail-Token") {
+                custom_token = Some(v.to_string());
             }
         }
     }
+
+    // Strict Host validation defeats DNS rebinding to 127.0.0.1 / [::1].
+    match host_header.as_deref() {
+        Some(h) if is_valid_loopback_host(h, bound_port) => {}
+        _ => {
+            write_response(
+                &mut stream,
+                403,
+                "application/json; charset=utf-8",
+                br#"{"kind":"error","data":{"message":"invalid or missing loopback Host header"}}"#,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
     if content_len > MAX_RPC_BODY_BYTES {
         write_response(
             &mut stream,
             413,
-            "application/json",
+            "application/json; charset=utf-8",
             br#"{"kind":"error","data":{"message":"RPC payload exceeds 16 MiB limit"}}"#,
+            None,
         )
         .await?;
         return Ok(());
@@ -131,19 +313,100 @@ async fn handle_http_conn(
 
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_len {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
+        let read_res = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp)).await;
+        let n = match read_res {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let _ = write_response(
+                    &mut stream,
+                    408,
+                    "text/plain; charset=utf-8",
+                    b"Request Body Timeout",
+                    None,
+                )
+                .await;
+                return Ok(());
+            }
+        };
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
 
-    match (method, path) {
-        ("OPTIONS", "/api/rpc") => {
-            write_response(&mut stream, 204, "text/plain", b"").await?;
+    if path == "/api/rpc" {
+        if let Some(ref origin) = origin_header {
+            if !is_valid_loopback_origin(origin, bound_port) {
+                write_response(
+                    &mut stream,
+                    403,
+                    "application/json; charset=utf-8",
+                    br#"{"kind":"error","data":{"message":"cross-origin RPC request rejected"}}"#,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
         }
+        if let Some(ref site) = sec_fetch_site {
+            if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+                write_response(
+                    &mut stream,
+                    403,
+                    "application/json; charset=utf-8",
+                    br#"{"kind":"error","data":{"message":"cross-site Sec-Fetch-Site rejected"}}"#,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    match (method, path) {
         ("POST", "/api/rpc") => {
+            match content_type.as_deref() {
+                Some(ct) if is_valid_json_content_type(ct) => {}
+                _ => {
+                    write_response(
+                        &mut stream,
+                        415,
+                        "application/json; charset=utf-8",
+                        br#"{"kind":"error","data":{"message":"Content-Type must be application/json"}}"#,
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+
+            let supplied_token = authorization
+                .as_deref()
+                .and_then(|v| {
+                    let (scheme, tok) = v.split_once(' ')?;
+                    if scheme.eq_ignore_ascii_case("Bearer") {
+                        Some(tok.trim())
+                    } else {
+                        None
+                    }
+                })
+                .or(custom_token.as_deref());
+
+            let authed = supplied_token
+                .map(|tok| ct_eq_token(tok, expected_token.as_str()))
+                .unwrap_or(false);
+            if !authed {
+                write_response(
+                    &mut stream,
+                    401,
+                    "application/json; charset=utf-8",
+                    br#"{"kind":"error","data":{"message":"missing or invalid bearer authentication token"}}"#,
+                    Some("WWW-Authenticate: Bearer realm=\"anonmail-desktop\"\r\n"),
+                )
+                .await?;
+                return Ok(());
+            }
+
             let (status, resp) = dispatch_rpc_json(&controller, &body).await;
             let json = serde_json::to_vec(&resp).unwrap_or_else(|_| {
                 br#"{"kind":"error","data":{"message":"failed encoding RPC response"}}"#.to_vec()
@@ -153,6 +416,7 @@ async fn handle_http_conn(
                 status,
                 "application/json; charset=utf-8",
                 &json,
+                None,
             )
             .await?;
         }
@@ -165,6 +429,7 @@ async fn handle_http_conn(
                 405,
                 "text/plain; charset=utf-8",
                 b"Method Not Allowed",
+                None,
             )
             .await?;
         }
@@ -227,6 +492,7 @@ async fn serve_static_asset(
             404,
             "text/plain; charset=utf-8",
             b"Frontend dist directory not found",
+            None,
         )
         .await?;
         return Ok(());
@@ -239,7 +505,8 @@ async fn serve_static_asset(
             Component::Normal(part) => clean_rel.push(part),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                write_response(stream, 403, "text/plain; charset=utf-8", b"Forbidden").await?;
+                write_response(stream, 403, "text/plain; charset=utf-8", b"Forbidden", None)
+                    .await?;
                 return Ok(());
             }
         }
@@ -259,13 +526,20 @@ async fn serve_static_asset(
                 match std::fs::canonicalize(&fallback) {
                     Ok(p) if p.starts_with(root) && p.is_file() => p,
                     _ => {
-                        write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found")
-                            .await?;
+                        write_response(
+                            stream,
+                            404,
+                            "text/plain; charset=utf-8",
+                            b"Not Found",
+                            None,
+                        )
+                        .await?;
                         return Ok(());
                     }
                 }
             } else {
-                write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found").await?;
+                write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found", None)
+                    .await?;
                 return Ok(());
             }
         }
@@ -274,12 +548,12 @@ async fn serve_static_asset(
     let bytes = match tokio::fs::read(&target_file).await {
         Ok(b) => b,
         Err(_) => {
-            write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found").await?;
+            write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found", None).await?;
             return Ok(());
         }
     };
     let mime = mime_type_for_path(&target_file);
-    write_response(stream, 200, mime, &bytes).await
+    write_response(stream, 200, mime, &bytes, None).await
 }
 
 fn mime_type_for_path(path: &Path) -> &'static str {
@@ -306,23 +580,32 @@ async fn write_response(
     status: u16,
     content_type: &str,
     body: &[u8],
+    extra_headers: Option<&str>,
 ) -> Result<(), std::io::Error> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };
+    let extra = extra_headers.unwrap_or("");
     let hdr = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Cache-Control: no-store\r\n\
+         Content-Security-Policy: {BRIDGE_CSP}\r\n\
+         X-Frame-Options: DENY\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         {extra}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()

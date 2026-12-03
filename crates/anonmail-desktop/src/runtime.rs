@@ -1,83 +1,161 @@
-use crate::rpc::{hex_encode, ContactDto, OverviewDto};
+use crate::rpc::{
+    hex_decode_16, hex_encode, ApprovedContactDto, ContactDto, OverviewDto, QuarantinedIntroDto,
+};
 use anonmail_airlock::{
     ensure_loopback,
-    imap_local::{ImapAirlockServer, ImapMailboxBackend, ImapStoredMessage},
-    sanitizer::{sanitize_petname, SanitizedAttachment, SanitizedEnvelope},
-    smtp_local::SmtpAirlockServer,
+    imap_local::{
+        ImapAirlockConfig, ImapAirlockServer, ImapMailboxBackend, ImapMessageSummary,
+        ImapStoredMessage,
+    },
+    sanitizer::{sanitize_alias, sanitize_petname, SanitizedAttachment, SanitizedEnvelope},
+    smtp_local::{SmtpAirlockConfig, SmtpAirlockServer},
 };
 use anonmail_crypto::{
     pir::{recombine_pir, PirQueryPair},
-    pq_ratchet::{derive_intro_slot_material, BilateralRatchet, PendingContactInvite},
+    pq_ratchet::{
+        derive_intro_slot_material, intro_replay_key, BilateralRatchet, PendingContactInvite,
+        INTRO_BUCKET_SIZE,
+    },
     purb::{
-        open_purb_chunk, plan_purb_chunks, seal_purb_chunk, ChunkAssembler, FLAG_BURN_AFTER_READ,
+        open_purb_chunk, plan_purb_chunks, seal_purb_chunk, ChunkAssembler,
+        DEFAULT_ASSEMBLY_TTL_EPOCHS, DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_PENDING_MESSAGES,
+        FLAG_BURN_AFTER_READ,
     },
     vdpf::VdpfKey,
     DEFAULT_DOMAIN_BITS, PURB_LEN,
 };
 use anonmail_daemon::{
     clearnet::{
-        build_clearnet_beacon, derive_beacon_pq_fingerprint, fetch_clearnet_beacon,
-        parse_clearnet_recipient, quorum_rpc_exchange, ClearnetGatewayConfig,
-        ClearnetGatewayServer,
+        build_clearnet_beacon, derive_beacon_pq_fingerprint, derive_pair_slot,
+        fetch_clearnet_beacon_with_options, parse_clearnet_recipient, quorum_rpc_exchange,
+        split_purb_xor_shares, ClearnetGatewayConfig, ClearnetGatewayServer, PinnedQuorumPair,
     },
-    engine::QuorumPairConfig,
+    engine::{QuorumPairConfig, DEFAULT_EPOCH_MS, MAX_QUARANTINED_INTROS},
     quorum_server::{
         current_unix_ms, epoch_from_unix_ms, QuorumPeerHandle, QuorumPeerServer, QuorumWireMessage,
         FIXED_PIR_BATCH_SIZE,
     },
-    wire::{CLIENT_PIR_REQ_FRAME, CLIENT_WRITE_REQ_FRAME},
+    wire::{
+        client_pir_req_frame, format_pinned_endpoint, parse_pinned_endpoint, Socks5Isolation,
+        CLIENT_WRITE_REQ_FRAME,
+    },
 };
 use anonmail_vault::{
-    ActivePartition, ContactState, DeniableVault, HandleBeaconRecord, MessageDirection,
+    ContactState, DeniableVault, HandleBeaconRecord, MessageDirection, MessageUpdate,
     NewVaultMessage, SentMessageInput, VaultAttachment, VaultContact, VaultMessageBody,
 };
 use rand_core::{OsRng, RngCore};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    net::SocketAddr,
+    collections::{BTreeMap, HashSet, VecDeque},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     sync::{mpsc, watch, Mutex},
     task::JoinHandle,
 };
+use zeroize::Zeroizing;
+
+pub const COLLOCATED_QUORUM_WARNING: &str =
+    "Security warning: Quorum Peer 0 and Peer 1 are collocated on the same host or process. \
+     A single host compromise exposes both VDPF/PIR shares and removes 2-server metadata privacy. \
+     Configure independent remote quorum peer hosts for production use.";
+
+const MAX_SEEN_INTRO_KEYS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct NetworkRuntimeConfig {
     pub handle: String,
-    pub http_bind: SocketAddr,
+    pub http_bind: Option<SocketAddr>,
     pub public_url: String,
+    pub public_quorum_urls: Vec<String>,
     pub smtp_bind: Option<SocketAddr>,
     pub imap_bind: Option<SocketAddr>,
     pub socks5_proxy: Option<SocketAddr>,
     pub epoch_ms: u64,
     pub domain_bits: u8,
     pub quorum_pairs: Vec<QuorumPairConfig>,
+    pub persist_beacon: bool,
 }
 
 impl Default for NetworkRuntimeConfig {
     fn default() -> Self {
         Self {
             handle: "desktop".to_string(),
-            http_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: None,
             public_url: String::new(),
-            smtp_bind: Some("127.0.0.1:0".parse().unwrap()),
-            imap_bind: Some("127.0.0.1:0".parse().unwrap()),
+            public_quorum_urls: Vec::new(),
+            smtp_bind: None,
+            imap_bind: None,
             socks5_proxy: None,
-            epoch_ms: 3000,
+            epoch_ms: DEFAULT_EPOCH_MS,
             domain_bits: DEFAULT_DOMAIN_BITS,
             quorum_pairs: Vec::new(),
+            persist_beacon: false,
         }
     }
 }
 
-#[derive(Clone, Debug)]
+fn extract_endpoint_host(endpoint: &str) -> String {
+    let clean = parse_pinned_endpoint(endpoint)
+        .map(|(addr, _)| addr)
+        .unwrap_or_else(|_| endpoint.trim().to_string());
+    let without_scheme = clean
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&clean);
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']')
+            .next()
+            .unwrap_or(rest)
+            .to_ascii_lowercase()
+    } else if let Some((host, _port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            authority.to_ascii_lowercase()
+        } else {
+            host.to_ascii_lowercase()
+        }
+    } else {
+        authority.to_ascii_lowercase()
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+pub fn is_quorum_pair_collocated(pair: &QuorumPairConfig) -> bool {
+    let h0 = extract_endpoint_host(&pair.peer0_addr);
+    let h1 = extract_endpoint_host(&pair.peer1_addr);
+    if h0.is_empty() || h1.is_empty() {
+        return false;
+    }
+    if is_loopback_host(&h0) && is_loopback_host(&h1) {
+        return true;
+    }
+    h0 == h1
+}
+
+pub fn has_collocated_quorum(pairs: &[QuorumPairConfig], embedded_local: bool) -> bool {
+    embedded_local || pairs.iter().any(is_quorum_pair_collocated)
+}
+
+#[derive(Clone)]
 enum OutboundWorkItem {
     Intro {
         petname: String,
         invite_uri: String,
         sender_alias: String,
+        auth_token: Option<Zeroizing<[u8; 32]>>,
     },
     DeferredChunks {
         to_petname: String,
@@ -97,6 +175,15 @@ enum OutboundWorkItem {
     },
 }
 
+struct QuarantinedIntroEntry {
+    intro_id: [u8; 16],
+    replay_key: [u8; 32],
+    sender_alias: String,
+    ratchet: BilateralRatchet,
+    quorum_hints: Vec<String>,
+    received_epoch: u64,
+}
+
 #[derive(Default)]
 struct RuntimeCounters {
     real_ticks: u64,
@@ -110,10 +197,34 @@ pub struct RuntimeShared {
     counters: StdMutex<RuntimeCounters>,
     assembler: StdMutex<ChunkAssembler>,
     last_scanned_epoch: StdMutex<Option<u64>>,
+    live_beacon: StdMutex<Option<HandleBeaconRecord>>,
+    quarantined_intros: StdMutex<VecDeque<QuarantinedIntroEntry>>,
+    seen_intro_keys: StdMutex<VecDeque<[u8; 32]>>,
+    self_loopback_intro_keys: StdMutex<HashSet<[u8; 32]>>,
+    pub own_beacon_url: StdMutex<Option<String>>,
     pub epoch_ms: u64,
     pub domain_bits: u8,
     pub quorum_pairs: Vec<QuorumPairConfig>,
     pub socks5_proxy: Option<SocketAddr>,
+}
+
+impl RuntimeShared {
+    pub fn my_alias_hint(&self) -> String {
+        if let Ok(g) = self.live_beacon.lock() {
+            if let Some(ref b) = *g {
+                return b.handle.clone();
+            }
+        }
+        self.vault
+            .lock()
+            .ok()
+            .and_then(|v| v.handle_beacon().map(|b| b.handle.clone()))
+            .unwrap_or_else(|| "desktop".to_string())
+    }
+}
+
+fn uid_from_msg_id(id: &[u8; 16]) -> u32 {
+    (u32::from_le_bytes(id[0..4].try_into().unwrap()) & 0x7FFF_FFFF) | 1
 }
 
 struct VaultImapAdapter {
@@ -121,8 +232,65 @@ struct VaultImapAdapter {
 }
 
 impl ImapMailboxBackend for VaultImapAdapter {
-    fn epoch_duration_secs(&self) -> u64 {
-        (self.shared.epoch_ms / 1000).max(1)
+    fn epoch_duration_ms(&self) -> u64 {
+        self.shared.epoch_ms
+    }
+
+    fn list_summaries(&self) -> Result<Vec<ImapMessageSummary>, String> {
+        let v = self
+            .shared
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        Ok(v.list_messages()
+            .iter()
+            .map(|meta| ImapMessageSummary {
+                uid: uid_from_msg_id(&meta.id),
+                petname: meta.petname.clone(),
+                subject: meta.subject_preview.clone(),
+                coarse_epoch_utc: meta.epoch_utc,
+                burn_after_read: meta.burn_after_read,
+                seen: meta.read,
+            })
+            .collect())
+    }
+
+    fn get_message(&self, uid: u32) -> Result<Option<ImapStoredMessage>, String> {
+        let mut v = self
+            .shared
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let maybe_id = v
+            .list_messages()
+            .iter()
+            .find(|m| uid_from_msg_id(&m.id) == uid)
+            .map(|m| m.id);
+        let Some(msg_id) = maybe_id else {
+            return Ok(None);
+        };
+        let (meta, body) = v.peek_message(&msg_id).map_err(|e| e.to_string())?;
+        Ok(Some(ImapStoredMessage {
+            uid,
+            petname: meta.petname.clone(),
+            envelope: SanitizedEnvelope {
+                subject: body.subject.clone(),
+                body_text: body.body_text.clone(),
+                attachments: body
+                    .attachments
+                    .iter()
+                    .map(|a| SanitizedAttachment {
+                        filename: a.filename.clone(),
+                        content_type: a.content_type.clone(),
+                        data: a.data.clone(),
+                        sanitized: true,
+                    })
+                    .collect(),
+                coarse_epoch_utc: meta.epoch_utc,
+                burn_after_read: meta.burn_after_read,
+            },
+            seen: meta.read,
+        }))
     }
 
     fn list_messages(&self) -> Result<Vec<ImapStoredMessage>, String> {
@@ -131,24 +299,24 @@ impl ImapMailboxBackend for VaultImapAdapter {
             .vault
             .lock()
             .map_err(|_| "vault lock poisoned".to_string())?;
-        let metas = v.list_messages().to_vec();
-        let mut out = Vec::new();
-        for meta in metas {
-            let uid = (u32::from_le_bytes(meta.id[0..4].try_into().unwrap()) & 0x7FFF_FFFF) | 1;
-            if let Ok((_, body, _)) = v.read_message(&meta.id, false) {
+        let ids: Vec<[u8; 16]> = v.list_messages().iter().map(|m| m.id).collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for msg_id in ids {
+            if let Ok((meta, body)) = v.peek_message(&msg_id) {
                 out.push(ImapStoredMessage {
-                    uid,
-                    petname: meta.petname,
+                    uid: uid_from_msg_id(&meta.id),
+                    petname: meta.petname.clone(),
                     envelope: SanitizedEnvelope {
-                        subject: body.subject,
-                        body_text: body.body_text,
+                        subject: body.subject.clone(),
+                        body_text: body.body_text.clone(),
                         attachments: body
                             .attachments
-                            .into_iter()
+                            .iter()
                             .map(|a| SanitizedAttachment {
-                                filename: a.filename,
-                                content_type: a.content_type,
-                                data: a.data,
+                                filename: a.filename.clone(),
+                                content_type: a.content_type.clone(),
+                                data: a.data.clone(),
+                                sanitized: true,
                             })
                             .collect(),
                         coarse_epoch_utc: meta.epoch_utc,
@@ -161,7 +329,59 @@ impl ImapMailboxBackend for VaultImapAdapter {
         Ok(out)
     }
 
-    fn mark_seen(&self, _uids: &[u32]) -> Result<(), String> {
+    fn mark_seen(&self, uids: &[u32]) -> Result<(), String> {
+        let mut v = self
+            .shared
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let ids: Vec<[u8; 16]> = v
+            .list_messages()
+            .iter()
+            .filter_map(|m| {
+                if uids.contains(&uid_from_msg_id(&m.id)) {
+                    Some(m.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v.update_messages(
+            &ids,
+            &MessageUpdate {
+                read: Some(true),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn mark_unseen(&self, uids: &[u32]) -> Result<(), String> {
+        let mut v = self
+            .shared
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let ids: Vec<[u8; 16]> = v
+            .list_messages()
+            .iter()
+            .filter_map(|m| {
+                if uids.contains(&uid_from_msg_id(&m.id)) {
+                    Some(m.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v.update_messages(
+            &ids,
+            &MessageUpdate {
+                read: Some(false),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -175,8 +395,7 @@ impl ImapMailboxBackend for VaultImapAdapter {
             .list_messages()
             .iter()
             .filter_map(|m| {
-                let uid = (u32::from_le_bytes(m.id[0..4].try_into().unwrap()) & 0x7FFF_FFFF) | 1;
-                if uids.contains(&uid) {
+                if uids.contains(&uid_from_msg_id(&m.id)) {
                     Some(m.id)
                 } else {
                     None
@@ -195,18 +414,21 @@ pub struct DesktopDaemonRuntime {
     pub shared: Arc<RuntimeShared>,
     pub vault_path: String,
     pub config: NetworkRuntimeConfig,
+    pub quorum_collocated: bool,
     pub clearnet_url: Option<String>,
     pub email_alias: Option<String>,
     pub beacon_url: Option<String>,
     pub pq_fingerprint: Option<String>,
     pub smtp_addr: Option<String>,
+    pub smtp_auth_token: Option<Zeroizing<String>>,
     pub imap_addr: Option<String>,
+    pub imap_auth_token: Option<Zeroizing<String>>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl DesktopDaemonRuntime {
-    /// Starts the optional embedded Quorum Pair, Clearnet gateway, loopback airlocks, and epoch loop.
+    /// Starts the optional embedded Quorum Pair, opt-in Clearnet gateway, opt-in loopback airlocks, and epoch loop.
     pub async fn start(
         vault: DeniableVault,
         vault_path: String,
@@ -225,35 +447,48 @@ impl DesktopDaemonRuntime {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
 
-        let (resolved_pairs, hosted_quorum) = if config.quorum_pairs.is_empty() {
-            let p1 = QuorumPeerServer::bind(
+        let embedded_local = config.quorum_pairs.is_empty();
+        let (resolved_pairs, hosted_quorum) = if embedded_local {
+            let p1 = QuorumPeerServer::bind_with_seal_addr(
+                "127.0.0.1:0".parse().unwrap(),
                 "127.0.0.1:0".parse().unwrap(),
                 1,
                 String::new(),
+                None,
                 epoch_ms,
                 domain_bits,
                 32,
             )
             .await
             .map_err(|e| format!("failed binding embedded quorum peer 1: {e}"))?;
-            let p1_addr = p1.local_addr().to_string();
-            let s1 = shutdown_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                let _ = p1.run(false, s1).await;
-            }));
 
-            let p0 = QuorumPeerServer::bind(
+            let p0 = QuorumPeerServer::bind_with_seal_addr(
+                "127.0.0.1:0".parse().unwrap(),
                 "127.0.0.1:0".parse().unwrap(),
                 0,
-                p1_addr.clone(),
+                p1.seal_local_addr().to_string(),
+                Some(p1.transport_pub()),
                 epoch_ms,
                 domain_bits,
                 32,
             )
             .await
             .map_err(|e| format!("failed binding embedded quorum peer 0: {e}"))?;
+
+            p1.set_partner_peer(p0.seal_local_addr().to_string(), p0.transport_pub())
+                .await
+                .map_err(|e| format!("failed linking embedded quorum peers: {e}"))?;
+
             let p0_addr = p0.local_addr().to_string();
+            let p0_pub = p0.transport_pub();
+            let p1_addr = p1.local_addr().to_string();
+            let p1_pub = p1.transport_pub();
             let p0_handle = p0.handle();
+
+            let s1 = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = p1.run(false, s1).await;
+            }));
             let s0 = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 let _ = p0.run(true, s0).await;
@@ -263,7 +498,9 @@ impl DesktopDaemonRuntime {
                 vec![QuorumPairConfig {
                     pair_id: "embedded-local".to_string(),
                     peer0_addr: p0_addr,
+                    peer0_pubkey: p0_pub,
                     peer1_addr: p1_addr,
+                    peer1_pubkey: p1_pub,
                 }],
                 Some(p0_handle),
             )
@@ -271,22 +508,35 @@ impl DesktopDaemonRuntime {
             (config.quorum_pairs.clone(), None)
         };
 
+        let quorum_collocated = has_collocated_quorum(&resolved_pairs, embedded_local);
+
         let (smtp_tx, smtp_rx) = mpsc::channel(64);
         let shared = Arc::new(RuntimeShared {
             vault: StdMutex::new(vault),
             outbound_queue: StdMutex::new(VecDeque::new()),
             counters: StdMutex::new(RuntimeCounters::default()),
-            assembler: StdMutex::new(ChunkAssembler::new()),
+            assembler: StdMutex::new(ChunkAssembler::with_limits(
+                DEFAULT_MAX_PENDING_MESSAGES,
+                DEFAULT_MAX_BUFFERED_BYTES,
+                DEFAULT_ASSEMBLY_TTL_EPOCHS,
+            )),
             last_scanned_epoch: StdMutex::new(None),
+            live_beacon: StdMutex::new(None),
+            quarantined_intros: StdMutex::new(VecDeque::new()),
+            seen_intro_keys: StdMutex::new(VecDeque::new()),
+            self_loopback_intro_keys: StdMutex::new(HashSet::new()),
+            own_beacon_url: StdMutex::new(None),
             epoch_ms,
             domain_bits,
             quorum_pairs: resolved_pairs.clone(),
             socks5_proxy: config.socks5_proxy,
         });
 
-        let smtp_addr = if let Some(addr) = config.smtp_bind {
+        let (smtp_addr, smtp_auth_token) = if let Some(addr) = config.smtp_bind {
+            let smtp_cfg = SmtpAirlockConfig::generate_ephemeral();
+            let tok = Zeroizing::new(smtp_cfg.auth_token.as_str().to_string());
             let ep_fn = Arc::new(move || epoch_from_unix_ms(current_unix_ms(), epoch_ms));
-            let srv = SmtpAirlockServer::bind(addr, smtp_tx, ep_fn)
+            let srv = SmtpAirlockServer::bind(addr, smtp_cfg, smtp_tx, ep_fn)
                 .await
                 .map_err(|e| format!("failed binding SMTP airlock: {e}"))?;
             let bound = srv.local_addr().to_string();
@@ -294,16 +544,18 @@ impl DesktopDaemonRuntime {
             tasks.push(tokio::spawn(async move {
                 let _ = srv.run(shut).await;
             }));
-            Some(bound)
+            (Some(bound), Some(tok))
         } else {
-            None
+            (None, None)
         };
 
-        let imap_addr = if let Some(addr) = config.imap_bind {
+        let (imap_addr, imap_auth_token) = if let Some(addr) = config.imap_bind {
+            let imap_cfg = ImapAirlockConfig::generate_ephemeral();
+            let tok = Zeroizing::new(imap_cfg.auth_token.as_str().to_string());
             let adapter = Arc::new(VaultImapAdapter {
                 shared: shared.clone(),
             });
-            let srv = ImapAirlockServer::bind(addr, adapter)
+            let srv = ImapAirlockServer::bind(addr, imap_cfg, adapter)
                 .await
                 .map_err(|e| format!("failed binding IMAP airlock: {e}"))?;
             let bound = srv.local_addr().to_string();
@@ -311,12 +563,12 @@ impl DesktopDaemonRuntime {
             tasks.push(tokio::spawn(async move {
                 let _ = srv.run(shut).await;
             }));
-            Some(bound)
+            (Some(bound), Some(tok))
         } else {
-            None
+            (None, None)
         };
 
-        let (clearnet_url, email_alias, beacon_url, pq_fingerprint) = start_clearnet_gateway(
+        let (clearnet_url, email_alias, beacon_url, pq_fingerprint) = init_beacon_and_gateway(
             &shared,
             &config,
             &resolved_pairs,
@@ -325,6 +577,10 @@ impl DesktopDaemonRuntime {
             &mut tasks,
         )
         .await?;
+
+        if let Ok(mut own) = shared.own_beacon_url.lock() {
+            *own = beacon_url.clone();
+        }
 
         let tick_shared = shared.clone();
         let tick_shut = shutdown_rx.clone();
@@ -336,18 +592,20 @@ impl DesktopDaemonRuntime {
             shared,
             vault_path,
             config,
+            quorum_collocated,
             clearnet_url,
             email_alias,
             beacon_url,
             pq_fingerprint,
             smtp_addr,
+            smtp_auth_token,
             imap_addr,
+            imap_auth_token,
             shutdown_tx,
             tasks,
         })
     }
 
-    /// Stops all background listeners/tasks and awaits their teardown before dropping state.
     pub async fn shutdown_and_take_vault(mut self) -> Result<DeniableVault, String> {
         let _ = self.shutdown_tx.send(true);
         for task in self.tasks.drain(..) {
@@ -384,11 +642,14 @@ impl DesktopDaemonRuntime {
             .counters
             .lock()
             .map_err(|_| "counters lock poisoned".to_string())?;
+        let qi = self
+            .shared
+            .quarantined_intros
+            .lock()
+            .map_err(|_| "quarantine lock poisoned".to_string())?;
 
-        let active_partition = match v.active_partition() {
-            ActivePartition::Outer => "Outer (Decoy)".to_string(),
-            ActivePartition::Inner => "Inner (Real)".to_string(),
-        };
+        // Always emit partition-neutral label ("Unlocked Vault") to preserve plausible deniability.
+        let active_partition = v.active_partition().neutral_display_label().to_string();
         let counts = v.folder_counts();
         let pending_extra = q
             .iter()
@@ -415,14 +676,29 @@ impl DesktopDaemonRuntime {
             chaff_ticks: c.chaff_ticks,
             queued_outbound_chunks: q.len(),
             quorum_pair_count: self.shared.quorum_pairs.len(),
+            quorum_collocated: self.quorum_collocated,
+            quorum_collocation_warning: if self.quorum_collocated {
+                Some(COLLOCATED_QUORUM_WARNING.to_string())
+            } else {
+                None
+            },
             contact_count: v.contacts().len() + pending_extra,
+            quarantined_intro_count: qi.len(),
             inbox_unread_count: counts.inbox_unread,
             clearnet_url: self.clearnet_url.clone(),
             email_alias: self.email_alias.clone(),
             beacon_url: self.beacon_url.clone(),
             pq_fingerprint: self.pq_fingerprint.clone(),
             smtp_addr: self.smtp_addr.clone(),
+            smtp_auth_token: self
+                .smtp_auth_token
+                .as_ref()
+                .map(|t| t.as_str().to_string()),
             imap_addr: self.imap_addr.clone(),
+            imap_auth_token: self
+                .imap_auth_token
+                .as_ref()
+                .map(|t| t.as_str().to_string()),
         })
     }
 
@@ -479,12 +755,95 @@ impl DesktopDaemonRuntime {
         Ok(out)
     }
 
-    pub fn queue_intro(&self, petname: String, invite_uri: String, sender_alias: String) {
+    pub fn list_quarantined_intros(&self) -> Result<Vec<QuarantinedIntroDto>, String> {
+        let q = self
+            .shared
+            .quarantined_intros
+            .lock()
+            .map_err(|_| "quarantine lock poisoned".to_string())?;
+        Ok(q.iter()
+            .map(|e| QuarantinedIntroDto {
+                intro_id_hex: hex_encode(&e.intro_id),
+                sender_alias: e.sender_alias.clone(),
+                fingerprint: e.ratchet.contact_fingerprint(),
+                received_epoch: e.received_epoch,
+            })
+            .collect())
+    }
+
+    pub fn approve_quarantined_intro(
+        &self,
+        intro_id_hex: &str,
+        override_petname: Option<&str>,
+    ) -> Result<ApprovedContactDto, String> {
+        let target_id = hex_decode_16(intro_id_hex)
+            .ok_or_else(|| "invalid quarantined intro id hex".to_string())?;
+        let entry = {
+            let mut q = self
+                .shared
+                .quarantined_intros
+                .lock()
+                .map_err(|_| "quarantine lock poisoned".to_string())?;
+            q.iter()
+                .position(|e| e.intro_id == target_id)
+                .and_then(|pos| q.remove(pos))
+                .ok_or_else(|| "quarantined intro not found".to_string())?
+        };
+
+        let mut v = self
+            .shared
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let desired = override_petname
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&entry.sender_alias);
+        let petname = allocate_unique_contact_name(&v, desired, &entry.replay_key);
+        let fingerprint = entry.ratchet.contact_fingerprint();
+        v.upsert_contact(VaultContact {
+            petname: petname.clone(),
+            state: ContactState::Active(entry.ratchet),
+            quorum_hints: entry.quorum_hints,
+            created_epoch: entry.received_epoch,
+            last_sync_epoch: entry.received_epoch,
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(ApprovedContactDto {
+            petname,
+            fingerprint,
+        })
+    }
+
+    pub fn reject_quarantined_intro(&self, intro_id_hex: &str) -> Result<(), String> {
+        let target_id = hex_decode_16(intro_id_hex)
+            .ok_or_else(|| "invalid quarantined intro id hex".to_string())?;
+        let mut q = self
+            .shared
+            .quarantined_intros
+            .lock()
+            .map_err(|_| "quarantine lock poisoned".to_string())?;
+        if let Some(pos) = q.iter().position(|e| e.intro_id == target_id) {
+            q.remove(pos);
+            Ok(())
+        } else {
+            Err("quarantined intro not found".to_string())
+        }
+    }
+
+    pub fn queue_intro(
+        &self,
+        petname: String,
+        invite_uri: String,
+        sender_alias: String,
+        auth_token: Option<Zeroizing<[u8; 32]>>,
+    ) {
         if let Ok(mut q) = self.shared.outbound_queue.lock() {
             q.push_back(OutboundWorkItem::Intro {
                 petname,
                 invite_uri,
                 sender_alias,
+                auth_token,
             });
         }
     }
@@ -497,7 +856,7 @@ impl DesktopDaemonRuntime {
         queue_mail_for_target(&self.shared, to_target, env).await
     }
 
-    /// Submits an end-to-end X25519 + ML-KEM-768 + VDPF drop targeting this vault's beacon.
+    /// Submits an end-to-end X25519 + ML-KEM-768 + VDPF drop targeting this runtime's active beacon.
     pub async fn send_loopback_demo_drop(
         &self,
         sender_alias: &str,
@@ -506,31 +865,37 @@ impl DesktopDaemonRuntime {
         burn_after_read: bool,
     ) -> Result<(String, usize), String> {
         let beacon = {
-            let v = self
+            let live = self
                 .shared
-                .vault
+                .live_beacon
                 .lock()
-                .map_err(|_| "vault lock poisoned".to_string())?;
-            v.handle_beacon()
-                .cloned()
-                .ok_or_else(|| "no active handle beacon in unlocked partition".to_string())?
+                .map_err(|_| "beacon lock poisoned".to_string())?
+                .clone();
+            match live {
+                Some(b) => b,
+                None => {
+                    let v = self
+                        .shared
+                        .vault
+                        .lock()
+                        .map_err(|_| "vault lock poisoned".to_string())?;
+                    v.handle_beacon()
+                        .cloned()
+                        .ok_or_else(|| "no active handle beacon in unlocked vault".to_string())?
+                }
+            }
         };
         if self.shared.quorum_pairs.is_empty() {
             return Err("no quorum pairs configured".to_string());
         }
 
-        let pairs: Vec<(String, String)> = self
-            .shared
-            .quorum_pairs
-            .iter()
-            .map(|q| (q.peer0_addr.clone(), q.peer1_addr.clone()))
-            .collect();
+        let pairs = self.shared.quorum_pairs.clone();
         let num_slots = 1usize << self.shared.domain_bits;
         let now_ms = current_unix_ms();
         let cur_ep = epoch_from_unix_ms(now_ms, self.shared.epoch_ms);
         let in_ep = (now_ms % (self.shared.epoch_ms as u128)) as u64;
-        // Aim for next epoch once near the 60% Quorum Peer seal window.
-        let mut intro_epoch = if in_ep >= (self.shared.epoch_ms * 45 / 100) {
+        let margin_ms = (self.shared.epoch_ms / 5).clamp(50, 2_000);
+        let mut intro_epoch = if in_ep.saturating_add(margin_ms) >= self.shared.epoch_ms {
             cur_ep + 1
         } else {
             cur_ep
@@ -550,18 +915,30 @@ impl DesktopDaemonRuntime {
         )
         .map_err(|e| format!("PQ encapsulation failed: {e}"))?;
 
-        if let Err(retry_epoch) = submit_purb_across_quorums_checked(
+        let intro_rk = intro_replay_key(
+            &accepted.intro_purb,
+            &beacon.pending.intro_seed,
+            intro_epoch,
+            num_slots,
+        )
+        .map_err(|e| format!("failed computing intro replay key: {e}"))?;
+        if let Ok(mut allow) = self.shared.self_loopback_intro_keys.lock() {
+            allow.insert(intro_rk);
+        }
+
+        if let Err(retry_epoch) = submit_intro_purb_across_quorums_checked(
             &pairs,
             self.shared.domain_bits,
             intro_epoch,
+            &beacon.pending.intro_seed,
             accepted.intro_slot_primary,
-            accepted.intro_slot_secondary,
             &accepted.intro_purb,
             self.shared.socks5_proxy,
         )
         .await
         {
             intro_epoch = retry_epoch;
+            wait_until_epoch_writable(intro_epoch, self.shared.epoch_ms).await;
             accepted = BilateralRatchet::accept_invite_with_alias(
                 &beacon.invite_uri,
                 intro_epoch,
@@ -570,12 +947,23 @@ impl DesktopDaemonRuntime {
             )
             .map_err(|e| format!("PQ encapsulation retry failed: {e}"))?;
 
-            submit_purb_across_quorums_checked(
+            let retry_rk = intro_replay_key(
+                &accepted.intro_purb,
+                &beacon.pending.intro_seed,
+                intro_epoch,
+                num_slots,
+            )
+            .map_err(|e| format!("failed computing retry intro replay key: {e}"))?;
+            if let Ok(mut allow) = self.shared.self_loopback_intro_keys.lock() {
+                allow.insert(retry_rk);
+            }
+
+            submit_intro_purb_across_quorums_checked(
                 &pairs,
                 self.shared.domain_bits,
                 intro_epoch,
+                &beacon.pending.intro_seed,
                 accepted.intro_slot_primary,
-                accepted.intro_slot_secondary,
                 &accepted.intro_purb,
                 self.shared.socks5_proxy,
             )
@@ -592,18 +980,21 @@ impl DesktopDaemonRuntime {
         };
         let serialized =
             postcard::to_stdvec(&env).map_err(|_| "envelope encode failed".to_string())?;
-        let (msg_id, merkle_root, slices) =
-            plan_purb_chunks(&serialized).map_err(|e| e.to_string())?;
-        let total_chunks = slices.len() as u16;
         let flags = if burn_after_read {
             FLAG_BURN_AFTER_READ
         } else {
             0
         };
+        let (msg_id, merkle_root, slices) =
+            plan_purb_chunks(&serialized, flags).map_err(|e| e.to_string())?;
+        let total_chunks = slices.len() as u16;
         let next_dh = accepted.ratchet.ensure_staged_dh_pub();
 
+        let mut next_send_ep = intro_epoch + 1;
         for (idx, slice) in slices.into_iter().enumerate() {
-            let send_ep = intro_epoch + 1 + idx as u64;
+            let mut send_ep = next_send_ep;
+            wait_until_epoch_writable(send_ep, self.shared.epoch_ms).await;
+
             let mat = accepted
                 .ratchet
                 .derive_send_for_epoch(send_ep, num_slots)
@@ -611,6 +1002,7 @@ impl DesktopDaemonRuntime {
             let purb = seal_purb_chunk(
                 &mat.purb_key,
                 &mat.dv_mac_key,
+                send_ep,
                 msg_id,
                 idx as u16,
                 total_chunks,
@@ -621,7 +1013,7 @@ impl DesktopDaemonRuntime {
             )
             .map_err(|e| e.to_string())?;
 
-            submit_purb_across_quorums_checked(
+            if let Err(retry_ep) = submit_purb_across_quorums_checked(
                 &pairs,
                 self.shared.domain_bits,
                 send_ep,
@@ -631,14 +1023,59 @@ impl DesktopDaemonRuntime {
                 self.shared.socks5_proxy,
             )
             .await
-            .map_err(|_| "quorum peer rejected VDPF share for message chunk".to_string())?;
+            {
+                send_ep = retry_ep.max(send_ep + 1);
+                wait_until_epoch_writable(send_ep, self.shared.epoch_ms).await;
+                let retry_mat = accepted
+                    .ratchet
+                    .derive_send_for_epoch(send_ep, num_slots)
+                    .map_err(|e| e.to_string())?;
+                let retry_purb = seal_purb_chunk(
+                    &retry_mat.purb_key,
+                    &retry_mat.dv_mac_key,
+                    send_ep,
+                    msg_id,
+                    idx as u16,
+                    total_chunks,
+                    flags,
+                    next_dh,
+                    merkle_root,
+                    &slice,
+                )
+                .map_err(|e| e.to_string())?;
+                submit_purb_across_quorums_checked(
+                    &pairs,
+                    self.shared.domain_bits,
+                    send_ep,
+                    retry_mat.slot_primary,
+                    retry_mat.slot_secondary,
+                    &retry_purb,
+                    self.shared.socks5_proxy,
+                )
+                .await
+                .map_err(|_| "quorum peer rejected VDPF share for message chunk".to_string())?;
+            }
+            next_send_ep = send_ep + 1;
         }
 
         Ok((hex_encode(&msg_id), total_chunks as usize))
     }
 }
 
-async fn start_clearnet_gateway(
+async fn wait_until_epoch_writable(target_epoch: u64, epoch_ms: u64) {
+    loop {
+        let now_ms = current_unix_ms();
+        let cur_ep = epoch_from_unix_ms(now_ms, epoch_ms);
+        if target_epoch <= cur_ep.saturating_add(1) {
+            return;
+        }
+        let elapsed_in_ep = (now_ms % (epoch_ms as u128)) as u64;
+        let rem_ms = epoch_ms.saturating_sub(elapsed_in_ep);
+        tokio::time::sleep(Duration::from_millis(rem_ms.clamp(10, 250))).await;
+    }
+}
+
+async fn init_beacon_and_gateway(
     shared: &Arc<RuntimeShared>,
     config: &NetworkRuntimeConfig,
     resolved_pairs: &[QuorumPairConfig],
@@ -654,52 +1091,78 @@ async fn start_clearnet_gateway(
     ),
     String,
 > {
-    let listener = tokio::net::TcpListener::bind(config.http_bind)
+    let clean_handle = sanitize_petname(&config.handle).unwrap_or_else(|| "desktop".to_string());
+    let pair_hints: Vec<String> = resolved_pairs
+        .iter()
+        .map(|q| {
+            format!(
+                "{},{}",
+                format_pinned_endpoint(&q.peer0_addr, &q.peer0_pubkey),
+                format_pinned_endpoint(&q.peer1_addr, &q.peer1_pubkey)
+            )
+        })
+        .collect();
+
+    let Some(http_bind) = config.http_bind else {
+        // Keep an ephemeral beacon strictly in RAM unless persist_beacon is true so unlocking writes zero bytes.
+        let beacon_rec = {
+            let mut v = shared
+                .vault
+                .lock()
+                .map_err(|_| "vault lock poisoned".to_string())?;
+            if let Some(existing) = v.handle_beacon().cloned() {
+                existing
+            } else {
+                let (pending, uri) =
+                    PendingContactInvite::generate(pair_hints).map_err(|e| e.to_string())?;
+                let ep = epoch_from_unix_ms(current_unix_ms(), shared.epoch_ms);
+                let rec = HandleBeaconRecord {
+                    handle: clean_handle,
+                    public_url: String::new(),
+                    invite_uri: uri,
+                    pending,
+                    created_epoch: ep,
+                };
+                if config.persist_beacon {
+                    v.set_handle_beacon(rec.clone())
+                        .map_err(|e| e.to_string())?;
+                }
+                rec
+            }
+        };
+        let fp = derive_beacon_pq_fingerprint(&beacon_rec.invite_uri);
+        if let Ok(mut live) = shared.live_beacon.lock() {
+            *live = Some(beacon_rec);
+        }
+        return Ok((None, None, None, Some(fp)));
+    };
+
+    let listener = tokio::net::TcpListener::bind(http_bind)
         .await
         .map_err(|e| format!("failed binding clearnet HTTP listener: {e}"))?;
     let gw_addr = listener
         .local_addr()
         .map_err(|e| format!("failed reading clearnet listener address: {e}"))?;
 
-    let clean_handle = sanitize_petname(&config.handle).unwrap_or_else(|| "desktop".to_string());
     let resolved_public = if config.public_url.trim().is_empty() {
         format!("http://{gw_addr}/u/{clean_handle}")
     } else {
         config.public_url.trim().to_string()
     };
 
-    let pair_hints: Vec<String> = resolved_pairs
-        .iter()
-        .map(|q| format!("{},{}", q.peer0_addr, q.peer1_addr))
-        .collect();
-
-    let invite_uri = {
+    let beacon_rec = {
         let mut v = shared
             .vault
             .lock()
             .map_err(|_| "vault lock poisoned".to_string())?;
-        if let Some(mut existing) = v.handle_beacon().cloned() {
-            if existing.handle == clean_handle {
-                if existing.public_url != resolved_public {
-                    existing.public_url = resolved_public.clone();
-                    v.set_handle_beacon(existing.clone())
-                        .map_err(|e| e.to_string())?;
-                }
-                existing.invite_uri
-            } else {
-                let (pending, uri) =
-                    PendingContactInvite::generate(pair_hints).map_err(|e| e.to_string())?;
-                let ep = epoch_from_unix_ms(current_unix_ms(), shared.epoch_ms);
-                let rec = HandleBeaconRecord {
-                    handle: clean_handle.clone(),
-                    public_url: resolved_public.clone(),
-                    invite_uri: uri.clone(),
-                    pending,
-                    created_epoch: ep,
-                };
-                v.set_handle_beacon(rec).map_err(|e| e.to_string())?;
-                uri
+        if let Some(mut existing) = v.handle_beacon().filter(|b| b.handle == clean_handle).cloned()
+        {
+            if config.persist_beacon && existing.public_url != resolved_public {
+                existing.public_url = resolved_public.clone();
+                v.set_handle_beacon(existing.clone())
+                    .map_err(|e| e.to_string())?;
             }
+            existing
         } else {
             let (pending, uri) =
                 PendingContactInvite::generate(pair_hints).map_err(|e| e.to_string())?;
@@ -707,36 +1170,28 @@ async fn start_clearnet_gateway(
             let rec = HandleBeaconRecord {
                 handle: clean_handle.clone(),
                 public_url: resolved_public.clone(),
-                invite_uri: uri.clone(),
+                invite_uri: uri,
                 pending,
                 created_epoch: ep,
             };
-            v.set_handle_beacon(rec).map_err(|e| e.to_string())?;
-            uri
+            if config.persist_beacon {
+                v.set_handle_beacon(rec.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            rec
         }
     };
 
-    let mut quorum_urls = Vec::new();
-    if hosted_quorum.is_some() {
-        let base_authority = resolved_public
-            .split_once("://")
-            .map(|(sc, rest)| {
-                let auth = rest.split('/').next().unwrap_or("127.0.0.1");
-                format!("{sc}://{auth}/nmep/v1/quorum")
-            })
-            .unwrap_or_else(|| format!("http://{gw_addr}/nmep/v1/quorum"));
-        quorum_urls.push(base_authority);
-    }
-    for qp in resolved_pairs {
-        quorum_urls.push(qp.peer0_addr.clone());
-        quorum_urls.push(qp.peer1_addr.clone());
+    let invite_uri = beacon_rec.invite_uri.clone();
+    if let Ok(mut live) = shared.live_beacon.lock() {
+        *live = Some(beacon_rec);
     }
 
     let beacon = build_clearnet_beacon(
         &clean_handle,
         &resolved_public,
         &invite_uri,
-        quorum_urls,
+        config.public_quorum_urls.clone(),
         shared.epoch_ms,
         shared.domain_bits,
     )
@@ -749,9 +1204,14 @@ async fn start_clearnet_gateway(
         .map(|p| p.beacon_url)
         .unwrap_or_else(|| format!("http://{gw_addr}/.well-known/nmep/{clean_handle}"));
 
-    let quorum_endpoints: Vec<(String, String)> = resolved_pairs
+    let quorum_endpoints: Vec<PinnedQuorumPair> = resolved_pairs
         .iter()
-        .map(|q| (q.peer0_addr.clone(), q.peer1_addr.clone()))
+        .map(|q| PinnedQuorumPair {
+            peer0_addr: q.peer0_addr.clone(),
+            peer0_pubkey: q.peer0_pubkey,
+            peer1_addr: q.peer1_addr.clone(),
+            peer1_pubkey: q.peer1_pubkey,
+        })
         .collect();
 
     let gw_cfg = ClearnetGatewayConfig {
@@ -779,24 +1239,20 @@ async fn start_clearnet_gateway(
     ))
 }
 
-fn contact_fingerprint(state: &ContactState) -> String {
-    let mut hasher = blake3::Hasher::new_derive_key("nmep-v1-contact-fp");
+pub fn contact_fingerprint(state: &ContactState) -> String {
     match state {
+        ContactState::Active(r) => r.contact_fingerprint(),
         ContactState::PendingIntro(p) => {
+            let mut hasher = blake3::Hasher::new_derive_key("nmep-v1-pending-intro-fp");
             hasher.update(&p.intro_seed);
-        }
-        ContactState::Active(r) => {
-            hasher.update(&r.base_epoch.to_le_bytes());
-            hasher.update(&r.peer_dh_pub);
-            hasher.update(&r.my_dh_pub);
+            let digest = hasher.finalize();
+            let b = digest.as_bytes();
+            format!(
+                "{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+            )
         }
     }
-    let digest = hasher.finalize();
-    let b = digest.as_bytes();
-    format!(
-        "{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
-    )
 }
 
 async fn run_daemon_loop(
@@ -877,13 +1333,14 @@ async fn queue_mail_for_target(
     env: SanitizedEnvelope,
 ) -> Result<([u8; 16], usize, String), String> {
     let serialized = postcard::to_stdvec(&env).map_err(|_| "envelope encode failed".to_string())?;
-    let (msg_id, merkle_root, slices) = plan_purb_chunks(&serialized).map_err(|e| e.to_string())?;
-    let total_chunks = slices.len();
     let flags = if env.burn_after_read {
         FLAG_BURN_AFTER_READ
     } else {
         0
     };
+    let (msg_id, merkle_root, slices) =
+        plan_purb_chunks(&serialized, flags).map_err(|e| e.to_string())?;
+    let total_chunks = slices.len();
 
     if let Some(parsed) = parse_clearnet_recipient(target) {
         let contact_key = parsed.email_alias.clone();
@@ -900,10 +1357,21 @@ async fn queue_mail_for_target(
         }
 
         if !has_pending_intro_for(shared, &contact_key) {
-            let beacon = fetch_clearnet_beacon(&parsed.beacon_url, shared.socks5_proxy)
-                .await
-                .map_err(|e| format!("failed resolving clearnet URL {}: {e}", parsed.beacon_url))?;
-            let alias = my_alias_hint(shared);
+            let allow_loopback = shared
+                .own_beacon_url
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .as_deref()
+                == Some(parsed.beacon_url.as_str());
+            let beacon = fetch_clearnet_beacon_with_options(
+                &parsed.beacon_url,
+                shared.socks5_proxy,
+                allow_loopback,
+            )
+            .await
+            .map_err(|e| format!("failed resolving clearnet URL {}: {e}", parsed.beacon_url))?;
+            let alias = shared.my_alias_hint();
             shared
                 .outbound_queue
                 .lock()
@@ -912,6 +1380,7 @@ async fn queue_mail_for_target(
                     petname: contact_key.clone(),
                     invite_uri: beacon.invite_uri,
                     sender_alias: alias,
+                    auth_token: None,
                 });
         }
 
@@ -1007,15 +1476,6 @@ fn has_pending_intro_for(shared: &Arc<RuntimeShared>, petname: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn my_alias_hint(shared: &Arc<RuntimeShared>) -> String {
-    shared
-        .vault
-        .lock()
-        .ok()
-        .and_then(|v| v.handle_beacon().map(|b| b.handle.clone()))
-        .unwrap_or_else(|| "desktop".to_string())
-}
-
 struct OutboundChunkSpec<'a> {
     to_petname: &'a str,
     msg_id: [u8; 16],
@@ -1045,6 +1505,7 @@ fn resolve_chunk_for_outbound(
                 let purb = seal_purb_chunk(
                     &mat.purb_key,
                     &mat.dv_mac_key,
+                    write_epoch,
                     spec.msg_id,
                     spec.chunk_idx,
                     spec.total_chunks,
@@ -1062,10 +1523,12 @@ fn resolve_chunk_for_outbound(
     };
 
     let (slot0, slot1, purb) = prepared?;
-    let mut shares = Vec::with_capacity(shared.quorum_pairs.len());
-    for pair_idx in 0..shared.quorum_pairs.len() {
-        let slot = if pair_idx == 0 { slot0 } else { slot1 };
-        shares.push(VdpfKey::generate_write(slot, shared.domain_bits, &purb).ok()?);
+    let num_pairs = shared.quorum_pairs.len();
+    let xor_shares = split_purb_xor_shares(&purb, num_pairs);
+    let mut shares = Vec::with_capacity(num_pairs);
+    for (pair_idx, purb_share) in xor_shares.iter().enumerate() {
+        let slot = derive_pair_slot(slot0, slot1, pair_idx, write_epoch, num_slots);
+        shares.push(VdpfKey::generate_write(slot, shared.domain_bits, purb_share).ok()?);
     }
     Some(shares)
 }
@@ -1088,42 +1551,49 @@ async fn run_outbound_tick(shared: &Arc<RuntimeShared>, write_epoch: u64) {
                 petname,
                 invite_uri,
                 sender_alias,
+                auth_token,
             } => {
-                if let Ok(accepted) = BilateralRatchet::accept_invite_with_alias(
-                    &invite_uri,
-                    write_epoch,
-                    num_slots,
-                    &sender_alias,
-                ) {
-                    if let Ok(mut v) = shared.vault.lock() {
-                        let _ = v.upsert_contact(VaultContact {
-                            petname,
-                            state: ContactState::Active(accepted.ratchet),
-                            quorum_hints: accepted.quorum_hints,
-                            created_epoch: write_epoch,
-                            last_sync_epoch: write_epoch,
-                        });
-                    }
-                    let mut all_ok = true;
-                    for pair_idx in 0..shared.quorum_pairs.len() {
-                        let slot = if pair_idx == 0 {
-                            accepted.intro_slot_primary
-                        } else {
-                            accepted.intro_slot_secondary
-                        };
-                        match VdpfKey::generate_write(
-                            slot,
-                            shared.domain_bits,
-                            &accepted.intro_purb,
-                        ) {
-                            Ok(pair) => per_pair_shares.push(pair),
-                            Err(_) => {
-                                all_ok = false;
-                                break;
+                let tok_ref = auth_token.as_deref();
+                if let Ok(bundle) = PendingContactInvite::parse_invite_uri(&invite_uri) {
+                    if let (Ok(intro_mat), Ok(accepted)) = (
+                        derive_intro_slot_material(&bundle.intro_seed, write_epoch, num_slots),
+                        BilateralRatchet::accept_invite_with_options(
+                            &invite_uri,
+                            write_epoch,
+                            num_slots,
+                            &sender_alias,
+                            tok_ref,
+                        ),
+                    ) {
+                        if let Ok(mut v) = shared.vault.lock() {
+                            let _ = v.upsert_contact(VaultContact {
+                                petname,
+                                state: ContactState::Active(accepted.ratchet),
+                                quorum_hints: accepted.quorum_hints,
+                                created_epoch: write_epoch,
+                                last_sync_epoch: write_epoch,
+                            });
+                        }
+                        let idx0 = intro_mat
+                            .slots
+                            .iter()
+                            .position(|&s| s == accepted.intro_slot_primary)
+                            .unwrap_or(0);
+                        let num_pairs = shared.quorum_pairs.len();
+                        let xor_shares = split_purb_xor_shares(&accepted.intro_purb, num_pairs);
+                        let mut all_ok = true;
+                        for (pair_idx, purb_share) in xor_shares.iter().enumerate() {
+                            let slot = intro_mat.slots[(idx0 + pair_idx) % INTRO_BUCKET_SIZE];
+                            match VdpfKey::generate_write(slot, shared.domain_bits, purb_share) {
+                                Ok(pair) => per_pair_shares.push(pair),
+                                Err(_) => {
+                                    all_ok = false;
+                                    break;
+                                }
                             }
                         }
+                        is_real = all_ok && !per_pair_shares.is_empty();
                     }
-                    is_real = all_ok && !per_pair_shares.is_empty();
                 }
             }
             OutboundWorkItem::DeferredChunks {
@@ -1220,35 +1690,56 @@ async fn run_outbound_tick(shared: &Arc<RuntimeShared>, write_epoch: u64) {
         }
     }
 
-    for (pair_cfg, (k0, k1)) in shared.quorum_pairs.iter().zip(per_pair_shares) {
+    for (pair_idx, (pair_cfg, (k0, k1))) in shared
+        .quorum_pairs
+        .iter()
+        .zip(per_pair_shares)
+        .enumerate()
+    {
         let mut write_id = [0u8; 16];
         OsRng.fill_bytes(&mut write_id);
 
-        let _ = quorum_rpc_exchange(
-            &pair_cfg.peer0_addr,
-            &QuorumWireMessage::SubmitWrite {
-                epoch: write_epoch,
-                write_id,
-                key: k0,
-            },
-            CLIENT_WRITE_REQ_FRAME,
-            shared.socks5_proxy,
-            None,
-        )
-        .await;
+        let iso0 = Socks5Isolation {
+            purpose: "write",
+            pair_idx,
+            peer_bit: 0,
+        };
+        let iso1 = Socks5Isolation {
+            purpose: "write",
+            pair_idx,
+            peer_bit: 1,
+        };
+        let msg0 = QuorumWireMessage::SubmitWrite {
+            epoch: write_epoch,
+            write_id,
+            key: k0,
+        };
+        let msg1 = QuorumWireMessage::SubmitWrite {
+            epoch: write_epoch,
+            write_id,
+            key: k1,
+        };
 
-        let _ = quorum_rpc_exchange(
-            &pair_cfg.peer1_addr,
-            &QuorumWireMessage::SubmitWrite {
-                epoch: write_epoch,
-                write_id,
-                key: k1,
-            },
-            CLIENT_WRITE_REQ_FRAME,
-            shared.socks5_proxy,
-            None,
-        )
-        .await;
+        let _ = tokio::join!(
+            quorum_rpc_exchange(
+                &pair_cfg.peer0_addr,
+                &pair_cfg.peer0_pubkey,
+                &msg0,
+                CLIENT_WRITE_REQ_FRAME,
+                shared.socks5_proxy,
+                shared.socks5_proxy.map(|_| &iso0),
+                None,
+            ),
+            quorum_rpc_exchange(
+                &pair_cfg.peer1_addr,
+                &pair_cfg.peer1_pubkey,
+                &msg1,
+                CLIENT_WRITE_REQ_FRAME,
+                shared.socks5_proxy,
+                shared.socks5_proxy.map(|_| &iso1),
+                None,
+            ),
+        );
     }
 }
 
@@ -1257,6 +1748,13 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
         return;
     }
     let num_slots = 1usize << shared.domain_bits;
+    let Ok(pir_req_frame) = client_pir_req_frame(shared.domain_bits) else {
+        return;
+    };
+    if let Ok(mut asm) = shared.assembler.lock() {
+        asm.evict_expired(candidate_epoch);
+    }
+
     let epochs_to_query: Vec<u64> = {
         let last = *shared.last_scanned_epoch.lock().unwrap();
         match last {
@@ -1269,46 +1767,77 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
         }
     };
 
+    let num_pairs = shared.quorum_pairs.len();
     for ep in epochs_to_query {
-        let mut slot_targets: Vec<usize> = Vec::new();
-        if let Ok(mut v) = shared.vault.lock() {
-            for contact in v.contacts_mut().iter_mut() {
-                match &mut contact.state {
+        let mut targets_per_pair: Vec<Vec<usize>> = vec![Vec::new(); num_pairs];
+        if let Ok(v) = shared.vault.lock() {
+            for contact in v.contacts().iter() {
+                match &contact.state {
                     ContactState::PendingIntro(pending) => {
                         if let Ok(intro_mat) =
                             derive_intro_slot_material(&pending.intro_seed, ep, num_slots)
                         {
-                            slot_targets.push(intro_mat.slot_primary);
-                            slot_targets.push(intro_mat.slot_secondary);
+                            for (p, slots) in targets_per_pair.iter_mut().enumerate() {
+                                for idx0 in 0..INTRO_BUCKET_SIZE {
+                                    slots.push(intro_mat.slots[(idx0 + p) % INTRO_BUCKET_SIZE]);
+                                }
+                            }
                         }
                     }
                     ContactState::Active(ratchet) => {
-                        if let Ok(mats) = ratchet.peek_recv_for_epoch(ep, ep, num_slots) {
-                            if let Some(first) = mats.first() {
-                                slot_targets.push(first.slot_primary);
-                                slot_targets.push(first.slot_secondary);
+                        if let Ok(mats) = ratchet.peek_recv_for_epoch(ep, candidate_epoch, num_slots)
+                        {
+                            for cand in &mats {
+                                for (p, slots) in targets_per_pair.iter_mut().enumerate() {
+                                    slots.push(derive_pair_slot(
+                                        cand.slot_primary,
+                                        cand.slot_secondary,
+                                        p,
+                                        ep,
+                                        num_slots,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
-            if let Some(beacon) = v.handle_beacon() {
-                if let Ok(intro_mat) =
-                    derive_intro_slot_material(&beacon.pending.intro_seed, ep, num_slots)
-                {
-                    slot_targets.extend_from_slice(&intro_mat.slots);
+        }
+        let beacon_opt = shared
+            .live_beacon
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                shared
+                    .vault
+                    .lock()
+                    .ok()
+                    .and_then(|v| v.handle_beacon().cloned())
+            });
+        if let Some(beacon) = beacon_opt {
+            if let Ok(intro_mat) =
+                derive_intro_slot_material(&beacon.pending.intro_seed, ep, num_slots)
+            {
+                for slots in &mut targets_per_pair {
+                    slots.extend_from_slice(&intro_mat.slots);
                 }
             }
         }
-        slot_targets.sort_unstable();
-        slot_targets.dedup();
+        for slots in &mut targets_per_pair {
+            slots.sort_unstable();
+            slots.dedup();
+        }
 
-        let batch_count = slot_targets.len().div_ceil(FIXED_PIR_BATCH_SIZE).max(1);
-        let mut recovered_slots: BTreeMap<usize, Vec<[u8; PURB_LEN]>> = BTreeMap::new();
-        let mut epoch_was_sealed = false;
+        let mut per_pair_slots: Vec<BTreeMap<usize, [u8; PURB_LEN]>> =
+            vec![BTreeMap::new(); num_pairs];
+        let mut pair_sealed = vec![false; num_pairs];
         let mut latest_sealed_seen = 0u64;
 
-        for pair_cfg in &shared.quorum_pairs {
+        for (pair_idx, pair_cfg) in shared.quorum_pairs.iter().enumerate() {
+            let slot_targets = &targets_per_pair[pair_idx];
+            let batch_count = slot_targets.len().div_ceil(FIXED_PIR_BATCH_SIZE).max(1);
+
             for batch_idx in 0..batch_count {
                 let mut q0_batch = Vec::with_capacity(FIXED_PIR_BATCH_SIZE);
                 let mut q1_batch = Vec::with_capacity(FIXED_PIR_BATCH_SIZE);
@@ -1333,12 +1862,37 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
                     }
                 }
 
-                let r0_opt =
-                    query_single_peer(&pair_cfg.peer0_addr, ep, q0_batch, shared.socks5_proxy)
-                        .await;
-                let r1_opt =
-                    query_single_peer(&pair_cfg.peer1_addr, ep, q1_batch, shared.socks5_proxy)
-                        .await;
+                let iso0 = Socks5Isolation {
+                    purpose: "pir",
+                    pair_idx,
+                    peer_bit: 0,
+                };
+                let iso1 = Socks5Isolation {
+                    purpose: "pir",
+                    pair_idx,
+                    peer_bit: 1,
+                };
+
+                let (r0_opt, r1_opt) = tokio::join!(
+                    query_single_peer(
+                        &pair_cfg.peer0_addr,
+                        &pair_cfg.peer0_pubkey,
+                        ep,
+                        q0_batch,
+                        pir_req_frame,
+                        shared.socks5_proxy,
+                        shared.socks5_proxy.map(|_| &iso0),
+                    ),
+                    query_single_peer(
+                        &pair_cfg.peer1_addr,
+                        &pair_cfg.peer1_pubkey,
+                        ep,
+                        q1_batch,
+                        pir_req_frame,
+                        shared.socks5_proxy,
+                        shared.socks5_proxy.map(|_| &iso1),
+                    ),
+                );
 
                 if let (Some((s0, lat0, resp0)), Some((s1, lat1, resp1))) = (r0_opt, r1_opt) {
                     latest_sealed_seen = latest_sealed_seen.max(lat0).max(lat1);
@@ -1347,7 +1901,7 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
                         && resp0.len() == FIXED_PIR_BATCH_SIZE
                         && resp1.len() == FIXED_PIR_BATCH_SIZE
                     {
-                        epoch_was_sealed = true;
+                        pair_sealed[pair_idx] = true;
                         for (idx, maybe_slot) in mask_slot_map.iter().enumerate() {
                             if let Some(slot_num) = maybe_slot {
                                 if let (Ok(a), Ok(b)) = (
@@ -1355,12 +1909,7 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
                                     <&[u8; PURB_LEN]>::try_from(resp1[idx].as_slice()),
                                 ) {
                                     let combined = recombine_pir(a, b);
-                                    if combined != [0u8; PURB_LEN] {
-                                        let entry = recovered_slots.entry(*slot_num).or_default();
-                                        if !entry.contains(&combined) {
-                                            entry.push(combined);
-                                        }
-                                    }
+                                    per_pair_slots[pair_idx].insert(*slot_num, combined);
                                 }
                             }
                         }
@@ -1374,7 +1923,8 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
                 c.last_sealed_epoch = latest_sealed_seen;
             }
         }
-        if !epoch_was_sealed {
+        let all_sealed = !pair_sealed.is_empty() && pair_sealed.iter().all(|&s| s);
+        if !all_sealed {
             if ep < latest_sealed_seen {
                 *shared.last_scanned_epoch.lock().unwrap() = Some(ep);
                 continue;
@@ -1387,23 +1937,28 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
         }
         *shared.last_scanned_epoch.lock().unwrap() = Some(ep);
 
-        if !recovered_slots.is_empty() {
-            process_recovered_epoch_slots(shared, ep, num_slots, &recovered_slots);
+        if per_pair_slots.iter().any(|m| !m.is_empty()) {
+            process_recovered_epoch_slots(shared, ep, candidate_epoch, num_slots, &per_pair_slots);
         }
     }
 }
 
 async fn query_single_peer(
     addr: &str,
+    pubkey: &[u8; 32],
     epoch: u64,
     masks: Vec<Vec<u8>>,
+    pir_req_frame: usize,
     socks5: Option<SocketAddr>,
+    isolation: Option<&Socks5Isolation>,
 ) -> Option<(bool, u64, Vec<Vec<u8>>)> {
     let resp = quorum_rpc_exchange(
         addr,
+        pubkey,
         &QuorumWireMessage::QueryPirBatch { epoch, masks },
-        CLIENT_PIR_REQ_FRAME,
+        pir_req_frame,
         socks5,
+        isolation,
         None,
     )
     .await
@@ -1419,12 +1974,52 @@ async fn query_single_peer(
     }
 }
 
+fn recombine_across_pairs(
+    per_pair_slots: &[BTreeMap<usize, [u8; PURB_LEN]>],
+    pair_slots: &[usize],
+) -> Option<Zeroizing<[u8; PURB_LEN]>> {
+    if per_pair_slots.len() != pair_slots.len() || per_pair_slots.is_empty() {
+        return None;
+    }
+    let mut acc = Zeroizing::new([0u8; PURB_LEN]);
+    for (pair_map, &slot) in per_pair_slots.iter().zip(pair_slots.iter()) {
+        let share = pair_map.get(&slot)?;
+        for (dst, &b) in acc.iter_mut().zip(share.iter()) {
+            *dst ^= b;
+        }
+    }
+    if bool::from(acc.ct_eq(&[0u8; PURB_LEN])) {
+        return None;
+    }
+    Some(acc)
+}
+
+fn contact_scope_id(petname: &str) -> u64 {
+    let h = blake3::hash(petname.as_bytes());
+    u64::from_le_bytes(h.as_bytes()[0..8].try_into().unwrap())
+}
+
+fn allocate_unique_contact_name(v: &DeniableVault, desired: &str, replay_key: &[u8; 32]) -> String {
+    let base = sanitize_petname(desired).unwrap_or_else(|| "clearnet".to_string());
+    if v.get_contact(&base).is_none() {
+        return base;
+    }
+    let short = hex_encode(&replay_key[..2]);
+    let candidate = format!("{base}-{short}");
+    if v.get_contact(&candidate).is_none() {
+        return candidate;
+    }
+    format!("{base}-{}", hex_encode(&replay_key[..4]))
+}
+
 fn process_recovered_epoch_slots(
     shared: &Arc<RuntimeShared>,
     epoch: u64,
+    latest_epoch: u64,
     num_slots: usize,
-    recovered_slots: &BTreeMap<usize, Vec<[u8; PURB_LEN]>>,
+    per_pair_slots: &[BTreeMap<usize, [u8; PURB_LEN]>],
 ) {
+    let num_pairs = per_pair_slots.len();
     let mut completed_messages: Vec<(String, [u8; 16], bool, SanitizedEnvelope)> = Vec::new();
     let Ok(mut v) = shared.vault.lock() else {
         return;
@@ -1438,65 +2033,74 @@ fn process_recovered_epoch_slots(
                 if let Ok(intro_mat) =
                     derive_intro_slot_material(&pending.intro_seed, epoch, num_slots)
                 {
-                    'intro_loop: for candidate_slot in
-                        [intro_mat.slot_primary, intro_mat.slot_secondary]
-                    {
-                        if let Some(purbs) = recovered_slots.get(&candidate_slot) {
-                            for purb in purbs {
-                                if let Ok(ratchet) =
-                                    pending.complete_from_intro_purb(purb, epoch, num_slots)
-                                {
-                                    contact.state = ContactState::Active(ratchet);
-                                    contact.last_sync_epoch = epoch;
-                                    vault_dirty = true;
-                                    break 'intro_loop;
-                                }
+                    for idx0 in 0..INTRO_BUCKET_SIZE {
+                        let pair_slots: Vec<usize> = (0..num_pairs)
+                            .map(|p| intro_mat.slots[(idx0 + p) % INTRO_BUCKET_SIZE])
+                            .collect();
+                        if let Some(combined) = recombine_across_pairs(per_pair_slots, &pair_slots)
+                        {
+                            if let Ok(ratchet) =
+                                pending.complete_from_intro_purb(&combined, epoch, num_slots)
+                            {
+                                contact.state = ContactState::Active(ratchet);
+                                contact.last_sync_epoch = epoch;
+                                vault_dirty = true;
+                                break;
                             }
                         }
                     }
                 }
             }
             ContactState::Active(ratchet) => {
-                if let Ok(candidates) = ratchet.peek_recv_for_epoch(epoch, epoch, num_slots) {
-                    if let Some(first) = candidates.first() {
-                        let slot_list = [first.slot_primary, first.slot_secondary];
-                        'slot_loop: for s_idx in slot_list {
-                            if let Some(purbs) = recovered_slots.get(&s_idx) {
-                                for purb in purbs {
-                                    for cand in &candidates {
-                                        if let Ok(chunk) =
-                                            open_purb_chunk(purb, &cand.purb_key, &cand.dv_mac_key)
+                if let Ok(candidates) = ratchet.peek_recv_for_epoch(epoch, latest_epoch, num_slots)
+                {
+                    for cand in &candidates {
+                        let pair_slots: Vec<usize> = (0..num_pairs)
+                            .map(|p| {
+                                derive_pair_slot(
+                                    cand.slot_primary,
+                                    cand.slot_secondary,
+                                    p,
+                                    epoch,
+                                    num_slots,
+                                )
+                            })
+                            .collect();
+                        if let Some(combined) = recombine_across_pairs(per_pair_slots, &pair_slots)
+                        {
+                            if let Ok(chunk) = open_purb_chunk(
+                                &combined,
+                                &cand.purb_key,
+                                &cand.dv_mac_key,
+                                epoch,
+                            ) {
+                                let next_dh = chunk.next_dh_pub;
+                                if ratchet
+                                    .mark_recv_material_consumed(cand, Some(next_dh))
+                                    .is_ok()
+                                {
+                                    let scope = contact_scope_id(&petname);
+                                    let mut asm = shared.assembler.lock().unwrap();
+                                    if let Ok(Some(full)) =
+                                        asm.push_chunk_scoped(scope, epoch, chunk)
+                                    {
+                                        if let Ok(raw_env) =
+                                            postcard::from_bytes::<SanitizedEnvelope>(&full.payload)
                                         {
-                                            let next_dh = chunk.next_dh_pub;
-                                            let used_staged = cand.used_staged_dh;
-                                            let mut asm = shared.assembler.lock().unwrap();
-                                            if let Ok(Some(full)) = asm.push_chunk(chunk) {
-                                                if let Ok(env) =
-                                                    postcard::from_bytes::<SanitizedEnvelope>(
-                                                        &full.payload,
-                                                    )
-                                                {
-                                                    let burn = (full.flags & FLAG_BURN_AFTER_READ)
-                                                        != 0
-                                                        || env.burn_after_read;
-                                                    completed_messages.push((
-                                                        petname.clone(),
-                                                        full.msg_id,
-                                                        burn,
-                                                        env,
-                                                    ));
-                                                }
-                                            }
-                                            ratchet.mark_recv_consumed(
-                                                epoch,
-                                                used_staged,
-                                                Some(next_dh),
-                                            );
-                                            contact.last_sync_epoch = epoch;
-                                            vault_dirty = true;
-                                            break 'slot_loop;
+                                            let clean_env = raw_env.validate_and_sanitize_inbound();
+                                            let burn = (full.flags & FLAG_BURN_AFTER_READ) != 0
+                                                || clean_env.burn_after_read;
+                                            completed_messages.push((
+                                                petname.clone(),
+                                                full.msg_id,
+                                                burn,
+                                                clean_env,
+                                            ));
                                         }
                                     }
+                                    contact.last_sync_epoch = epoch;
+                                    vault_dirty = true;
+                                    break;
                                 }
                             }
                         }
@@ -1531,48 +2135,82 @@ fn process_recovered_epoch_slots(
         vault_dirty = false;
     }
 
-    if let Some(beacon) = v.handle_beacon().cloned() {
+    let beacon_opt = shared
+        .live_beacon
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| v.handle_beacon().cloned());
+
+    if let Some(beacon) = beacon_opt {
         if let Ok(intro_mat) =
             derive_intro_slot_material(&beacon.pending.intro_seed, epoch, num_slots)
         {
-            let mut new_contacts = Vec::new();
-            let mut seen_purbs: Vec<[u8; PURB_LEN]> = Vec::new();
-            for candidate_slot in intro_mat.slots {
-                if let Some(purbs) = recovered_slots.get(&candidate_slot) {
-                    for purb in purbs {
-                        if seen_purbs.iter().any(|p| p == purb) {
-                            continue;
+            for idx0 in 0..INTRO_BUCKET_SIZE {
+                let pair_slots: Vec<usize> = (0..num_pairs)
+                    .map(|p| intro_mat.slots[(idx0 + p) % INTRO_BUCKET_SIZE])
+                    .collect();
+                let Some(combined) = recombine_across_pairs(per_pair_slots, &pair_slots) else {
+                    continue;
+                };
+                let Ok(rk) =
+                    intro_replay_key(&combined, &beacon.pending.intro_seed, epoch, num_slots)
+                else {
+                    continue;
+                };
+                {
+                    let mut seen = shared.seen_intro_keys.lock().unwrap();
+                    if seen.iter().any(|k| bool::from(k.ct_eq(&rk))) {
+                        continue;
+                    }
+                    if seen.len() >= MAX_SEEN_INTRO_KEYS {
+                        seen.pop_front();
+                    }
+                    seen.push_back(rk);
+                }
+
+                if let Ok((ratchet, maybe_alias)) = beacon
+                    .pending
+                    .complete_from_intro_purb_with_alias(&combined, epoch, num_slots)
+                {
+                    let clean_alias = maybe_alias
+                        .as_deref()
+                        .map(sanitize_alias)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "clearnet".to_string());
+
+                    let is_self_loopback = shared
+                        .self_loopback_intro_keys
+                        .lock()
+                        .map(|mut set| set.remove(&rk))
+                        .unwrap_or(false);
+
+                    if is_self_loopback {
+                        let contact_name = allocate_unique_contact_name(&v, &clean_alias, &rk);
+                        let _ = v.upsert_contact(VaultContact {
+                            petname: contact_name,
+                            state: ContactState::Active(ratchet),
+                            quorum_hints: beacon.pending.quorum_hints.clone(),
+                            created_epoch: epoch,
+                            last_sync_epoch: epoch,
+                        });
+                        vault_dirty = false;
+                    } else if let Ok(mut q) = shared.quarantined_intros.lock() {
+                        if q.len() >= MAX_QUARANTINED_INTROS {
+                            q.pop_front();
                         }
-                        if let Ok((ratchet, maybe_alias)) = beacon
-                            .pending
-                            .complete_from_intro_purb_with_alias(purb, epoch, num_slots)
-                        {
-                            seen_purbs.push(*purb);
-                            let base_name = maybe_alias.unwrap_or_else(|| "clearnet".to_string());
-                            let short = hex_encode(&blake3::hash(purb).as_bytes()[..2]);
-                            let contact_name = if v.get_contact(&base_name).is_none()
-                                && !new_contacts
-                                    .iter()
-                                    .any(|c: &VaultContact| c.petname == base_name)
-                            {
-                                base_name
-                            } else {
-                                format!("{base_name}-{short}")
-                            };
-                            new_contacts.push(VaultContact {
-                                petname: contact_name,
-                                state: ContactState::Active(ratchet),
-                                quorum_hints: beacon.pending.quorum_hints.clone(),
-                                created_epoch: epoch,
-                                last_sync_epoch: epoch,
-                            });
-                        }
+                        let mut intro_id = [0u8; 16];
+                        intro_id.copy_from_slice(&rk[..16]);
+                        q.push_back(QuarantinedIntroEntry {
+                            intro_id,
+                            replay_key: rk,
+                            sender_alias: clean_alias,
+                            ratchet,
+                            quorum_hints: beacon.pending.quorum_hints.clone(),
+                            received_epoch: epoch,
+                        });
                     }
                 }
-            }
-            for c in new_contacts {
-                let _ = v.upsert_contact(c);
-                vault_dirty = false;
             }
         }
     }
@@ -1582,9 +2220,33 @@ fn process_recovered_epoch_slots(
     }
 }
 
-/// Returns Ok(()) on acceptance or Err(suggested_next_epoch) if a peer already sealed this epoch.
+async fn submit_intro_purb_across_quorums_checked(
+    pairs: &[QuorumPairConfig],
+    domain_bits: u8,
+    epoch: u64,
+    intro_seed: &[u8; 32],
+    intro_slot_primary: usize,
+    purb: &[u8; PURB_LEN],
+    socks5: Option<SocketAddr>,
+) -> Result<(), u64> {
+    let num_slots = 1usize << domain_bits;
+    let intro_mat =
+        derive_intro_slot_material(intro_seed, epoch, num_slots).map_err(|_| epoch + 1)?;
+    let idx0 = intro_mat
+        .slots
+        .iter()
+        .position(|&s| s == intro_slot_primary)
+        .unwrap_or(0);
+    let xor_shares = split_purb_xor_shares(purb, pairs.len());
+    for (idx, (pair, purb_share)) in pairs.iter().zip(xor_shares.iter()).enumerate() {
+        let slot = intro_mat.slots[(idx0 + idx) % INTRO_BUCKET_SIZE];
+        submit_single_pair_checked(pair, idx, domain_bits, epoch, slot, purb_share, socks5).await?;
+    }
+    Ok(())
+}
+
 async fn submit_purb_across_quorums_checked(
-    pairs: &[(String, String)],
+    pairs: &[QuorumPairConfig],
     domain_bits: u8,
     epoch: u64,
     slot_primary: usize,
@@ -1592,63 +2254,88 @@ async fn submit_purb_across_quorums_checked(
     purb: &[u8; PURB_LEN],
     socks5: Option<SocketAddr>,
 ) -> Result<(), u64> {
-    for (idx, (p0, p1)) in pairs.iter().enumerate() {
-        let slot = if idx == 0 {
-            slot_primary
-        } else {
-            slot_secondary
-        };
-        let (k0, k1) = VdpfKey::generate_write(slot, domain_bits, purb).map_err(|_| epoch + 1)?;
-        let mut write_id = [0u8; 16];
-        OsRng.fill_bytes(&mut write_id);
-
-        let r0 = quorum_rpc_exchange(
-            p0,
-            &QuorumWireMessage::SubmitWrite {
-                epoch,
-                write_id,
-                key: k0,
-            },
-            CLIENT_WRITE_REQ_FRAME,
-            socks5,
-            None,
-        )
-        .await
-        .map_err(|_| epoch + 1)?;
-
-        let r1 = quorum_rpc_exchange(
-            p1,
-            &QuorumWireMessage::SubmitWrite {
-                epoch,
-                write_id,
-                key: k1,
-            },
-            CLIENT_WRITE_REQ_FRAME,
-            socks5,
-            None,
-        )
-        .await
-        .map_err(|_| epoch + 1)?;
-
-        match (r0, r1) {
-            (
-                QuorumWireMessage::WriteAck { accepted: true, .. },
-                QuorumWireMessage::WriteAck { accepted: true, .. },
-            ) => {}
-            (
-                QuorumWireMessage::WriteAck {
-                    latest_sealed_epoch: l0,
-                    ..
-                },
-                QuorumWireMessage::WriteAck {
-                    latest_sealed_epoch: l1,
-                    ..
-                },
-            ) => {
-                return Err(l0.max(l1).max(epoch) + 1);
-            }
-            _ => return Err(epoch + 1),
-        }
+    let num_slots = 1usize << domain_bits;
+    let xor_shares = split_purb_xor_shares(purb, pairs.len());
+    for (idx, (pair, purb_share)) in pairs.iter().zip(xor_shares.iter()).enumerate() {
+        let slot = derive_pair_slot(slot_primary, slot_secondary, idx, epoch, num_slots);
+        submit_single_pair_checked(pair, idx, domain_bits, epoch, slot, purb_share, socks5).await?;
     }
     Ok(())
+}
+
+async fn submit_single_pair_checked(
+    pair: &QuorumPairConfig,
+    pair_idx: usize,
+    domain_bits: u8,
+    epoch: u64,
+    slot: usize,
+    purb_share: &[u8; PURB_LEN],
+    socks5: Option<SocketAddr>,
+) -> Result<(), u64> {
+    let (k0, k1) = VdpfKey::generate_write(slot, domain_bits, purb_share).map_err(|_| epoch + 1)?;
+    let mut write_id = [0u8; 16];
+    OsRng.fill_bytes(&mut write_id);
+
+    let iso0 = Socks5Isolation {
+        purpose: "write",
+        pair_idx,
+        peer_bit: 0,
+    };
+    let iso1 = Socks5Isolation {
+        purpose: "write",
+        pair_idx,
+        peer_bit: 1,
+    };
+
+    let msg0 = QuorumWireMessage::SubmitWrite {
+        epoch,
+        write_id,
+        key: k0,
+    };
+    let msg1 = QuorumWireMessage::SubmitWrite {
+        epoch,
+        write_id,
+        key: k1,
+    };
+
+    let (r0, r1) = tokio::join!(
+        quorum_rpc_exchange(
+            &pair.peer0_addr,
+            &pair.peer0_pubkey,
+            &msg0,
+            CLIENT_WRITE_REQ_FRAME,
+            socks5,
+            socks5.map(|_| &iso0),
+            None,
+        ),
+        quorum_rpc_exchange(
+            &pair.peer1_addr,
+            &pair.peer1_pubkey,
+            &msg1,
+            CLIENT_WRITE_REQ_FRAME,
+            socks5,
+            socks5.map(|_| &iso1),
+            None,
+        ),
+    );
+
+    let r0 = r0.map_err(|_| epoch + 1)?;
+    let r1 = r1.map_err(|_| epoch + 1)?;
+    match (r0, r1) {
+        (
+            QuorumWireMessage::WriteAck { accepted: true, .. },
+            QuorumWireMessage::WriteAck { accepted: true, .. },
+        ) => Ok(()),
+        (
+            QuorumWireMessage::WriteAck {
+                latest_sealed_epoch: l0,
+                ..
+            },
+            QuorumWireMessage::WriteAck {
+                latest_sealed_epoch: l1,
+                ..
+            },
+        ) => Err(l0.max(l1).max(epoch) + 1),
+        _ => Err(epoch + 1),
+    }
 }

@@ -1,4 +1,4 @@
-use anonmail_daemon::clearnet::http_exchange;
+use anonmail_daemon::clearnet::http_exchange_with_options;
 use anonmail_desktop::{
     bridge::HeadlessBridgeServer,
     controller::DesktopController,
@@ -45,11 +45,12 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             assert!(!ov.daemon_running);
             assert_eq!(ov.default_vault_path, vault_str);
             assert_eq!(ov.active_partition, None);
+            assert_eq!(ov.epoch_ms, 30_000);
         }
         other => panic!("unexpected locked overview: {other:?}"),
     }
 
-    // 2. Init dual-passphrase vault (opens Inner Real partition with embedded Quorum Pair).
+    // 2. Init vault (neutral label, 30s default epoch, airlocks and HTTP disabled by default, collocated warning active).
     match ctrl
         .handle(DesktopRpcRequest::InitVault(InitVaultParams {
             vault_path: vault_str.clone(),
@@ -62,21 +63,25 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         DesktopRpcResponse::Overview(ov) => {
             assert!(ov.unlocked);
             assert!(ov.daemon_running);
-            assert_eq!(ov.active_partition.as_deref(), Some("Inner (Real)"));
-            assert_eq!(ov.epoch_ms, 2500);
+            assert_eq!(ov.active_partition.as_deref(), Some("Unlocked Vault"));
+            assert_eq!(ov.epoch_ms, 30_000);
             assert_eq!(ov.quorum_pair_count, 1);
-            assert!(ov.clearnet_url.is_some());
-            assert!(ov.email_alias.is_some());
-            assert!(ov.smtp_addr.is_some());
-            assert!(ov.imap_addr.is_some());
+            assert!(ov.quorum_collocated);
+            assert!(ov.quorum_collocation_warning.is_some());
+            assert!(ov.clearnet_url.is_none());
+            assert!(ov.smtp_addr.is_none());
+            assert!(ov.imap_addr.is_none());
         }
         other => panic!("unexpected init_vault response: {other:?}"),
     }
 
-    // Speed up epoch window for fast loopback delivery verification.
+    // Explicitly opt into Clearnet HTTP, SMTP, IMAP airlocks and speed up epoch window for fast loopback delivery verification.
     let my_email_alias = match ctrl
         .handle(DesktopRpcRequest::ConfigureNetwork(
             ConfigureNetworkParams {
+                http_bind: Some("127.0.0.1:0".to_string()),
+                smtp_bind: Some("127.0.0.1:0".to_string()),
+                imap_bind: Some("127.0.0.1:0".to_string()),
                 epoch_ms: Some(750),
                 ..Default::default()
             },
@@ -85,6 +90,11 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
     {
         DesktopRpcResponse::Overview(ov) => {
             assert_eq!(ov.epoch_ms, 750);
+            assert!(ov.smtp_addr.is_some());
+            assert!(ov.smtp_auth_token.is_some());
+            assert!(ov.imap_addr.is_some());
+            assert!(ov.imap_auth_token.is_some());
+            assert!(ov.clearnet_url.is_some());
             ov.email_alias.expect("email_alias must be active")
         }
         other => panic!("unexpected configure_network response: {other:?}"),
@@ -94,6 +104,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
     let invite_uri = match ctrl
         .handle(DesktopRpcRequest::CreateInvite(CreateInviteParams {
             petname: "source-alpha".to_string(),
+            authenticated: None,
         }))
         .await
     {
@@ -164,6 +175,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         .await
     {
         DesktopRpcResponse::ScrubbedAttachment(att) => {
+            assert!(att.sanitized);
             assert!(att.metadata_stripped);
             assert_eq!(att.filename, "photo.jpg");
             assert!(att.cleaned_bytes < att.original_bytes);
@@ -214,7 +226,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         other => panic!("unexpected list_messages: {other:?}"),
     }
 
-    // 7. Lock vault & test Outer Decoy partition isolation!
+    // 7. Lock vault & test Outer partition isolation with neutral display label.
     match ctrl
         .handle(DesktopRpcRequest::LockVault(EmptyParams {}))
         .await
@@ -231,17 +243,22 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             vault_path: vault_str.clone(),
             passphrase: "outer-decoy-phrase".to_string(),
             fast_kdf: Some(true),
+            handle: None,
+            http_bind: None,
+            public_url: None,
+            smtp_bind: None,
+            imap_bind: None,
             epoch_ms: Some(750),
-            ..Default::default()
+            quorum_pairs: None,
         }))
         .await
     {
         DesktopRpcResponse::Overview(ov) => {
             assert!(ov.unlocked);
-            assert_eq!(ov.active_partition.as_deref(), Some("Outer (Decoy)"));
+            assert_eq!(ov.active_partition.as_deref(), Some("Unlocked Vault"));
             assert_eq!(ov.contact_count, 0);
         }
-        other => panic!("unexpected decoy unlock: {other:?}"),
+        other => panic!("unexpected outer unlock: {other:?}"),
     }
     match ctrl
         .handle(DesktopRpcRequest::ListMessages(
@@ -250,10 +267,10 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         .await
     {
         DesktopRpcResponse::Messages(list) => assert!(list.messages.is_empty()),
-        other => panic!("expected empty decoy messages: {other:?}"),
+        other => panic!("expected empty outer messages: {other:?}"),
     }
 
-    // Re-unlock Inner Real partition and verify Sent message persisted.
+    // Re-unlock Inner partition and verify Sent message persisted.
     ctrl.handle(DesktopRpcRequest::LockVault(EmptyParams {}))
         .await;
     match ctrl
@@ -261,15 +278,20 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             vault_path: vault_str.clone(),
             passphrase: "inner-real-phrase".to_string(),
             fast_kdf: Some(true),
+            handle: None,
+            http_bind: None,
+            public_url: None,
+            smtp_bind: None,
+            imap_bind: None,
             epoch_ms: Some(750),
-            ..Default::default()
+            quorum_pairs: None,
         }))
         .await
     {
         DesktopRpcResponse::Overview(ov) => {
-            assert_eq!(ov.active_partition.as_deref(), Some("Inner (Real)"));
+            assert_eq!(ov.active_partition.as_deref(), Some("Unlocked Vault"));
         }
-        other => panic!("unexpected real re-unlock: {other:?}"),
+        other => panic!("unexpected inner re-unlock: {other:?}"),
     }
 
     // 8. Live Loopback VDPF + PIR drop delivery into Inbox.
@@ -323,6 +345,24 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         DesktopRpcResponse::Unit(_)
     ));
 
+    // Burn-after-read messages intentionally omit body excerpts from vault index snippets.
+    match ctrl
+        .handle(DesktopRpcRequest::ListMessages(ListMessagesParams {
+            folder: Some("archive".to_string()),
+            query: Some("ml-kem-768".to_string()),
+            ..Default::default()
+        }))
+        .await
+    {
+        DesktopRpcResponse::Messages(list) => {
+            assert!(
+                list.messages.is_empty(),
+                "burn-after-read body text must not leak into searchable index snippets"
+            );
+        }
+        other => panic!("unexpected burn-redacted search response: {other:?}"),
+    }
+
     match ctrl
         .handle(DesktopRpcRequest::ListMessages(ListMessagesParams {
             folder: Some("archive".to_string()),
@@ -330,7 +370,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             starred_only: Some(true),
             unread_only: Some(true),
             burn_only: Some(true),
-            query: Some("ml-kem-768".to_string()),
+            query: Some("loopback nmep".to_string()),
             ..Default::default()
         }))
         .await
@@ -338,6 +378,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         DesktopRpcResponse::Messages(list) => {
             assert_eq!(list.messages.len(), 1);
             assert_eq!(list.messages[0].id_hex, inbox_id);
+            assert!(list.messages[0].snippet.is_empty());
         }
         other => panic!("unexpected filtered archive response: {other:?}"),
     }
@@ -371,7 +412,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         other => panic!("expected message_detail with burned_now=true: {other:?}"),
     }
 
-    // Also test explicit burn_messages on the Sent message.
+    // Explicit burn_messages on the Sent message.
     assert!(matches!(
         ctrl.handle(DesktopRpcRequest::BurnMessages(BurnMessagesParams {
             ids: vec![sent_id],
@@ -393,11 +434,11 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         other => panic!("unexpected verify_deniability response: {other:?}"),
     }
 
-    // Accept an invite URI and verify PENDING-INTRO contact appears.
     assert!(matches!(
         ctrl.handle(DesktopRpcRequest::AcceptInvite(AcceptInviteParams {
             petname: "peer-bob".to_string(),
             uri_or_url: invite_uri,
+            auth_token_hex: None,
         }))
         .await,
         DesktopRpcResponse::Unit(_)
@@ -412,7 +453,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         other => panic!("unexpected list_contacts: {other:?}"),
     }
 
-    // 12. Headless HTTP bridge loopback check, static assets, and POST /api/rpc.
+    // 12. Authenticated Headless HTTP bridge loopback check, static assets, and POST /api/rpc.
     assert!(
         HeadlessBridgeServer::bind("0.0.0.0:0".parse().unwrap(), ctrl.clone(), None)
             .await
@@ -437,25 +478,35 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
     .await
     .unwrap();
     let bridge_addr = bridge.local_addr();
+    let bridge_token = bridge.auth_token().to_string();
     let (shut_tx, shut_rx) = watch::channel(false);
     let bridge_task = tokio::spawn(async move {
         let _ = bridge.run(shut_rx).await;
     });
 
-    let (st_html, hdr_html, body_html) =
-        http_exchange(&format!("http://{bridge_addr}/"), "GET", None, &[], None)
-            .await
-            .unwrap();
+    let (st_html, hdr_html, body_html) = http_exchange_with_options(
+        &format!("http://{bridge_addr}/"),
+        "GET",
+        None,
+        &[],
+        None,
+        &[],
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(st_html, 200);
     assert!(hdr_html.to_ascii_lowercase().contains("text/html"));
     assert!(String::from_utf8_lossy(&body_html).contains("AnonMail UI"));
 
-    let (st_js, hdr_js, _) = http_exchange(
+    let (st_js, hdr_js, _) = http_exchange_with_options(
         &format!("http://{bridge_addr}/app.js"),
         "GET",
         None,
         &[],
         None,
+        &[],
+        true,
     )
     .await
     .unwrap();
@@ -464,23 +515,28 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         .to_ascii_lowercase()
         .contains("application/javascript"));
 
-    let (st_trav, _, _) = http_exchange(
+    let (st_trav, _, _) = http_exchange_with_options(
         &format!("http://{bridge_addr}/../Cargo.toml"),
         "GET",
         None,
         &[],
         None,
+        &[],
+        true,
     )
     .await
     .unwrap();
     assert!(st_trav == 403 || st_trav == 404);
 
-    let (st_rpc, _, body_rpc) = http_exchange(
+    let auth_header = format!("Bearer {bridge_token}");
+    let (st_rpc, _, body_rpc) = http_exchange_with_options(
         &format!("http://{bridge_addr}/api/rpc"),
         "POST",
         Some("application/json"),
         br#"{"method":"get_overview","params":{}}"#,
         None,
+        &[("Authorization", auth_header.as_str())],
+        true,
     )
     .await
     .unwrap();
@@ -491,13 +547,14 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         other => panic!("unexpected HTTP RPC response: {other:?}"),
     }
 
-    // Also test omitted params normalization over HTTP POST /api/rpc.
-    let (st_den, _, body_den) = http_exchange(
+    let (st_den, _, body_den) = http_exchange_with_options(
         &format!("http://{bridge_addr}/api/rpc"),
         "POST",
         Some("application/json"),
         br#"{"method":"verify_deniability"}"#,
         None,
+        &[("X-AnonMail-Token", bridge_token.as_str())],
+        true,
     )
     .await
     .unwrap();

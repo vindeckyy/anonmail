@@ -132,6 +132,9 @@ fn folders_filters_bulk_updates_drafts_and_sent_persistence() {
         .unwrap();
     assert_eq!(updated_cnt, 1);
 
+    // Burn-after-read messages must suppress plaintext body snippets in metadata.
+    assert!(vault.get_message_meta(&in_id).unwrap().snippet.is_empty());
+
     let filtered = vault.list_messages_filtered(&MessageFilter {
         folder: Some(MailFolder::Inbox),
         label: Some("urgent".to_string()),
@@ -139,7 +142,7 @@ fn folders_filters_bulk_updates_drafts_and_sent_persistence() {
         unread_only: true,
         burn_only: true,
         has_attachment: true,
-        query: Some("FRIDAY".to_string()),
+        query: Some("ROTATION".to_string()),
     });
     assert_eq!(filtered.messages.len(), 1);
     assert_eq!(filtered.messages[0].id, in_id);

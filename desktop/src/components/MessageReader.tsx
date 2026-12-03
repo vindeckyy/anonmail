@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { MailFolder, MessageDetailDto, MessageSummaryDto } from "../types/rpc";
 import {
+  detectSafeImagePreviewMime,
   formatBytes,
+  formatCoarseEpochUtc,
   formatEpoch,
   initialsForName,
-  isPreviewableRasterImage,
   triggerAttachmentDownload
 } from "../lib/format";
 import {
@@ -71,6 +72,13 @@ export function MessageReader({
   const [cryptoOpen, setCryptoOpen] = useState(false);
   const [labelMenuOpen, setLabelMenuOpen] = useState(false);
   const [customLabel, setCustomLabel] = useState("");
+  const [revealedPreviews, setRevealedPreviews] = useState<Record<number, boolean>>({});
+
+  const activeMessageId = state.kind === "detail" ? state.detail.meta.id_hex : null;
+  useEffect(() => {
+    setRevealedPreviews({});
+    setLabelMenuOpen(false);
+  }, [activeMessageId]);
 
   if (state.kind === "empty") {
     return (
@@ -196,11 +204,7 @@ export function MessageReader({
 
   const { detail } = state;
   const { meta } = detail;
-  const approxTimestampMs = meta.epoch_utc * epochMs;
-  const coarseUtcLabel =
-    epochMs > 0 && approxTimestampMs > 1_000_000_000_000
-      ? new Date(approxTimestampMs).toISOString().replace("T", " ").slice(0, 16) + " UTC"
-      : null;
+  const coarseUtcLabel = formatCoarseEpochUtc(meta.epoch_utc, epochMs);
 
   function toggleLabel(label: string) {
     const exists = meta.labels.includes(label);
@@ -476,7 +480,7 @@ export function MessageReader({
                   <dd>
                     {meta.burn_after_read
                       ? "CSPRNG overwrite on decrypt"
-                      : "Standard encrypted partition blocks"}
+                      : "Standard encrypted vault blocks"}
                   </dd>
                 </div>
               </dl>
@@ -498,36 +502,59 @@ export function MessageReader({
             </h3>
             <ul className="attachment-cards">
               {detail.attachments.map((att, idx) => {
-                const canPreview = isPreviewableRasterImage(att.content_type);
+                const safePreviewMime =
+                  att.sanitized && att.data_base64
+                    ? detectSafeImagePreviewMime(att.data_base64)
+                    : null;
+                const previewVisible = Boolean(safePreviewMime && revealedPreviews[idx]);
                 return (
                   <li key={`${att.filename}-${idx}`} className="attachment-card">
                     <div className="attachment-card-top">
                       <div>
-                        <div className="attachment-name">{att.filename}</div>
+                        <div className="attachment-name">
+                          <span>{att.filename}</span>
+                          <span
+                            className={`attachment-status-badge ${
+                              att.sanitized ? "is-sanitized" : "is-unscrubbed"
+                            }`}
+                          >
+                            {att.sanitized ? "sanitized" : "unscrubbed"}
+                          </span>
+                        </div>
                         <div className="attachment-meta">
                           {att.content_type} | {formatBytes(att.size_bytes)}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-compact"
-                        onClick={() =>
-                          triggerAttachmentDownload(
-                            att.filename,
-                            att.content_type,
-                            att.data_base64
-                          )
-                        }
-                      >
-                        <DownloadIcon size={15} />
-                        <span>Download</span>
-                      </button>
+                      <div className="attachment-card-actions">
+                        {safePreviewMime && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-compact"
+                            onClick={() =>
+                              setRevealedPreviews((prev) => ({
+                                ...prev,
+                                [idx]: !prev[idx]
+                              }))
+                            }
+                          >
+                            <span>{previewVisible ? "Hide preview" : "Preview image"}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-compact"
+                          onClick={() => triggerAttachmentDownload(att.filename, att.data_base64)}
+                        >
+                          <DownloadIcon size={15} />
+                          <span>Download</span>
+                        </button>
+                      </div>
                     </div>
 
-                    {canPreview && att.data_base64 && (
+                    {previewVisible && safePreviewMime && att.data_base64 && (
                       <div className="attachment-preview-wrap">
                         <img
-                          src={`data:${att.content_type};base64,${att.data_base64}`}
+                          src={`data:${safePreviewMime};base64,${att.data_base64}`}
                           alt={`Sanitized attachment ${att.filename}`}
                           className="attachment-preview-img"
                         />

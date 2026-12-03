@@ -33,7 +33,7 @@ export function NetworkView({
   const [smtpBind, setSmtpBind] = useState(overview.smtp_addr ?? "");
   const [imapBind, setImapBind] = useState(overview.imap_addr ?? "");
   const [socks5Proxy, setSocks5Proxy] = useState("");
-  const [epochMs, setEpochMs] = useState(String(overview.epoch_ms || 3000));
+  const [epochMs, setEpochMs] = useState(String(overview.epoch_ms || 30000));
   const [quorumPairs, setQuorumPairs] = useState("");
   const [savingNet, setSavingNet] = useState(false);
   const [netError, setNetError] = useState<string | null>(null);
@@ -118,6 +118,22 @@ export function NetworkView({
             <span>Refresh telemetry</span>
           </button>
         </header>
+
+        {overview.quorum_collocated && (
+          <section
+            className="collocated-quorum-banner"
+            role="alert"
+            aria-label="Collocated quorum security warning"
+          >
+            <strong className="collocated-quorum-title">
+              Collocated Quorum Warning (No 2-Server Metadata Isolation)
+            </strong>
+            <p className="collocated-quorum-text">
+              {overview.quorum_collocation_warning ||
+                "Quorum Peer 0 and Peer 1 are collocated on the same host or process. A single host compromise exposes both VDPF/PIR shares and removes 2-server metadata privacy. Configure independent remote quorum peer hosts below for production use."}
+            </p>
+          </section>
+        )}
 
         <section className="surface-card" aria-labelledby="heartbeat-heading">
           <div className="card-header-row">
@@ -383,7 +399,7 @@ export function NetworkView({
 
                 <div className="field-group field-span-full">
                   <label htmlFor="net-quorum-pairs" className="field-label">
-                    Quorum pairs (semicolon-separated: peer0,peer1)
+                    Quorum pairs (semicolon-separated: peer0#pk=...,peer1#pk=...)
                   </label>
                   <input
                     id="net-quorum-pairs"
@@ -391,7 +407,7 @@ export function NetworkView({
                     className="text-input mono-input"
                     value={quorumPairs}
                     onChange={(e) => setQuorumPairs(e.target.value)}
-                    placeholder="127.0.0.1:9000,127.0.0.1:9001"
+                    placeholder="peer0.example:9000#pk=...,peer1.example:9001#pk=..."
                     disabled={savingNet}
                   />
                 </div>
@@ -420,21 +436,37 @@ export function NetworkView({
               <dt>Outbound SMTP endpoint</dt>
               <dd>
                 <code className="mono-code">
-                  {overview.smtp_addr || "Not bound (configure 127.0.0.1:2525 above)"}
+                  {overview.smtp_addr || "Disabled by default (bind 127.0.0.1:2525 above to enable)"}
                 </code>
               </dd>
             </div>
+            {overview.smtp_auth_token && (
+              <div className="kv-row">
+                <dt>SMTP session auth token</dt>
+                <dd>
+                  <code className="mono-code">{overview.smtp_auth_token}</code>
+                </dd>
+              </div>
+            )}
             <div className="kv-row">
               <dt>Inbound IMAP endpoint</dt>
               <dd>
                 <code className="mono-code">
-                  {overview.imap_addr || "Not bound (configure 127.0.0.1:1143 above)"}
+                  {overview.imap_addr || "Disabled by default (bind 127.0.0.1:1143 above to enable)"}
                 </code>
               </dd>
             </div>
+            {overview.imap_auth_token && (
+              <div className="kv-row">
+                <dt>IMAP session auth token</dt>
+                <dd>
+                  <code className="mono-code">{overview.imap_auth_token}</code>
+                </dd>
+              </div>
+            )}
             <div className="kv-row">
               <dt>Client transport security</dt>
-              <dd>Plaintext loopback only (127.0.0.1), no STARTTLS or external MX exposure</dd>
+              <dd>Authenticated loopback only (127.0.0.1) with per-session bearer token</dd>
             </div>
           </dl>
         </section>

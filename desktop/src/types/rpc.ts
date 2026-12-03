@@ -16,14 +16,19 @@ export interface OverviewDto {
   chaff_ticks: number;
   queued_outbound_chunks: number;
   quorum_pair_count: number;
+  quorum_collocated: boolean;
+  quorum_collocation_warning: string | null;
   contact_count: number;
+  quarantined_intro_count: number;
   inbox_unread_count: number;
   clearnet_url: string | null;
   email_alias: string | null;
   beacon_url: string | null;
   pq_fingerprint: string | null;
   smtp_addr: string | null;
+  smtp_auth_token: string | null;
   imap_addr: string | null;
+  imap_auth_token: string | null;
 }
 
 export interface MessageSummaryDto {
@@ -52,6 +57,7 @@ export interface MessageAttachmentDto {
   content_type: string;
   size_bytes: number;
   data_base64: string;
+  sanitized: boolean;
 }
 
 export interface MessageDetailDto {
@@ -76,6 +82,7 @@ export interface ScrubbedAttachmentDto {
   original_bytes: number;
   cleaned_bytes: number;
   metadata_stripped: boolean;
+  sanitized: boolean;
 }
 
 export interface QueuedDto {
@@ -92,9 +99,22 @@ export interface ContactDto {
   fingerprint: string;
 }
 
+export interface QuarantinedIntroDto {
+  intro_id_hex: string;
+  sender_alias: string;
+  fingerprint: string;
+  received_epoch: number;
+}
+
+export interface ApprovedContactDto {
+  petname: string;
+  fingerprint: string;
+}
+
 export interface InviteCreatedDto {
   petname: string;
   uri: string;
+  auth_token_hex?: string | null;
 }
 
 export interface DeniabilityProofDto {
@@ -113,7 +133,6 @@ export type DesktopRpcRequest =
         vault_path: string;
         outer_pass: string;
         inner_pass: string;
-        fast_kdf?: boolean;
       };
     }
   | {
@@ -121,7 +140,6 @@ export type DesktopRpcRequest =
       params: {
         vault_path: string;
         passphrase: string;
-        fast_kdf?: boolean;
         handle?: string;
         http_bind?: string;
         public_url?: string;
@@ -138,6 +156,8 @@ export type DesktopRpcRequest =
         handle?: string;
         http_bind?: string;
         public_url?: string;
+        public_quorum_urls?: string[];
+        persist_beacon?: boolean;
         smtp_bind?: string;
         imap_bind?: string;
         socks5_proxy?: string;
@@ -211,8 +231,17 @@ export type DesktopRpcRequest =
       };
     }
   | { method: "list_contacts"; params: Record<string, never> }
-  | { method: "create_invite"; params: { petname: string } }
-  | { method: "accept_invite"; params: { petname: string; uri_or_url: string } }
+  | { method: "create_invite"; params: { petname: string; authenticated?: boolean } }
+  | {
+      method: "accept_invite";
+      params: { petname: string; uri_or_url: string; auth_token_hex?: string };
+    }
+  | { method: "list_quarantined_intros"; params: Record<string, never> }
+  | {
+      method: "approve_quarantined_intro";
+      params: { intro_id_hex: string; override_petname?: string };
+    }
+  | { method: "reject_quarantined_intro"; params: { intro_id_hex: string } }
   | { method: "verify_deniability"; params: Record<string, never> }
   | {
       method: "send_loopback_demo_drop";
@@ -234,6 +263,8 @@ export type DesktopRpcResponse =
   | { kind: "scrubbed_attachment"; data: ScrubbedAttachmentDto }
   | { kind: "queued"; data: QueuedDto }
   | { kind: "contacts"; data: { contacts: ContactDto[] } }
+  | { kind: "quarantined_intros"; data: { intros: QuarantinedIntroDto[] } }
+  | { kind: "approved_contact"; data: ApprovedContactDto }
   | { kind: "invite_created"; data: InviteCreatedDto }
   | { kind: "deniability_proof"; data: DeniabilityProofDto }
   | { kind: "error"; data: { message: string } };
@@ -248,10 +279,44 @@ export class RpcError extends Error {
 export type RpcTransport = (request: DesktopRpcRequest) => Promise<DesktopRpcResponse>;
 
 let customTransport: RpcTransport | null = null;
+let bridgeBearerToken: string | null = null;
 
 /** Allows Vitest suites to plug in an in-memory stateful RPC backend. */
 export function setRpcTransportForTests(transport: RpcTransport | null): void {
   customTransport = transport;
+}
+
+function resolveBridgeBearerToken(): string | null {
+  if (bridgeBearerToken) {
+    return bridgeBearerToken;
+  }
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const hash = window.location.hash || "";
+  if (hash.startsWith("#token=")) {
+    const extracted = decodeURIComponent(hash.slice("#token=".length)).trim();
+    if (extracted) {
+      bridgeBearerToken = extracted;
+      try {
+        sessionStorage.setItem("anonmail_bridge_token", extracted);
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch {
+        // Ignore restricted storage or history API environments
+      }
+      return bridgeBearerToken;
+    }
+  }
+  try {
+    const stored = sessionStorage.getItem("anonmail_bridge_token");
+    if (stored) {
+      bridgeBearerToken = stored;
+      return bridgeBearerToken;
+    }
+  } catch {
+    // Ignore restricted storage access
+  }
+  return null;
 }
 
 function hasTauriInternals(): boolean {
@@ -261,7 +326,7 @@ function hasTauriInternals(): boolean {
   );
 }
 
-/** Dispatches a single RPC command over Tauri IPC or loopback HTTP /api/rpc. */
+/** Dispatches a single RPC command over Tauri IPC or authenticated loopback HTTP /api/rpc. */
 export async function callDesktopRpc(request: DesktopRpcRequest): Promise<DesktopRpcResponse> {
   let response: DesktopRpcResponse;
 
@@ -270,9 +335,16 @@ export async function callDesktopRpc(request: DesktopRpcRequest): Promise<Deskto
   } else if (hasTauriInternals()) {
     response = await invoke<DesktopRpcResponse>("desktop_rpc", { request });
   } else {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json"
+    };
+    const token = resolveBridgeBearerToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     const res = await fetch("/api/rpc", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(request)
     });
     const text = await res.text();
@@ -342,10 +414,25 @@ export const rpc = {
   sendMail: (params: Extract<DesktopRpcRequest, { method: "send_mail" }>["params"]) =>
     rpcExpect({ method: "send_mail", params }, "queued"),
   listContacts: () => rpcExpect({ method: "list_contacts", params: {} }, "contacts"),
-  createInvite: (petname: string) =>
-    rpcExpect({ method: "create_invite", params: { petname } }, "invite_created"),
-  acceptInvite: (petname: string, uri_or_url: string) =>
-    rpcExpect({ method: "accept_invite", params: { petname, uri_or_url } }, "unit"),
+  createInvite: (petname: string, authenticated?: boolean) =>
+    rpcExpect({ method: "create_invite", params: { petname, authenticated } }, "invite_created"),
+  acceptInvite: (petname: string, uri_or_url: string, auth_token_hex?: string) =>
+    rpcExpect(
+      { method: "accept_invite", params: { petname, uri_or_url, auth_token_hex } },
+      "unit"
+    ),
+  listQuarantinedIntros: () =>
+    rpcExpect({ method: "list_quarantined_intros", params: {} }, "quarantined_intros"),
+  approveQuarantinedIntro: (intro_id_hex: string, override_petname?: string) =>
+    rpcExpect(
+      {
+        method: "approve_quarantined_intro",
+        params: { intro_id_hex, override_petname }
+      },
+      "approved_contact"
+    ),
+  rejectQuarantinedIntro: (intro_id_hex: string) =>
+    rpcExpect({ method: "reject_quarantined_intro", params: { intro_id_hex } }, "unit"),
   verifyDeniability: () =>
     rpcExpect({ method: "verify_deniability", params: {} }, "deniability_proof"),
   sendLoopbackDemoDrop: (

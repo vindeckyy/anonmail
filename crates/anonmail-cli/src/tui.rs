@@ -1,8 +1,10 @@
+use crate::collocated_marker_path;
 use anonmail_daemon::engine::{
     send_control_request, ContactSummary, ControlRequest, ControlResponse, DaemonStatus,
     InboxSummary, ReadMessageOutput,
 };
 use crossterm::{
+    cursor::Show,
     event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -16,6 +18,9 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::{io, path::PathBuf, time::Duration};
+
+const MIN_REALISTIC_UNIX_MS: u64 = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+const MAX_REALISTIC_UNIX_MS: u64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -113,10 +118,98 @@ pub enum ActiveModal {
         uri: String,
         error: Option<String>,
     },
+    BurnReadConfirm {
+        id_hex: String,
+        petname: String,
+        subject: String,
+    },
     BurnConfirm {
         id_hex: String,
         subject: String,
     },
+}
+
+/// Converts an epoch index and exact epoch_ms cadence into a coarse UTC timestamp string.
+pub fn format_epoch_utc(epoch: u64, epoch_ms: u64) -> Option<String> {
+    if epoch == 0 || epoch_ms == 0 {
+        return None;
+    }
+    let unix_ms = epoch.checked_mul(epoch_ms)?;
+    if !(MIN_REALISTIC_UNIX_MS..=MAX_REALISTIC_UNIX_MS).contains(&unix_ms) {
+        return None;
+    }
+    let total_secs = unix_ms / 1000;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC"
+    ))
+}
+
+fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
+    // Howard Hinnant civil-from-days algorithm for exact Gregorian calendar dates.
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+/// RAII terminal restoration guard ensuring raw mode and alternate screen unwind on exit or panic.
+pub struct TerminalGuard<F: FnOnce()> {
+    cleanup: Option<F>,
+}
+
+impl<F: FnOnce()> TerminalGuard<F> {
+    pub fn with_cleanup(cleanup: F) -> Self {
+        Self {
+            cleanup: Some(cleanup),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for TerminalGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+struct RawTerminalSession {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    _guard: TerminalGuard<fn()>,
+}
+
+fn enter_raw_terminal() -> anyhow::Result<RawTerminalSession> {
+    fn restore_terminal() {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(out, LeaveAlternateScreen, Show);
+    }
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        return Err(err.into());
+    }
+    let guard = TerminalGuard::with_cleanup(restore_terminal as fn());
+    let term_backend = CrosstermBackend::new(stdout);
+    let terminal = Terminal::new(term_backend)?;
+    Ok(RawTerminalSession {
+        terminal,
+        _guard: guard,
+    })
 }
 
 pub trait TuiBackend {
@@ -149,8 +242,15 @@ pub struct TuiApp {
     pub opened_msg: Option<ReadMessageOutput>,
     pub reader_scroll: u16,
     pub modal: ActiveModal,
-    pub banner: Option<(bool, String)>, // (is_err, text)
+    pub banner: Option<(bool, String)>,
+    pub collocated_warning: Option<String>,
     pub should_quit: bool,
+}
+
+impl Default for TuiApp {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TuiApp {
@@ -167,15 +267,36 @@ impl TuiApp {
             reader_scroll: 0,
             modal: ActiveModal::None,
             banner: None,
+            collocated_warning: None,
             should_quit: false,
         }
+    }
+
+    pub fn set_collocated_warning(&mut self, collocated: bool) {
+        self.collocated_warning = if collocated {
+            Some(
+                "Quorum Peer 0+1 collocated on same host: single-host compromise defeats 2-server metadata privacy."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
     }
 
     pub fn refresh<B: TuiBackend>(&mut self, backend: &mut B) {
         match backend.request(ControlRequest::Status) {
             ControlResponse::OkStatus { status } => {
+                if let Some(ref url) = status.clearnet_url {
+                    let lower = url.to_ascii_lowercase();
+                    if lower.contains("127.0.0.1")
+                        || lower.contains("localhost")
+                        || lower.contains("[::1]")
+                    {
+                        self.set_collocated_warning(true);
+                    }
+                }
                 self.status = Some(status);
-                if matches!(&self.banner, Some((true, msg)) if msg.contains("daemon")) {
+                if matches!(&self.banner, Some((true, msg)) if msg.contains("Daemon")) {
                     self.banner = None;
                 }
             }
@@ -183,7 +304,9 @@ impl TuiApp {
                 self.status = None;
                 self.banner = Some((
                     true,
-                    format!("Daemon offline ({message}). Start with 'anonmail host' or 'anonmail daemon'."),
+                    format!(
+                        "Daemon offline ({message}). Start with 'anonmail host' or 'anonmail daemon'."
+                    ),
                 ));
                 return;
             }
@@ -212,7 +335,38 @@ impl TuiApp {
             ActiveModal::Compose { .. } => self.handle_compose_key(key, backend),
             ActiveModal::CreateInvite { .. } => self.handle_create_invite_key(key, backend),
             ActiveModal::AcceptInvite { .. } => self.handle_accept_invite_key(key, backend),
+            ActiveModal::BurnReadConfirm { .. } => self.handle_burn_read_confirm_key(key, backend),
             ActiveModal::BurnConfirm { .. } => self.handle_burn_confirm_key(key, backend),
+        }
+    }
+
+    fn execute_read_message<B: TuiBackend>(
+        &mut self,
+        id_hex: String,
+        trigger_burn: bool,
+        backend: &mut B,
+    ) {
+        match backend.request(ControlRequest::ReadMessage {
+            id_hex,
+            trigger_burn,
+        }) {
+            ControlResponse::OkRead { message } => {
+                let burned = message.burned_now;
+                self.opened_msg = Some(message);
+                self.reader_scroll = 0;
+                self.focus = FocusPane::Reader;
+                if burned {
+                    self.banner = Some((
+                        false,
+                        "Burn-on-read message shredded on disk after opening.".into(),
+                    ));
+                }
+                self.refresh(backend);
+            }
+            ControlResponse::Err { message } => {
+                self.banner = Some((true, message));
+            }
+            _ => {}
         }
     }
 
@@ -227,6 +381,7 @@ impl TuiApp {
                 }
             }
             KeyCode::Esc => {
+                // Only dismiss transient status notices; never dismiss collocated quorum warning.
                 self.banner = None;
             }
             KeyCode::Tab => self.focus = self.focus.next(),
@@ -258,28 +413,14 @@ impl TuiApp {
             KeyCode::Enter => {
                 if self.focus == FocusPane::Inbox {
                     if let Some(meta) = self.inbox.get(self.selected_msg).cloned() {
-                        match backend.request(ControlRequest::ReadMessage {
-                            id_hex: meta.id_hex,
-                            trigger_burn: true,
-                        }) {
-                            ControlResponse::OkRead { message } => {
-                                let burned = message.burned_now;
-                                self.opened_msg = Some(message);
-                                self.reader_scroll = 0;
-                                self.focus = FocusPane::Reader;
-                                if burned {
-                                    self.banner = Some((
-                                        false,
-                                        "Burn-on-read message shredded on disk after opening."
-                                            .into(),
-                                    ));
-                                }
-                                self.refresh(backend);
-                            }
-                            ControlResponse::Err { message } => {
-                                self.banner = Some((true, message));
-                            }
-                            _ => {}
+                        if meta.burn_after_read && !meta.read {
+                            self.modal = ActiveModal::BurnReadConfirm {
+                                id_hex: meta.id_hex,
+                                petname: meta.petname,
+                                subject: meta.subject,
+                            };
+                        } else {
+                            self.execute_read_message(meta.id_hex, meta.burn_after_read, backend);
                         }
                     }
                 }
@@ -323,6 +464,23 @@ impl TuiApp {
                 } else {
                     self.banner = Some((true, "No inbox message selected to burn.".into()));
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_burn_read_confirm_key<B: TuiBackend>(&mut self, key: KeyEvent, backend: &mut B) {
+        let ActiveModal::BurnReadConfirm { id_hex, .. } = &self.modal else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = ActiveModal::None;
+            }
+            KeyCode::Enter => {
+                let id = id_hex.clone();
+                self.modal = ActiveModal::None;
+                self.execute_read_message(id, true, backend);
             }
             _ => {}
         }
@@ -524,10 +682,16 @@ impl TuiApp {
         let full = f.area();
         f.render_widget(Block::default().style(Style::default().bg(pal.bg)), full);
 
+        let header_height = if self.collocated_warning.is_some() {
+            3
+        } else {
+            2
+        };
+
         let root_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(2),
+                Constraint::Length(header_height),
                 Constraint::Min(8),
                 Constraint::Length(2),
             ])
@@ -617,10 +781,7 @@ impl TuiApp {
                     "AnonMail NMEP/1 ",
                     Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("[{}] ", st.active_partition),
-                    Style::default().fg(pal.fg),
-                ),
+                Span::styled("[Unlocked Vault] ", Style::default().fg(pal.fg)),
                 Span::styled(format!("URL: {clearnet} "), Style::default().fg(pal.muted)),
                 Span::styled(
                     format!("| Theme: {}", pal.name),
@@ -657,6 +818,14 @@ impl TuiApp {
                     ),
                     Style::default().fg(pal.accent),
                 )])
+            } else if st.quarantined_intro_count > 0 {
+                Line::from(vec![Span::styled(
+                    format!(
+                        "[QUARANTINE] {} pending clearnet intro(s) awaiting review ('anonmail intros').",
+                        st.quarantined_intro_count
+                    ),
+                    Style::default().fg(pal.accent),
+                )])
             } else {
                 Line::from(vec![Span::styled(
                     format!(
@@ -673,7 +842,18 @@ impl TuiApp {
             )])
         };
 
-        let hdr = Paragraph::new(vec![line1, line2]).style(Style::default().bg(pal.bg));
+        let mut lines = vec![line1, line2];
+        if let Some(warn) = &self.collocated_warning {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "[WARN] ",
+                    Style::default().fg(pal.alert).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(warn.clone(), Style::default().fg(pal.alert)),
+            ]));
+        }
+
+        let hdr = Paragraph::new(lines).style(Style::default().bg(pal.bg));
         f.render_widget(hdr, area);
     }
 
@@ -718,10 +898,17 @@ impl TuiApp {
                 } else {
                     Style::default().fg(pal.fg)
                 };
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(format!("{prefix}{} ", c.petname), style),
                     Span::styled(format!("[{}]", c.status), Style::default().fg(pal.muted)),
-                ]))
+                ];
+                if let Some(fp) = &c.fingerprint {
+                    spans.push(Span::styled(
+                        format!(" {fp}"),
+                        Style::default().fg(pal.muted),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
         f.render_widget(List::new(items).block(block), area);
@@ -731,7 +918,7 @@ impl TuiApp {
         let block = self.pane_block("Inbox", FocusPane::Inbox, pal);
         if self.inbox.is_empty() {
             let empty = Paragraph::new(
-                "No messages in this vault partition. Press [c] to queue an email or wait for the next epoch seal.",
+                "No messages in this vault. Press [c] to queue an email or wait for the next epoch seal.",
             )
             .block(block)
             .style(Style::default().fg(pal.muted).bg(pal.panel))
@@ -768,6 +955,11 @@ impl TuiApp {
     fn draw_reader(&self, f: &mut Frame, area: Rect, pal: ThemePalette) {
         let block = self.pane_block("Message Reader", FocusPane::Reader, pal);
         if let Some(msg) = &self.opened_msg {
+            let epoch_ms = self.status.as_ref().map(|s| s.epoch_ms).unwrap_or(0);
+            let epoch_label = match format_epoch_utc(msg.epoch_utc, epoch_ms) {
+                Some(utc) => format!("#{} ({utc})", msg.epoch_utc),
+                None => format!("#{}", msg.epoch_utc),
+            };
             let mut lines = vec![
                 Line::from(vec![
                     Span::styled("From: ", Style::default().fg(pal.muted)),
@@ -782,7 +974,7 @@ impl TuiApp {
                 ]),
                 Line::from(vec![
                     Span::styled("Epoch: ", Style::default().fg(pal.muted)),
-                    Span::styled(format!("#{}", msg.epoch_utc), Style::default().fg(pal.fg)),
+                    Span::styled(epoch_label, Style::default().fg(pal.fg)),
                     Span::styled(
                         if msg.burned_now {
                             " [BURN-ON-READ SHREDDED]"
@@ -1004,6 +1196,36 @@ impl TuiApp {
                     .wrap(Wrap { trim: false });
                 f.render_widget(p, area);
             }
+            ActiveModal::BurnReadConfirm {
+                petname, subject, ..
+            } => {
+                let lines = vec![
+                    Line::styled(
+                        format!("Burn-on-read message from {petname}: \"{subject}\""),
+                        Style::default().fg(pal.alert).add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                    Line::styled(
+                        "Decrypting this message immediately overwrites its 4096-byte vault blocks on disk with CSPRNG bytes.",
+                        Style::default().fg(pal.fg),
+                    ),
+                    Line::raw(""),
+                    Line::styled(
+                        "[Enter] Decrypt and Shred   [Esc] Keep Sealed",
+                        Style::default().fg(pal.accent),
+                    ),
+                ];
+                let p = Paragraph::new(lines)
+                    .block(
+                        Block::default()
+                            .title(" Confirm Burn-on-Read [ESC to keep sealed] ")
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(pal.alert))
+                            .style(Style::default().bg(pal.panel).fg(pal.fg)),
+                    )
+                    .wrap(Wrap { trim: true });
+                f.render_widget(p, area);
+            }
             ActiveModal::BurnConfirm { subject, .. } => {
                 let lines = vec![
                     Line::styled(
@@ -1046,22 +1268,14 @@ fn edit_text_input(dst: &mut String, key: KeyEvent) {
 
 pub fn run_tui(control_file: PathBuf) -> anyhow::Result<()> {
     let rt = tokio::runtime::Handle::current();
+    let collocated = collocated_marker_path(&control_file).exists();
     let mut backend = DaemonRpcBackend { control_file, rt };
     let mut app = TuiApp::new();
+    app.set_collocated_warning(collocated);
     app.refresh(&mut backend);
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let term_backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(term_backend)?;
-
-    let res = run_tui_loop(&mut terminal, &mut app, &mut backend);
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    res
+    let mut session = enter_raw_terminal()?;
+    run_tui_loop(&mut session.terminal, &mut app, &mut backend)
 }
 
 fn run_tui_loop<B: ratatui::backend::Backend, D: TuiBackend>(
@@ -1114,18 +1328,19 @@ mod tests {
             match req {
                 ControlRequest::Status => ControlResponse::OkStatus {
                     status: DaemonStatus {
-                        epoch_now: 42,
-                        epoch_ms: 30000,
-                        last_sealed_epoch: 41,
-                        active_partition: "Inner (Real)".into(),
+                        epoch_now: 59_000_000,
+                        epoch_ms: 30_000,
+                        last_sealed_epoch: 58_999_999,
+                        active_partition: "Unlocked Vault".into(),
                         real_ticks: 3,
                         chaff_ticks: 12,
                         queued_outbound_chunks: self.queued,
                         quorum_pair_count: 2,
                         contact_count: self.contacts.len(),
+                        quarantined_intro_count: 0,
                         inbox_count: self.inbox.len(),
-                        smtp_addr: Some("127.0.0.1:2525".into()),
-                        imap_addr: Some("127.0.0.1:1143".into()),
+                        smtp_addr: None,
+                        imap_addr: None,
                         clearnet_url: Some("https://mail.example.org/u/alice".into()),
                     },
                 },
@@ -1142,8 +1357,9 @@ mod tests {
                     self.contacts.push(ContactSummary {
                         petname,
                         status: "PENDING-INTRO".into(),
-                        created_epoch: 42,
-                        last_sync_epoch: 42,
+                        fingerprint: Some("a1b2-c3d4-e5f6-0718".into()),
+                        created_epoch: 59_000_000,
+                        last_sync_epoch: 59_000_000,
                     });
                     ControlResponse::OkUnit
                 }
@@ -1183,6 +1399,7 @@ mod tests {
                     self.inbox.retain(|m| m.id_hex != id_hex);
                     ControlResponse::OkUnit
                 }
+                _ => ControlResponse::OkUnit,
             }
         }
     }
@@ -1214,23 +1431,23 @@ mod tests {
         let mut app = TuiApp::new();
         let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
 
-        // 1. Offline error state.
         app.refresh(&mut backend);
         term.draw(|f| app.draw(f)).unwrap();
         let offline_screen = buffer_text(&term);
         assert!(offline_screen.contains("[OFFLINE]"));
         assert!(offline_screen.contains("[ERR]"));
 
-        // 2. Online empty state (wide 120x36).
         backend.online = true;
         app.refresh(&mut backend);
         term.draw(|f| app.draw(f)).unwrap();
         let empty_screen = buffer_text(&term);
+        assert!(empty_screen.contains("[Unlocked Vault]"));
+        assert!(!empty_screen.contains("Decoy"));
+        assert!(!empty_screen.contains("Inner (Real)"));
         assert!(empty_screen.contains("No contacts yet."));
-        assert!(empty_screen.contains("No messages in this vault partition."));
+        assert!(empty_screen.contains("No messages in this vault."));
         assert!(empty_screen.contains("https://mail.example.org/u/alice"));
 
-        // 3. Create invite modal + Esc close.
         app.handle_key(key(KeyCode::Char('i')), &mut backend);
         for ch in "bob".chars() {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
@@ -1241,7 +1458,6 @@ mod tests {
         app.handle_key(key(KeyCode::Esc), &mut backend);
         assert!(matches!(app.modal, ActiveModal::None));
 
-        // 4. Accept invite modal.
         app.handle_key(key(KeyCode::Char('a')), &mut backend);
         for ch in "alice".chars() {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
@@ -1253,9 +1469,8 @@ mod tests {
         app.handle_key(key(KeyCode::Enter), &mut backend);
         assert_eq!(backend.contacts.len(), 1);
 
-        // 5. Compose modal: test empty form validation error, then valid submit -> waiting state.
         app.handle_key(key(KeyCode::Char('c')), &mut backend);
-        app.handle_key(key(KeyCode::Enter), &mut backend); // empty subject/body -> validation [ERR]
+        app.handle_key(key(KeyCode::Enter), &mut backend);
         term.draw(|f| app.draw(f)).unwrap();
         assert!(buffer_text(&term).contains("[ERR]"));
         app.handle_key(key(KeyCode::Esc), &mut backend);
@@ -1266,7 +1481,7 @@ mod tests {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
         }
         app.handle_key(key(KeyCode::Tab), &mut backend);
-        app.handle_key(key(KeyCode::Char(' ')), &mut backend); // toggle burn-on-read
+        app.handle_key(key(KeyCode::Char(' ')), &mut backend);
         app.handle_key(key(KeyCode::Tab), &mut backend);
         for ch in "Body".chars() {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
@@ -1274,17 +1489,16 @@ mod tests {
         app.handle_key(key(KeyCode::Tab), &mut backend);
         app.handle_key(key(KeyCode::Enter), &mut backend);
         assert_eq!(backend.queued, 1);
-        app.handle_key(key(KeyCode::Esc), &mut backend); // dismiss banner to inspect waiting queue state
+        app.handle_key(key(KeyCode::Esc), &mut backend);
         term.draw(|f| app.draw(f)).unwrap();
         assert!(buffer_text(&term).contains("[QUEUED FOR EPOCH SEAL]"));
 
-        // 6. Exercise BurnConfirm modal ('b') on a standard message + Enter confirm.
         backend.inbox.push(InboxSummary {
             id_hex: "bb22".into(),
             petname: "alice".into(),
             direction: "IN".into(),
             subject: "Manual Burn Target".into(),
-            epoch_utc: 40,
+            epoch_utc: 58_999_990,
             burn_after_read: false,
             read: true,
         });
@@ -1296,18 +1510,31 @@ mod tests {
         app.handle_key(key(KeyCode::Enter), &mut backend);
         assert!(backend.inbox.is_empty());
 
-        // 7. Read burn-on-read message + narrow viewport (80x24) reflow + theme toggle RGB verification.
         backend.inbox.push(InboxSummary {
             id_hex: "aa11".into(),
             petname: "alice".into(),
             direction: "IN".into(),
             subject: "Secret Drop".into(),
-            epoch_utc: 41,
+            epoch_utc: 58_999_995,
             burn_after_read: true,
             read: false,
         });
         app.refresh(&mut backend);
         app.focus = FocusPane::Inbox;
+        // First Enter opens BurnReadConfirm modal without shredding.
+        app.handle_key(key(KeyCode::Enter), &mut backend);
+        assert!(matches!(app.modal, ActiveModal::BurnReadConfirm { .. }));
+        assert_eq!(backend.inbox.len(), 1);
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(buffer_text(&term).contains("Confirm Burn-on-Read"));
+
+        // Esc keeps message sealed.
+        app.handle_key(key(KeyCode::Esc), &mut backend);
+        assert!(matches!(app.modal, ActiveModal::None));
+        assert_eq!(backend.inbox.len(), 1);
+
+        // Confirming with Enter reads and shreds.
+        app.handle_key(key(KeyCode::Enter), &mut backend);
         app.handle_key(key(KeyCode::Enter), &mut backend);
         assert!(backend.inbox.is_empty());
 
@@ -1316,6 +1543,7 @@ mod tests {
         let narrow_txt = buffer_text(&narrow_term);
         assert!(narrow_txt.contains("[3:Reader*]"));
         assert!(narrow_txt.contains("Decrypted body text"));
+        assert!(narrow_txt.contains("UTC"));
         assert_eq!(
             narrow_term.backend().buffer()[(0, 0)].bg,
             Color::Rgb(0x0F, 0x12, 0x15)

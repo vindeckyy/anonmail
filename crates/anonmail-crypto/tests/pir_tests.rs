@@ -27,19 +27,19 @@ fn pir_exact_recovery_and_single_server_uniformity() {
         let (k0, k1) = VdpfKey::generate_write(bg_slot, DEFAULT_DOMAIN_BITS, &bg).unwrap();
         k0.eval_and_prove(d0.slots_mut()).unwrap();
         k1.eval_and_prove(d1.slots_mut()).unwrap();
-        slab.xor_in_slab(d0.slots());
-        slab.xor_in_slab(d1.slots());
+        slab.xor_in_slab(d0.slots()).unwrap();
+        slab.xor_in_slab(d1.slots()).unwrap();
     }
 
     a0.eval_and_prove(d0.slots_mut()).unwrap();
     a1.eval_and_prove(d1.slots_mut()).unwrap();
-    slab.xor_in_slab(d0.slots());
-    slab.xor_in_slab(d1.slots());
+    slab.xor_in_slab(d0.slots()).unwrap();
+    slab.xor_in_slab(d1.slots()).unwrap();
 
     b0.eval_and_prove(d0.slots_mut()).unwrap();
     b1.eval_and_prove(d1.slots_mut()).unwrap();
-    slab.xor_in_slab(d0.slots());
-    slab.xor_in_slab(d1.slots());
+    slab.xor_in_slab(d0.slots()).unwrap();
+    slab.xor_in_slab(d1.slots()).unwrap();
 
     let (q0_a, q1_a) = PirQueryPair::generate(7, DEFAULT_NUM_SLOTS).unwrap();
     let (q0_b, q1_b) = PirQueryPair::generate(900, DEFAULT_NUM_SLOTS).unwrap();

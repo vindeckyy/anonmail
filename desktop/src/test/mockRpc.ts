@@ -6,6 +6,7 @@ import type {
   MessageAttachmentDto,
   MessageSummaryDto,
   OverviewDto,
+  QuarantinedIntroDto,
   RpcTransport
 } from "../types/rpc";
 
@@ -20,12 +21,15 @@ interface StoredMessage {
 interface PartitionState {
   messages: StoredMessage[];
   contacts: ContactDto[];
+  quarantined: QuarantinedIntroDto[];
 }
 
 export interface MockBackendOptions {
   preInitialized?: boolean;
+  quorumCollocated?: boolean;
   seedInnerMessages?: StoredMessage[];
   seedInnerContacts?: ContactDto[];
+  seedQuarantinedIntros?: QuarantinedIntroDto[];
 }
 
 export function createMockRpcBackend(options: MockBackendOptions = {}): {
@@ -33,35 +37,40 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
   calls: DesktopRpcRequest[];
 } {
   let initialized = options.preInitialized ?? false;
-  let outerPass = "decoy-pass";
+  let outerPass = "primary-pass";
   let innerPass = "real-pass";
   let vaultPath = "/tmp/test-anonmail.vault";
   let unlocked = false;
-  let activePartition: "Inner (Real)" | "Outer (Decoy)" | null = null;
-  let epochNow = 1042;
-  let epochMs = 3000;
+  let activeVolume: "inner" | "outer" | null = null;
+  let epochNow = 59_000_042;
+  let epochMs = 30_000;
   let realTicks = 4;
   let chaffTicks = 12;
   let queuedChunks = 0;
+  const quorumCollocated = options.quorumCollocated ?? true;
   let handleName: string | null = "alice";
-  let publicUrl: string | null = "http://127.0.0.1:8080/u/alice";
-  let smtpAddr: string | null = "127.0.0.1:2525";
-  let imapAddr: string | null = "127.0.0.1:1143";
+  let publicUrl: string | null = null;
+  let smtpAddr: string | null = null;
+  let smtpAuthToken: string | null = null;
+  let imapAddr: string | null = null;
+  let imapAuthToken: string | null = null;
   let idSeq = 100;
 
   const partitions: Record<"inner" | "outer", PartitionState> = {
     inner: {
       messages: options.seedInnerMessages ? [...options.seedInnerMessages] : [],
-      contacts: options.seedInnerContacts ? [...options.seedInnerContacts] : []
+      contacts: options.seedInnerContacts ? [...options.seedInnerContacts] : [],
+      quarantined: options.seedQuarantinedIntros ? [...options.seedQuarantinedIntros] : []
     },
     outer: {
       messages: [],
-      contacts: []
+      contacts: [],
+      quarantined: []
     }
   };
 
   function currentPartition(): PartitionState {
-    return activePartition === "Outer (Decoy)" ? partitions.outer : partitions.inner;
+    return activeVolume === "outer" ? partitions.outer : partitions.inner;
   }
 
   function buildOverview(): OverviewDto {
@@ -73,7 +82,7 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
       unlocked,
       vault_path: vaultPath,
       default_vault_path: "/tmp/anonmail.vault",
-      active_partition: activePartition,
+      active_partition: unlocked ? "Unlocked Vault" : null,
       daemon_running: unlocked,
       epoch_now: epochNow,
       epoch_ms: epochMs,
@@ -82,15 +91,25 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
       chaff_ticks: chaffTicks,
       queued_outbound_chunks: queuedChunks,
       quorum_pair_count: unlocked ? 1 : 0,
+      quorum_collocated: unlocked ? quorumCollocated : false,
+      quorum_collocation_warning:
+        unlocked && quorumCollocated
+          ? "Security warning: Quorum Peer 0 and Peer 1 are collocated on the same host or process. A single host compromise exposes both VDPF/PIR shares and removes 2-server metadata privacy. Configure independent remote quorum peer hosts for production use."
+          : null,
       contact_count: unlocked ? part.contacts.length : 0,
+      quarantined_intro_count: unlocked ? part.quarantined.length : 0,
       inbox_unread_count: unread,
       clearnet_url: unlocked && handleName ? publicUrl : null,
-      email_alias: unlocked && handleName ? `${handleName}@127.0.0.1:8080` : null,
+      email_alias: unlocked && handleName && publicUrl ? `${handleName}@127.0.0.1:8080` : null,
       beacon_url:
-        unlocked && handleName ? `http://127.0.0.1:8080/.well-known/nmep/${handleName}` : null,
+        unlocked && handleName && publicUrl
+          ? `http://127.0.0.1:8080/.well-known/nmep/${handleName}`
+          : null,
       pq_fingerprint: unlocked ? "nmep-fp-9f4a21c8e0b3" : null,
       smtp_addr: unlocked ? smtpAddr : null,
-      imap_addr: unlocked ? imapAddr : null
+      smtp_auth_token: unlocked ? smtpAuthToken : null,
+      imap_addr: unlocked ? imapAddr : null,
+      imap_auth_token: unlocked ? imapAuthToken : null
     };
   }
 
@@ -108,7 +127,7 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
         if (!outer_pass || !inner_pass || outer_pass === inner_pass) {
           return {
             kind: "error",
-            data: { message: "Outer and inner passphrases must differ." }
+            data: { message: "Primary and secondary passphrases must differ." }
           };
         }
         initialized = true;
@@ -116,7 +135,7 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
         outerPass = outer_pass;
         innerPass = inner_pass;
         unlocked = true;
-        activePartition = "Inner (Real)";
+        activeVolume = "inner";
         return { kind: "overview", data: buildOverview() };
       }
 
@@ -129,24 +148,30 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
         vaultPath = vault_path;
         if (passphrase === innerPass) {
           unlocked = true;
-          activePartition = "Inner (Real)";
+          activeVolume = "inner";
         } else if (passphrase === outerPass) {
           unlocked = true;
-          activePartition = "Outer (Decoy)";
+          activeVolume = "outer";
         } else {
           return { kind: "error", data: { message: "Invalid passphrase for vault." } };
         }
         if (handle) handleName = handle;
         if (public_url) publicUrl = public_url;
-        if (smtp_bind) smtpAddr = smtp_bind;
-        if (imap_bind) imapAddr = imap_bind;
+        if (smtp_bind) {
+          smtpAddr = smtp_bind;
+          smtpAuthToken = "mock-smtp-session-token-0123456789abcdef";
+        }
+        if (imap_bind) {
+          imapAddr = imap_bind;
+          imapAuthToken = "mock-imap-session-token-0123456789abcdef";
+        }
         if (epoch_ms) epochMs = epoch_ms;
         return { kind: "overview", data: buildOverview() };
       }
 
       case "lock_vault":
         unlocked = false;
-        activePartition = null;
+        activeVolume = null;
         return { kind: "overview", data: buildOverview() };
 
       case "configure_network": {
@@ -158,8 +183,14 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
           }
         }
         if (public_url) publicUrl = public_url;
-        if (smtp_bind) smtpAddr = smtp_bind;
-        if (imap_bind) imapAddr = imap_bind;
+        if (smtp_bind) {
+          smtpAddr = smtp_bind;
+          smtpAuthToken = "mock-smtp-session-token-0123456789abcdef";
+        }
+        if (imap_bind) {
+          imapAddr = imap_bind;
+          imapAuthToken = "mock-imap-session-token-0123456789abcdef";
+        }
         if (epoch_ms) epochMs = epoch_ms;
         return { kind: "overview", data: buildOverview() };
       }
@@ -217,7 +248,7 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
         const part = currentPartition();
         const idx = part.messages.findIndex((m) => m.meta.id_hex === request.params.id_hex);
         if (idx < 0) {
-          return { kind: "error", data: { message: "Message not found in partition." } };
+          return { kind: "error", data: { message: "Message not found in vault." } };
         }
         const entry = part.messages[idx];
         if (entry.meta.burn_after_read && !request.params.confirm_burn) {
@@ -277,7 +308,8 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
           filename: att.filename,
           content_type: att.content_type,
           size_bytes: Math.ceil((att.data_base64.length * 3) / 4),
-          data_base64: att.data_base64
+          data_base64: att.data_base64,
+          sanitized: att.content_type === "image/jpeg" || att.content_type === "image/png"
         }));
         const entry: StoredMessage = {
           meta: {
@@ -308,17 +340,20 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
       }
 
       case "scrub_attachment_preview": {
+        const ct = request.params.content_type.toLowerCase();
+        const isScrubbable = ct === "image/jpeg" || ct === "image/png" || ct === "text/plain";
         const rawBytes = Math.max(12, Math.floor((request.params.data_base64.length * 3) / 4));
-        const cleanedBytes = Math.max(8, rawBytes - 24);
+        const cleanedBytes = isScrubbable ? Math.max(8, rawBytes - 24) : rawBytes;
         return {
           kind: "scrubbed_attachment",
           data: {
             filename: request.params.filename,
             content_type: request.params.content_type,
             data_base64: request.params.data_base64,
-            original_bytes: rawBytes + 24,
+            original_bytes: isScrubbable ? rawBytes + 24 : rawBytes,
             cleaned_bytes: cleanedBytes,
-            metadata_stripped: true
+            metadata_stripped: isScrubbable,
+            sanitized: isScrubbable
           }
         };
       }
@@ -333,7 +368,8 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
           filename: att.filename,
           content_type: att.content_type,
           size_bytes: Math.ceil((att.data_base64.length * 3) / 4),
-          data_base64: att.data_base64
+          data_base64: att.data_base64,
+          sanitized: att.content_type === "image/jpeg" || att.content_type === "image/png"
         }));
         part.messages.unshift({
           meta: {
@@ -363,6 +399,44 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
       case "list_contacts":
         return { kind: "contacts", data: { contacts: [...currentPartition().contacts] } };
 
+      case "list_quarantined_intros":
+        return {
+          kind: "quarantined_intros",
+          data: { intros: [...currentPartition().quarantined] }
+        };
+
+      case "approve_quarantined_intro": {
+        const part = currentPartition();
+        const idx = part.quarantined.findIndex(
+          (i) => i.intro_id_hex === request.params.intro_id_hex
+        );
+        if (idx < 0) {
+          return { kind: "error", data: { message: "Quarantined intro not found." } };
+        }
+        const [entry] = part.quarantined.splice(idx, 1);
+        const petname = request.params.override_petname || entry.sender_alias;
+        part.contacts.push({
+          petname,
+          status: "ACTIVE",
+          quorum_hints: [],
+          created_epoch: entry.received_epoch,
+          last_sync_epoch: entry.received_epoch,
+          fingerprint: entry.fingerprint
+        });
+        return {
+          kind: "approved_contact",
+          data: { petname, fingerprint: entry.fingerprint }
+        };
+      }
+
+      case "reject_quarantined_intro": {
+        const part = currentPartition();
+        part.quarantined = part.quarantined.filter(
+          (i) => i.intro_id_hex !== request.params.intro_id_hex
+        );
+        return { kind: "unit", data: { ok: true } };
+      }
+
       case "create_invite": {
         const petname = request.params.petname;
         currentPartition().contacts.push({
@@ -375,7 +449,7 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
         });
         return {
           kind: "invite_created",
-          data: { petname, uri: `nmep1:invite-${petname}-pqbundle` }
+          data: { petname, uri: `nmep1:invite-${petname}-pqbundle`, auth_token_hex: null }
         };
       }
 
@@ -449,7 +523,7 @@ export function makeSeededMessage(
       folder,
       subject: overrides.subject ?? `Subject ${idHex}`,
       snippet: overrides.snippet ?? bodyText.slice(0, 60),
-      epoch_utc: overrides.epoch_utc ?? 1040,
+      epoch_utc: overrides.epoch_utc ?? 59_000_040,
       burn_after_read: overrides.burn_after_read ?? false,
       read: overrides.read ?? false,
       starred: overrides.starred ?? false,

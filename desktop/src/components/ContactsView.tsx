@@ -1,11 +1,12 @@
-import { useState } from "react";
-import { rpc, type ContactDto, type OverviewDto } from "../types/rpc";
+import { useEffect, useRef, useState } from "react";
+import { rpc, type ContactDto, type OverviewDto, type QuarantinedIntroDto } from "../types/rpc";
 import { formatEpoch, initialsForName } from "../lib/format";
 import { CopyIcon, EditPenIcon, RefreshIcon, UsersIcon } from "./Icons";
 
 interface ContactsViewProps {
   overview: OverviewDto;
   contacts: ContactDto[];
+  quarantinedIntros: QuarantinedIntroDto[];
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
@@ -13,9 +14,12 @@ interface ContactsViewProps {
   onNotify: (kind: "info" | "success" | "error", message: string) => void;
 }
 
+const CLIPBOARD_CLEAR_MS = 45_000;
+
 export function ContactsView({
   overview,
   contacts,
+  quarantinedIntros,
   loading,
   error,
   onRefresh,
@@ -33,13 +37,56 @@ export function ContactsView({
   const [acceptUri, setAcceptUri] = useState("");
   const [accepting, setAccepting] = useState(false);
   const [acceptError, setAcceptError] = useState<string | null>(null);
+  const [introActionId, setIntroActionId] = useState<string | null>(null);
+  const clipboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clipboardTimerRef.current !== null) {
+        clearTimeout(clipboardTimerRef.current);
+      }
+    };
+  }, []);
 
   async function copyText(label: string, value: string) {
     try {
       await navigator.clipboard.writeText(value);
-      onNotify("success", `Copied ${label}.`);
+      if (clipboardTimerRef.current !== null) {
+        clearTimeout(clipboardTimerRef.current);
+      }
+      clipboardTimerRef.current = setTimeout(() => {
+        void navigator.clipboard.writeText("").catch(() => {});
+        clipboardTimerRef.current = null;
+      }, CLIPBOARD_CLEAR_MS);
+      onNotify("success", `Copied ${label} (clipboard clears automatically in 45s).`);
     } catch {
       onNotify("info", `Select and copy ${label} directly from the field.`);
+    }
+  }
+
+  async function handleApproveIntro(introIdHex: string) {
+    setIntroActionId(introIdHex);
+    try {
+      const approved = await rpc.approveQuarantinedIntro(introIdHex);
+      onNotify("success", `Approved contact ${approved.petname}.`);
+      onRefresh();
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : "Could not approve introduction.");
+    } finally {
+      setIntroActionId(null);
+    }
+  }
+
+  async function handleRejectIntro(introIdHex: string) {
+    setIntroActionId(introIdHex);
+    try {
+      await rpc.rejectQuarantinedIntro(introIdHex);
+      onNotify("info", "Rejected quarantined introduction.");
+      onRefresh();
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : "Could not reject introduction.");
+    } finally {
+      setIntroActionId(null);
     }
   }
 
@@ -194,8 +241,7 @@ export function ContactsView({
               Create One-Time nmep1: Invite
             </h2>
             <p className="card-description">
-              Generates a single-use post-quantum invite URI for a named peer in this vault
-              partition.
+              Generates a single-use post-quantum invite URI for a named peer in this vault.
             </p>
 
             {inviteError && (
@@ -305,10 +351,66 @@ export function ContactsView({
           </section>
         </div>
 
+        {quarantinedIntros.length > 0 && (
+          <section className="surface-card" aria-labelledby="quarantine-heading">
+            <div className="card-header-row">
+              <h2 id="quarantine-heading" className="card-heading">
+                Quarantined Clearnet Introductions ({quarantinedIntros.length})
+              </h2>
+            </div>
+            <p className="card-description">
+              Unsolicited clearnet handle introductions remain isolated until you verify the
+              sender fingerprint and explicitly approve or reject them.
+            </p>
+            <ul className="contact-cards-list">
+              {quarantinedIntros.map((intro) => (
+                <li key={intro.intro_id_hex} className="contact-card">
+                  <div className="contact-card-main">
+                    <span className="row-avatar" aria-hidden="true">
+                      {initialsForName(intro.sender_alias)}
+                    </span>
+                    <div className="contact-details">
+                      <div className="contact-title-row">
+                        <strong className="contact-name">{intro.sender_alias}</strong>
+                        <span className="contact-status-tag">QUARANTINED</span>
+                      </div>
+                      <div className="contact-meta-line">
+                        <span>Fingerprint: </span>
+                        <code className="mono-code">{intro.fingerprint}</code>
+                      </div>
+                      <div className="contact-meta-line">
+                        <span>Received {formatEpoch(intro.received_epoch)}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="attachment-card-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      disabled={introActionId === intro.intro_id_hex}
+                      onClick={() => void handleApproveIntro(intro.intro_id_hex)}
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-compact"
+                      disabled={introActionId === intro.intro_id_hex}
+                      onClick={() => void handleRejectIntro(intro.intro_id_hex)}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
         <section className="surface-card" aria-labelledby="contact-directory-heading">
           <div className="card-header-row">
             <h2 id="contact-directory-heading" className="card-heading">
-              Partition Contact Directory ({contacts.length})
+              Contact Directory ({contacts.length})
             </h2>
           </div>
 
@@ -331,7 +433,7 @@ export function ContactsView({
           {!loading && !error && contacts.length === 0 && (
             <div className="pane-state">
               <UsersIcon size={24} />
-              <p className="state-title">No contacts in this partition</p>
+              <p className="state-title">No contacts yet</p>
               <p className="state-detail">
                 Create an nmep1: invite above to share out-of-band, or accept a peer&apos;s invite
                 or Clearnet beacon URL.
