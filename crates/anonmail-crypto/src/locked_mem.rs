@@ -64,19 +64,9 @@ impl LockedEpochSlab {
         if byte_len == 0 {
             return false;
         }
-        let ptr = slots.as_mut_ptr().cast::<libc::c_void>();
+        let ptr = slots.as_mut_ptr().cast::<u8>();
         // Safety: ptr points to byte_len contiguous initialized bytes owned by `slots`.
-        unsafe {
-            let rc = libc::mlock(ptr, byte_len);
-            if rc != 0 {
-                return false;
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let _ = libc::madvise(ptr, byte_len, libc::MADV_DONTDUMP);
-            }
-            true
-        }
+        unsafe { os_mem::lock(ptr, byte_len) }
     }
 }
 
@@ -87,11 +77,68 @@ impl Drop for LockedEpochSlab {
             slot.zeroize();
         }
         if self.mlocked && byte_len > 0 {
-            let ptr = self.slots.as_ptr().cast::<libc::c_void>();
-            // Safety: ptr matches the exact range previously locked with libc::mlock.
+            let ptr = self.slots.as_mut_ptr().cast::<u8>();
+            // Safety: ptr matches the exact range previously locked by `os_mem::lock`.
             unsafe {
-                let _ = libc::munlock(ptr, byte_len);
+                os_mem::unlock(ptr, byte_len);
             }
         }
     }
+}
+
+#[cfg(unix)]
+mod os_mem {
+    use core::ffi::c_void;
+
+    pub unsafe fn lock(ptr: *mut u8, len: usize) -> bool {
+        let p = ptr.cast::<c_void>();
+        // Safety: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe {
+            let locked = libc::mlock(p, len) == 0;
+            #[cfg(target_os = "linux")]
+            if locked {
+                let _ = libc::madvise(p, len, libc::MADV_DONTDUMP);
+            }
+            locked
+        }
+    }
+
+    pub unsafe fn unlock(ptr: *mut u8, len: usize) {
+        // Safety: caller guarantees `ptr` and `len` match a prior `lock` call.
+        unsafe {
+            let _ = libc::munlock(ptr.cast::<c_void>(), len);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod os_mem {
+    use core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualLock(addr: *mut c_void, size: usize) -> i32;
+        fn VirtualUnlock(addr: *mut c_void, size: usize) -> i32;
+    }
+
+    pub unsafe fn lock(ptr: *mut u8, len: usize) -> bool {
+        // Safety: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe { VirtualLock(ptr.cast::<c_void>(), len) != 0 }
+    }
+
+    pub unsafe fn unlock(ptr: *mut u8, len: usize) {
+        // Safety: caller guarantees `ptr` and `len` match a prior `lock` call.
+        unsafe {
+            let _ = VirtualUnlock(ptr.cast::<c_void>(), len);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod os_mem {
+    pub unsafe fn lock(_ptr: *mut u8, _len: usize) -> bool {
+        false
+    }
+
+    pub unsafe fn unlock(_ptr: *mut u8, _len: usize) {}
 }

@@ -1,0 +1,29 @@
+[package]
+name = "anonmail-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anonmail-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anonmail-crypto = { path = "../anonmail-crypto" }
+anonmail-vault = { path = "../anonmail-vault" }
+anonmail-airlock = { path = "../anonmail-airlock" }
+anonmail-daemon = { path = "../anonmail-daemon" }
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+base64.workspace = true
+blake3.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+postcard.workspace = true
+thiserror.workspace = true

@@ -7,6 +7,7 @@ use chacha20poly1305::{
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
@@ -90,6 +91,47 @@ pub enum MessageDirection {
     Outbound,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MailFolder {
+    #[default]
+    #[serde(alias = "Inbox")]
+    Inbox,
+    #[serde(alias = "Sent")]
+    Sent,
+    #[serde(alias = "Drafts")]
+    Drafts,
+    #[serde(alias = "Archive")]
+    Archive,
+    #[serde(alias = "Trash")]
+    Trash,
+}
+
+impl MailFolder {
+    /// Returns the lowercase wire name for this folder.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Sent => "sent",
+            Self::Drafts => "drafts",
+            Self::Archive => "archive",
+            Self::Trash => "trash",
+        }
+    }
+
+    /// Parses a folder name case-insensitively.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inbox" => Some(Self::Inbox),
+            "sent" => Some(Self::Sent),
+            "drafts" => Some(Self::Drafts),
+            "archive" => Some(Self::Archive),
+            "trash" => Some(Self::Trash),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultAttachment {
     pub filename: String,
@@ -115,6 +157,18 @@ pub struct VaultMessageMeta {
     pub read: bool,
     pub ttl_expiry_epoch: Option<u64>,
     pub data_blocks: Vec<usize>,
+    #[serde(default)]
+    pub folder: MailFolder,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub to_target: String,
+    #[serde(default)]
+    pub has_attachments: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +179,67 @@ pub struct NewVaultMessage {
     pub epoch_utc: u64,
     pub burn_after_read: bool,
     pub ttl_expiry_epoch: Option<u64>,
+    pub body: VaultMessageBody,
+}
+
+/// Criteria for filtering decrypted message metadata in the active partition.
+#[derive(Clone, Debug, Default)]
+pub struct MessageFilter {
+    pub folder: Option<MailFolder>,
+    pub label: Option<String>,
+    pub starred_only: bool,
+    pub unread_only: bool,
+    pub burn_only: bool,
+    pub has_attachment: bool,
+    pub query: Option<String>,
+}
+
+/// Per-folder message counts across the active partition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderCounts {
+    pub inbox: usize,
+    pub sent: usize,
+    pub drafts: usize,
+    pub archive: usize,
+    pub trash: usize,
+    pub inbox_unread: usize,
+}
+
+/// Result of a filtered message index query.
+#[derive(Clone, Debug, Default)]
+pub struct FilteredMessagesResult {
+    pub messages: Vec<VaultMessageMeta>,
+    pub folder_counts: FolderCounts,
+    pub labels: Vec<String>,
+}
+
+/// Bulk metadata update fields applied to a set of message IDs.
+#[derive(Clone, Debug, Default)]
+pub struct MessageUpdate {
+    pub folder: Option<MailFolder>,
+    pub starred: Option<bool>,
+    pub read: Option<bool>,
+    pub labels: Option<Vec<String>>,
+}
+
+/// Parameters for creating or replacing an encrypted draft message.
+#[derive(Clone, Debug)]
+pub struct DraftMessageInput {
+    pub draft_id: Option<[u8; 16]>,
+    pub to_target: String,
+    pub epoch_utc: u64,
+    pub burn_after_read: bool,
+    pub body: VaultMessageBody,
+}
+
+/// Parameters for recording a sent copy in the active partition's Sent folder.
+#[derive(Clone, Debug)]
+pub struct SentMessageInput {
+    pub id: [u8; 16],
+    pub petname: String,
+    pub to_target: String,
+    pub epoch_utc: u64,
+    pub burn_after_read: bool,
     pub body: VaultMessageBody,
 }
 
@@ -143,6 +258,58 @@ struct PartitionIndex {
     messages: Vec<VaultMessageMeta>,
     #[serde(default)]
     beacon: Option<HandleBeaconRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct LegacyVaultMessageMeta {
+    id: [u8; 16],
+    petname: String,
+    direction: MessageDirection,
+    subject_preview: String,
+    epoch_utc: u64,
+    burn_after_read: bool,
+    read: bool,
+    ttl_expiry_epoch: Option<u64>,
+    data_blocks: Vec<usize>,
+}
+
+impl From<LegacyVaultMessageMeta> for VaultMessageMeta {
+    fn from(old: LegacyVaultMessageMeta) -> Self {
+        let folder = match old.direction {
+            MessageDirection::Inbound => MailFolder::Inbox,
+            MessageDirection::Outbound => MailFolder::Sent,
+        };
+        Self {
+            id: old.id,
+            petname: old.petname,
+            direction: old.direction,
+            subject_preview: old.subject_preview,
+            epoch_utc: old.epoch_utc,
+            burn_after_read: old.burn_after_read,
+            read: old.read,
+            ttl_expiry_epoch: old.ttl_expiry_epoch,
+            data_blocks: old.data_blocks,
+            folder,
+            starred: false,
+            labels: Vec::new(),
+            snippet: String::new(),
+            to_target: String::new(),
+            has_attachments: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct LegacyPartitionIndexV2 {
+    contacts: Vec<VaultContact>,
+    messages: Vec<LegacyVaultMessageMeta>,
+    beacon: Option<HandleBeaconRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct LegacyPartitionIndexV1 {
+    contacts: Vec<VaultContact>,
+    messages: Vec<LegacyVaultMessageMeta>,
 }
 
 pub struct DeniableVault {
@@ -273,6 +440,68 @@ fn write_partition_index(
     Ok(())
 }
 
+fn decode_legacy_partition_index(bytes: &[u8]) -> Option<PartitionIndex> {
+    if let Ok(v2) = postcard::from_bytes::<LegacyPartitionIndexV2>(bytes) {
+        return Some(PartitionIndex {
+            contacts: v2.contacts,
+            messages: v2.messages.into_iter().map(Into::into).collect(),
+            beacon: v2.beacon,
+        });
+    }
+    if let Ok(v1) = postcard::from_bytes::<LegacyPartitionIndexV1>(bytes) {
+        return Some(PartitionIndex {
+            contacts: v1.contacts,
+            messages: v1.messages.into_iter().map(Into::into).collect(),
+            beacon: None,
+        });
+    }
+    None
+}
+
+fn make_snippet(body_text: &str) -> String {
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    for word in body_text.split_whitespace() {
+        let needed = word.chars().count() + if out.is_empty() { 0 } else { 1 };
+        if char_count + needed > 140 {
+            if out.is_empty() {
+                for ch in word.chars().take(137) {
+                    out.push(ch);
+                }
+            }
+            truncated = true;
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        char_count += needed;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+fn clean_labels(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn read_partition_index(
     file: &mut File,
     key: &[u8; 32],
@@ -308,8 +537,11 @@ fn read_partition_index(
         flat.extend_from_slice(&plain);
     }
 
-    let index: PartitionIndex =
-        postcard::from_bytes(&flat[4..4 + total_len]).map_err(|_| VaultError::WrongPassphrase)?;
+    let payload = &flat[4..4 + total_len];
+    let index: PartitionIndex = match postcard::from_bytes(payload) {
+        Ok(idx) => idx,
+        Err(_) => decode_legacy_partition_index(payload).ok_or(VaultError::WrongPassphrase)?,
+    };
     flat.zeroize();
     Ok(index)
 }
@@ -494,6 +726,112 @@ impl DeniableVault {
         &self.index.messages
     }
 
+    pub fn get_message_meta(&self, msg_id: &[u8; 16]) -> Option<&VaultMessageMeta> {
+        self.index.messages.iter().find(|m| &m.id == msg_id)
+    }
+
+    /// Computes per-folder message counts and Inbox unread total for the active partition.
+    pub fn folder_counts(&self) -> FolderCounts {
+        let mut counts = FolderCounts::default();
+        for msg in &self.index.messages {
+            match msg.folder {
+                MailFolder::Inbox => {
+                    counts.inbox += 1;
+                    if !msg.read {
+                        counts.inbox_unread += 1;
+                    }
+                }
+                MailFolder::Sent => counts.sent += 1,
+                MailFolder::Drafts => counts.drafts += 1,
+                MailFolder::Archive => counts.archive += 1,
+                MailFolder::Trash => counts.trash += 1,
+            }
+        }
+        counts
+    }
+
+    /// Collects sorted distinct labels currently assigned in the active partition.
+    pub fn distinct_labels(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for msg in &self.index.messages {
+            for lbl in &msg.labels {
+                let trimmed = lbl.trim();
+                if !trimmed.is_empty() {
+                    set.insert(trimmed.to_string());
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns filtered message metadata ordered newest-first alongside folder counts and labels.
+    pub fn list_messages_filtered(&self, filter: &MessageFilter) -> FilteredMessagesResult {
+        let query_lower = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
+        let label_lower = filter
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut indexed: Vec<(usize, &VaultMessageMeta)> = self
+            .index
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                if let Some(folder) = filter.folder {
+                    if m.folder != folder {
+                        return false;
+                    }
+                }
+                if filter.starred_only && !m.starred {
+                    return false;
+                }
+                if filter.unread_only && m.read {
+                    return false;
+                }
+                if filter.burn_only && !m.burn_after_read {
+                    return false;
+                }
+                if filter.has_attachment && !m.has_attachments {
+                    return false;
+                }
+                if let Some(ref lbl) = label_lower {
+                    if !m.labels.iter().any(|l| l.to_ascii_lowercase() == *lbl) {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = query_lower {
+                    let matched = m.petname.to_ascii_lowercase().contains(q)
+                        || m.subject_preview.to_ascii_lowercase().contains(q)
+                        || m.snippet.to_ascii_lowercase().contains(q)
+                        || m.to_target.to_ascii_lowercase().contains(q)
+                        || m.labels.iter().any(|l| l.to_ascii_lowercase().contains(q));
+                    if !matched {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+            b.epoch_utc.cmp(&a.epoch_utc).then_with(|| idx_b.cmp(idx_a))
+        });
+
+        FilteredMessagesResult {
+            messages: indexed.into_iter().map(|(_, m)| m.clone()).collect(),
+            folder_counts: self.folder_counts(),
+            labels: self.distinct_labels(),
+        }
+    }
+
     pub fn raw_block_offset(&self, local_block: usize) -> u64 {
         file_offset(self.partition, self.blocks_per_partition, local_block)
     }
@@ -522,8 +860,11 @@ impl DeniableVault {
         Err(VaultError::VaultFull)
     }
 
-    pub fn store_message(&mut self, msg: NewVaultMessage) -> Result<[u8; 16], VaultError> {
-        let body_bytes = postcard::to_stdvec(&msg.body).map_err(|_| VaultError::Serialization)?;
+    fn write_encrypted_body_blocks(
+        &mut self,
+        body: &VaultMessageBody,
+    ) -> Result<Vec<usize>, VaultError> {
+        let body_bytes = postcard::to_stdvec(body).map_err(|_| VaultError::Serialization)?;
         let total_plain_len = 4 + body_bytes.len();
         let needed_blocks = total_plain_len.div_ceil(VAULT_BLOCK_CAPACITY).max(1);
         let allocated = self.allocate_blocks(needed_blocks)?;
@@ -544,8 +885,33 @@ impl DeniableVault {
             self.file.write_all(&enc)?;
         }
         padded.zeroize();
+        Ok(allocated)
+    }
 
+    fn shred_blocks(&mut self, blocks: &[usize]) -> Result<(), VaultError> {
+        let mut shred = [0u8; VAULT_BLOCK_SIZE];
+        for &blk in blocks {
+            OsRng.fill_bytes(&mut shred);
+            let off = file_offset(self.partition, self.blocks_per_partition, blk);
+            self.file.seek(SeekFrom::Start(off))?;
+            self.file.write_all(&shred)?;
+        }
+        shred.zeroize();
+        Ok(())
+    }
+
+    pub fn store_message(&mut self, msg: NewVaultMessage) -> Result<[u8; 16], VaultError> {
+        let allocated = self.write_encrypted_body_blocks(&msg.body)?;
         let subject_preview: String = msg.body.subject.chars().take(72).collect();
+        let folder = match msg.direction {
+            MessageDirection::Inbound => MailFolder::Inbox,
+            MessageDirection::Outbound => MailFolder::Sent,
+        };
+        let to_target = if msg.direction == MessageDirection::Outbound {
+            msg.petname.clone()
+        } else {
+            String::new()
+        };
         let meta = VaultMessageMeta {
             id: msg.id,
             petname: msg.petname,
@@ -556,10 +922,153 @@ impl DeniableVault {
             read: false,
             ttl_expiry_epoch: msg.ttl_expiry_epoch,
             data_blocks: allocated,
+            folder,
+            starred: false,
+            labels: Vec::new(),
+            snippet: make_snippet(&msg.body.body_text),
+            to_target,
+            has_attachments: !msg.body.attachments.is_empty(),
         };
         self.index.messages.push(meta);
         self.commit_index()?;
         Ok(msg.id)
+    }
+
+    /// Records a sent outbound message copy directly in the Sent folder.
+    pub fn record_sent_message(&mut self, input: SentMessageInput) -> Result<[u8; 16], VaultError> {
+        let allocated = self.write_encrypted_body_blocks(&input.body)?;
+        let subject_preview: String = input.body.subject.chars().take(72).collect();
+        let meta = VaultMessageMeta {
+            id: input.id,
+            petname: input.petname,
+            direction: MessageDirection::Outbound,
+            subject_preview,
+            epoch_utc: input.epoch_utc,
+            burn_after_read: input.burn_after_read,
+            read: true,
+            ttl_expiry_epoch: None,
+            data_blocks: allocated,
+            folder: MailFolder::Sent,
+            starred: false,
+            labels: Vec::new(),
+            snippet: make_snippet(&input.body.body_text),
+            to_target: input.to_target,
+            has_attachments: !input.body.attachments.is_empty(),
+        };
+        self.index.messages.push(meta);
+        self.commit_index()?;
+        Ok(input.id)
+    }
+
+    /// Creates a new draft or replaces an existing draft, shredding superseded disk blocks.
+    pub fn save_or_update_draft(
+        &mut self,
+        input: DraftMessageInput,
+    ) -> Result<[u8; 16], VaultError> {
+        let new_blocks = self.write_encrypted_body_blocks(&input.body)?;
+        let subject_preview: String = input.body.subject.chars().take(72).collect();
+        let snippet = make_snippet(&input.body.body_text);
+        let has_attachments = !input.body.attachments.is_empty();
+        let petname = input.to_target.trim().to_string();
+
+        if let Some(existing_id) = input.draft_id {
+            if let Some(pos) = self.index.messages.iter().position(|m| m.id == existing_id) {
+                if self.index.messages[pos].folder != MailFolder::Drafts {
+                    let _ = self.shred_blocks(&new_blocks);
+                    return Err(VaultError::MessageNotFound);
+                }
+                let old_blocks =
+                    std::mem::replace(&mut self.index.messages[pos].data_blocks, new_blocks);
+                self.index.messages[pos].petname = petname;
+                self.index.messages[pos].to_target = input.to_target;
+                self.index.messages[pos].subject_preview = subject_preview;
+                self.index.messages[pos].snippet = snippet;
+                self.index.messages[pos].epoch_utc = input.epoch_utc;
+                self.index.messages[pos].burn_after_read = input.burn_after_read;
+                self.index.messages[pos].read = true;
+                self.index.messages[pos].has_attachments = has_attachments;
+                self.shred_blocks(&old_blocks)?;
+                self.commit_index()?;
+                return Ok(existing_id);
+            }
+        }
+
+        let id = match input.draft_id {
+            Some(id) => id,
+            None => {
+                let mut generated = [0u8; 16];
+                OsRng.fill_bytes(&mut generated);
+                generated
+            }
+        };
+        let meta = VaultMessageMeta {
+            id,
+            petname,
+            direction: MessageDirection::Outbound,
+            subject_preview,
+            epoch_utc: input.epoch_utc,
+            burn_after_read: input.burn_after_read,
+            read: true,
+            ttl_expiry_epoch: None,
+            data_blocks: new_blocks,
+            folder: MailFolder::Drafts,
+            starred: false,
+            labels: Vec::new(),
+            snippet,
+            to_target: input.to_target,
+            has_attachments,
+        };
+        self.index.messages.push(meta);
+        self.commit_index()?;
+        Ok(id)
+    }
+
+    /// Deletes a draft by ID and shreds its encrypted blocks with OS CSPRNG bytes.
+    pub fn delete_draft(&mut self, draft_id: &[u8; 16]) -> Result<(), VaultError> {
+        let is_draft = self
+            .index
+            .messages
+            .iter()
+            .any(|m| &m.id == draft_id && m.folder == MailFolder::Drafts);
+        if !is_draft {
+            return Err(VaultError::MessageNotFound);
+        }
+        self.burn_message(draft_id)
+    }
+
+    /// Applies bulk folder, star, read, or label updates to matching message IDs.
+    pub fn update_messages(
+        &mut self,
+        ids: &[[u8; 16]],
+        update: &MessageUpdate,
+    ) -> Result<usize, VaultError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let cleaned_labels = update.labels.as_ref().map(|l| clean_labels(l));
+        let mut updated = 0usize;
+        for msg in &mut self.index.messages {
+            if !ids.contains(&msg.id) {
+                continue;
+            }
+            if let Some(folder) = update.folder {
+                msg.folder = folder;
+            }
+            if let Some(starred) = update.starred {
+                msg.starred = starred;
+            }
+            if let Some(read) = update.read {
+                msg.read = read;
+            }
+            if let Some(ref lbls) = cleaned_labels {
+                msg.labels = lbls.clone();
+            }
+            updated += 1;
+        }
+        if updated > 0 {
+            self.commit_index()?;
+        }
+        Ok(updated)
     }
 
     pub fn read_message(
@@ -616,14 +1125,7 @@ impl DeniableVault {
         let removed = self.index.messages.remove(pos);
 
         // Overwrite freed ciphertext blocks with fresh OS CSPRNG bytes to destroy all remnants.
-        let mut shred = [0u8; VAULT_BLOCK_SIZE];
-        for blk in removed.data_blocks {
-            OsRng.fill_bytes(&mut shred);
-            let off = file_offset(self.partition, self.blocks_per_partition, blk);
-            self.file.seek(SeekFrom::Start(off))?;
-            self.file.write_all(&shred)?;
-        }
-        shred.zeroize();
+        self.shred_blocks(&removed.data_blocks)?;
         self.commit_index()?;
         Ok(())
     }

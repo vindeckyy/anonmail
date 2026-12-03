@@ -6,6 +6,7 @@ members = [
     "crates/anonmail-airlock",
     "crates/anonmail-daemon",
     "crates/anonmail-cli",
+    "crates/anonmail-desktop",
 ]
 
 [workspace.package]

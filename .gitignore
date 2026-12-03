@@ -6,3 +6,7 @@
 .env
 .env.*
 *.swp
+desktop/node_modules/
+desktop/dist/
+crates/anonmail-desktop/target/
+crates/anonmail-desktop/gen/
