@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="assets/logo.svg" alt="AnonMail envelope mark on a dark rounded tile" width="96" height="96">
+</p>
+
+<p align="center">
   <img src="assets/header.svg" alt="AnonMail NMEP/1 architecture diagram showing localhost airlock, VDPF blind writes into mlock RAM quorums, 2-server XOR-PIR reads, and dual-passphrase deniable vault" width="1200" height="320">
 </p>
 

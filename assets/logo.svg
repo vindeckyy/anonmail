@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="am-logo-title am-logo-desc">
+  <title id="am-logo-title">AnonMail</title>
+  <desc id="am-logo-desc">Rounded dark tile with a gold envelope outline and open flap over crossed slate diagonal lines, the AnonMail mark.</desc>
+  <defs>
+    <radialGradient id="am-tile" cx="50%" cy="38%" r="72%">
+      <stop offset="0" stop-color="#1B222A"/>
+      <stop offset="1" stop-color="#0F1215"/>
+    </radialGradient>
+  </defs>
+  <rect x="18" y="18" width="476" height="476" rx="112" fill="url(#am-tile)" stroke="#2A333E" stroke-width="6"/>
+  <g fill="none" stroke-linecap="round">
+    <line x1="206" y1="302" x2="160" y2="344" stroke="#2A333E" stroke-width="16"/>
+    <line x1="306" y1="302" x2="352" y2="344" stroke="#2A333E" stroke-width="16"/>
+    <rect x="150" y="190" width="212" height="154" rx="14" stroke="#D49B35" stroke-width="18"/>
+    <polyline points="150,204 256,290 362,204" stroke="#D49B35" stroke-width="18" stroke-linejoin="round"/>
+  </g>
+  <polygon points="256,272 272,288 256,304 240,288" fill="#F2C66D"/>
+</svg>
