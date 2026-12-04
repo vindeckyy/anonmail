@@ -40,9 +40,8 @@ pub const MAX_SEAL_CONNS: usize = 4;
 const MAX_CONCURRENT_VDPF_EVALS: usize = 8;
 
 // Slabs must be mlocked in production; tests and debug builds may run with a tight RLIMIT_MEMLOCK.
-static STRICT_SLAB_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
-    !cfg!(any(test, debug_assertions)),
-);
+static STRICT_SLAB_LOCK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(!cfg!(any(test, debug_assertions)));
 
 fn alloc_slab(num_slots: usize) -> Result<LockedEpochSlab, DaemonError> {
     if STRICT_SLAB_LOCK.load(std::sync::atomic::Ordering::Relaxed) {
@@ -648,7 +647,7 @@ fn load_or_save_transport_key(path: &std::path::Path) -> Result<[u8; 32], Daemon
         std::io::Write::write_all(&mut file, &*key)?;
         file.sync_all()?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        return Ok(*key);
+        Ok(*key)
     }
     #[cfg(not(unix))]
     {

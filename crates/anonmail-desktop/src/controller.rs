@@ -3,12 +3,12 @@ use crate::rpc::{
     parse_quorum_pair_inputs, resolve_default_vault_path, AcceptInviteParams,
     ApproveQuarantinedIntroParams, AttachmentInputDto, BurnGateDto, BurnMessagesParams,
     ConfigureNetworkParams, ContactsPayloadDto, CreateInviteParams, DeniabilityProofDto,
-    RemoveContactParams, RenameContactParams,
     DesktopRpcRequest, DesktopRpcResponse, DraftSavedDto, ErrorDto, InitVaultParams,
     InviteCreatedDto, ListMessagesParams, MessageAttachmentDto, MessageDetailDto,
     MessagesPayloadDto, OverviewDto, QuarantinedIntrosPayloadDto, QueuedDto, ReadMessageParams,
-    RejectQuarantinedIntroParams, SaveDraftParams, ScrubAttachmentParams, ScrubbedAttachmentDto,
-    SendLoopbackDemoDropParams, SendMailParams, UnitDto, UnlockVaultParams, UpdateMessagesParams,
+    RejectQuarantinedIntroParams, RemoveContactParams, RenameContactParams, SaveDraftParams,
+    ScrubAttachmentParams, ScrubbedAttachmentDto, SendLoopbackDemoDropParams, SendMailParams,
+    UnitDto, UnlockVaultParams, UpdateMessagesParams,
 };
 use crate::runtime::{DesktopDaemonRuntime, NetworkRuntimeConfig};
 use anonmail_airlock::{

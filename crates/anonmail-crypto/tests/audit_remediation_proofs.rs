@@ -4,8 +4,8 @@ use anonmail_crypto::{
     pir::{eval_pir_batch, eval_pir_mask, pir_req_frame_bytes, PirQueryPair, FIXED_PIR_BATCH_SIZE},
     pq_ratchet::{
         contact_fingerprint_from_keys, derive_intro_slot_material, intro_replay_key,
-        BilateralRatchet, PendingContactInvite, RecvCandidateKind, INTRO_BUCKET_SIZE, INVITE_PREFIX,
-        MAX_SKIP_EPOCHS,
+        BilateralRatchet, PendingContactInvite, RecvCandidateKind, INTRO_BUCKET_SIZE,
+        INVITE_PREFIX, MAX_SKIP_EPOCHS,
     },
     purb::{
         compute_chunk_dv_mac, compute_message_merkle_root, constant_time_eq_32,
@@ -1165,7 +1165,6 @@ fn finding_09_poc_3c_dh_slot_and_payload_pcs_hijack_blocked_and_pq_ratchet_pcs()
         (pre_pq_bob_122.slot_primary, pre_pq_bob_122.slot_secondary)
     );
 }
-
 
 #[test]
 fn finding_11_verify_rat_06_ggm_arbitrary_idle_jump_and_ooo_dh_promotion() {

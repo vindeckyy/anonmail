@@ -20,7 +20,9 @@ fn pq_rekey_stages_until_peer_proves_receipt() {
         .peek_recv_for_epoch(121, 121, DEFAULT_NUM_SLOTS)
         .unwrap();
     assert!(
-        bob_candidates.iter().any(|c| c.purb_key == alice_old.purb_key),
+        bob_candidates
+            .iter()
+            .any(|c| c.purb_key == alice_old.purb_key),
         "unpromoted PQ state must not break the existing receive chain"
     );
 
@@ -43,7 +45,10 @@ fn pq_offer_expires_so_rekey_cannot_wedge() {
     let base = 100 + PQ_REKEY_EPOCH_INTERVAL;
     assert!(alice.needs_pq_rekey(base));
     let _offer = alice.initiate_pq_rekey().unwrap();
-    assert!(!alice.needs_pq_rekey(base), "offer pending blocks a second offer");
+    assert!(
+        !alice.needs_pq_rekey(base),
+        "offer pending blocks a second offer"
+    );
     assert!(
         alice.expire_stale_pq_offer(base + PQ_REKEY_EPOCH_INTERVAL),
         "unanswered offer expires after one interval"
@@ -65,6 +70,7 @@ fn dh_rotation_still_heals_slot_and_payload_keys() {
         .find(|c| c.purb_key == a.purb_key)
         .expect("pre-rotation message readable")
         .clone();
-    bob.mark_recv_material_consumed(&matched, Some(b_next)).unwrap();
+    bob.mark_recv_material_consumed(&matched, Some(b_next))
+        .unwrap();
     let _ = &mut a;
 }

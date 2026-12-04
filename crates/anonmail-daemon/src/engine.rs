@@ -9,8 +9,8 @@ use crate::{
         FIXED_PIR_BATCH_SIZE,
     },
     wire::{
-        client_pir_req_frame, validate_static_pubkey, Socks5Isolation,
-        WireTapObserver, CLIENT_WRITE_REQ_FRAME,
+        client_pir_req_frame, validate_static_pubkey, Socks5Isolation, WireTapObserver,
+        CLIENT_WRITE_REQ_FRAME,
     },
     DaemonError,
 };
@@ -528,12 +528,8 @@ impl SharedState {
     }
 
     fn pinned_quorum_hints(&self) -> Vec<String> {
-        self.quorum_pairs
-            .iter()
-            .map(canonical_pair_hint)
-            .collect()
+        self.quorum_pairs.iter().map(canonical_pair_hint).collect()
     }
-
 
     // A recipient's stored hints must match this node's pairs as a set: N-of-N XOR shares are
     // indexed by pair order, so sending to a different pair set can never be read back.
@@ -1284,6 +1280,7 @@ struct OutboundChunkSpec<'a> {
 }
 
 // Seals an arbitrary payload as a PURB for a contact and returns per-pair VDPF shares.
+#[allow(clippy::too_many_arguments)]
 fn prepare_sealed_send(
     shared: &Arc<SharedState>,
     write_epoch: u64,
@@ -1571,7 +1568,8 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
             } => {
                 // Control PURBs carry the rekey payload as a single-chunk message under the
                 // current epoch keys, flagged so the receiver routes them to the ratchet.
-                let (msg_id, merkle_root, slices) = plan_purb_chunks(&payload, FLAG_PQ_RATCHET_CONTROL)?;
+                let (msg_id, merkle_root, slices) =
+                    plan_purb_chunks(&payload, FLAG_PQ_RATCHET_CONTROL)?;
                 if let Some(slice) = slices.first() {
                     if let Some(prep) = prepare_sealed_send(
                         shared,
@@ -1594,13 +1592,11 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
                         });
                         is_real = true;
                     } else {
-                        lock_std(&shared.outbound_queue).push_front(
-                            OutboundWorkItem::PqControl {
-                                to_petname,
-                                payload,
-                                is_offer,
-                            },
-                        );
+                        lock_std(&shared.outbound_queue).push_front(OutboundWorkItem::PqControl {
+                            to_petname,
+                            payload,
+                            is_offer,
+                        });
                     }
                 }
             }
@@ -2174,6 +2170,15 @@ fn drain_pending_vault_stores(shared: &Arc<SharedState>, vault: &mut DeniableVau
     }
 }
 
+// (petname, matched material, advertised next DH pub, completed envelope, PQ control payload)
+type PendingConsume = (
+    String,
+    EpochSlotMaterial,
+    [u8; 32],
+    Option<(String, [u8; 16], bool, SanitizedEnvelope)>,
+    Option<Vec<u8>>,
+);
+
 fn process_recovered_epoch_slots(
     shared: &Arc<SharedState>,
     epoch: u64,
@@ -2185,13 +2190,7 @@ fn process_recovered_epoch_slots(
     let mut v = lock_std(&shared.vault);
     let mut vault_dirty = lock_std(&shared.counters).vault_dirty;
 
-    let mut pending_consumes: Vec<(
-        String,
-        EpochSlotMaterial,
-        [u8; 32],
-        Option<(String, [u8; 16], bool, SanitizedEnvelope)>,
-        Option<Vec<u8>>,
-    )> = Vec::new();
+    let mut pending_consumes: Vec<PendingConsume> = Vec::new();
     for contact in v.contacts_mut().iter_mut() {
         let petname = contact.petname.clone();
         match &mut contact.state {
@@ -2257,7 +2256,8 @@ fn process_recovered_epoch_slots(
                                             );
                                         let burn = (full.flags & FLAG_BURN_AFTER_READ) != 0
                                             || clean_env.burn_after_read;
-                                        completed = Some((clean_from, full.msg_id, burn, clean_env));
+                                        completed =
+                                            Some((clean_from, full.msg_id, burn, clean_env));
                                     }
                                 }
                                 // Defer the store and the consume until after the contact borrow
@@ -2287,7 +2287,6 @@ fn process_recovered_epoch_slots(
             }
         }
     }
-
 
     for (petname, cand, next_dh, completed, pq_control) in pending_consumes {
         if v.can_commit_index().is_err() {
