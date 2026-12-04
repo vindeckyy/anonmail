@@ -61,7 +61,7 @@
           </ul>
         </nav>
         <div class="sidebar-meta">
-          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.2.0</a>
+          <a href="https://github.com/vindeckyy/anonmail/releases/latest">Download Release v0.3.0</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/paper/nmep-paper.pdf">Read 26-Page Whitepaper PDF</a>
           <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md">Normative SPEC.md</a>
           <a href="https://github.com/vindeckyy/anonmail">GitHub Repository</a>
@@ -110,8 +110,8 @@
         <section id="audit-and-disclosure" class="doc-section">
           <h2>Audit Status and Vulnerability Reporting</h2>
           <div class="callout callout-warn">
-            <div class="callout-title">Reference Implementation Notice (v0.2.0)</div>
-            <p>AnonMail uses peer-reviewed cryptographic primitives (<code>BLAKE3</code>, <code>XChaCha20-Poly1305</code>, <code>X25519</code>, NIST FIPS 203 <code>ML-KEM-768</code>, and <code>Argon2id</code>) and ships with automated adversarial regression tests remediating internal security review findings, yet release <code>v0.2.0</code> has not undergone an independent external third-party audit. Review <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md"><code>SPEC.md</code></a> and <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md"><code>SECURITY.md</code></a> before relying on it in high-risk operational settings.</p>
+            <div class="callout-title">Reference Implementation Notice (v0.3.0)</div>
+            <p>AnonMail uses peer-reviewed cryptographic primitives (<code>BLAKE3</code>, <code>XChaCha20-Poly1305</code>, <code>X25519</code>, NIST FIPS 203 <code>ML-KEM-768</code>, and <code>Argon2id</code>) and ships with automated adversarial regression tests remediating internal security review findings, yet release <code>v0.3.0</code> has not undergone an independent external third-party audit. Review <a href="https://github.com/vindeckyy/anonmail/blob/main/SPEC.md"><code>SPEC.md</code></a> and <a href="https://github.com/vindeckyy/anonmail/blob/main/SECURITY.md"><code>SECURITY.md</code></a> before relying on it in high-risk operational settings.</p>
           </div>
           <p>Report security issues privately via <a href="https://github.com/vindeckyy/anonmail/security/advisories/new">GitHub Security Advisories</a> instead of opening public issues. Include affected crate names, reproduction steps, and suggested fixes where available.</p>
         </section>
@@ -156,7 +156,7 @@ ulimit -l
 
         <section id="troubleshoot-gatekeeper-smartscreen" class="doc-section">
           <h2>Troubleshooting: macOS Gatekeeper and Windows SmartScreen</h2>
-          <p>Release <code>v0.2.0</code> desktop packages are built automatically via GitHub Actions without paid commercial code-signing certificates. Always verify the SHA-256 hash against <code>SHA256SUMS.txt</code> from the GitHub Release before approving an OS warning:</p>
+          <p>Release <code>v0.3.0</code> desktop packages are built automatically via GitHub Actions without paid commercial code-signing certificates. Always verify the SHA-256 hash against <code>SHA256SUMS.txt</code> from the GitHub Release before approving an OS warning:</p>
           <ul>
             <li>On macOS, open Finder, right-click <code>AnonMail.app</code> inside <code>/Applications</code>, and choose <strong>Open</strong> (or open <strong>System Settings -&gt; Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>). If you verified the exact checksum and macOS still flags quarantine, run <code>xattr -dr com.apple.quarantine /Applications/AnonMail.app</code>.</li>
             <li>On Windows, verify the file hash via <code>Get-FileHash</code>, then click <strong>More info</strong> followed by <strong>Run anyway</strong> on the SmartScreen prompt. Ensure Microsoft Edge WebView2 Runtime is installed (included by default on Windows 10 and Windows 11).</li>
@@ -252,7 +252,7 @@ ulimit -l
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>AnonMail (NMEP/1) Documentation. Reference release v0.2.0. Dual-licensed under MIT OR Apache-2.0.</span>
+      <span>AnonMail (NMEP/1) Documentation. Reference release v0.3.0. Dual-licensed under MIT OR Apache-2.0.</span>
       <div class="footer-links">
         <a href="https://github.com/vindeckyy/anonmail">GitHub</a>
         <a href="https://github.com/vindeckyy/anonmail/releases/latest">Releases</a>

@@ -47,7 +47,7 @@ For plain-English analogies, an interactive 4-step NMEP/1 protocol simulator, an
 
 ## Desktop App Preview and Downloads
 
-Download prebuilt Linux, Windows, and macOS desktop installers along with standalone CLI + desktop binaries from [**GitHub Releases (v0.2.0)**](https://github.com/vindeckyy/anonmail/releases/latest).
+Download prebuilt Linux, Windows, and macOS desktop installers along with standalone CLI + desktop binaries from [**GitHub Releases (v0.3.0)**](https://github.com/vindeckyy/anonmail/releases/latest).
 
 <p align="center"><img src="assets/screenshots/02-inbox-compose-dark.png" alt="AnonMail desktop 3-pane workspace in Obsidian dark theme with Inbox, Message Reader, and Floating Compose showing EXIF-stripped evidence.jpg" width="1440" height="900"></p>
 
@@ -62,10 +62,10 @@ All installers, standalone archives, and `SHA256SUMS.txt` checksum manifests are
 
 | Platform | Desktop Installers | Standalone CLI and Desktop Archive | Verification |
 |---|---|---|---|
-| **Linux (`x86_64` & `aarch64`)** | `.deb`, `.rpm`, `.AppImage` | `anonmail-v0.2.0-x86_64-unknown-linux-gnu.tar.gz`, `anonmail-v0.2.0-aarch64-unknown-linux-gnu.tar.gz` | `SHA256SUMS.txt` |
-| **Windows (`x86_64`)** | `.msi`, `-setup.exe` | `anonmail-v0.2.0-x86_64-pc-windows-msvc.zip` | `SHA256SUMS.txt` |
-| **macOS Apple Silicon (`aarch64`)** | `.dmg`, `.app.tar.gz` | `anonmail-v0.2.0-aarch64-apple-darwin.tar.gz` | `SHA256SUMS.txt` |
-| **macOS Intel (`x86_64`)** | `.dmg`, `.app.tar.gz` | `anonmail-v0.2.0-x86_64-apple-darwin.tar.gz` | `SHA256SUMS.txt` |
+| **Linux (`x86_64` & `aarch64`)** | `.deb`, `.rpm`, `.AppImage` | `anonmail-v0.3.0-x86_64-unknown-linux-gnu.tar.gz`, `anonmail-v0.3.0-aarch64-unknown-linux-gnu.tar.gz` | `SHA256SUMS.txt` |
+| **Windows (`x86_64`)** | `.msi`, `-setup.exe` | `anonmail-v0.3.0-x86_64-pc-windows-msvc.zip` | `SHA256SUMS.txt` |
+| **macOS Apple Silicon (`aarch64`)** | `.dmg`, `.app.tar.gz` | `anonmail-v0.3.0-aarch64-apple-darwin.tar.gz` | `SHA256SUMS.txt` |
+| **macOS Intel (`x86_64`)** | `.dmg`, `.app.tar.gz` | `anonmail-v0.3.0-x86_64-apple-darwin.tar.gz` | `SHA256SUMS.txt` |
 
 ## Technical Whitepaper: Null-Mailbox Epoch Protocol (NMEP/1)
 
@@ -97,7 +97,7 @@ Every technical section of the whitepaper opens with a plain-language analogy be
 | **7. Coercion-Resistant Dual-Partition Storage and the Localhost Airlock** | How does local storage isolate partitions, and what physical limits remain? | `DeniableVault` (`128 MiB` Argon2id, equalized dual-open, permuted shared pool, A/B roots + full AAD), CoW/FTL/multi-snapshot caveats, and opt-in authenticated `127.0.0.1` airlock |
 | **8. Self-Hosted Clearnet Email URLs Without Central Mail Providers** | How can operators publish reachable web and daemon addresses safely? | Rotating `/.well-known/nmep/<handle>` beacons, quarantined unsolicited intros, zero-`'unsafe-inline'` constant-rate `/u/<handle>` drops, pinned `POST /nmep/v1/quorum` with replay cache, and TikZ Figure 3 trust boundaries |
 | **9. Reference Implementation and Reproducible Evaluation** | What latency, memory, and wire bandwidth does the remediated Rust + Tauri v2 codebase achieve? | 6-crate LoC summary, Table 2 measured microbenchmarks (including fresh `mlock` slab eval, equalized dual-open vault, Noise-NK/KK, and N-of-N XOR), Table 3 + TikZ Figure 4 bandwidth/RAM scaling, and complete KDF domain registry |
-| **10. Limitations, Open Research Problems, and Conclusion** | Which open research problems remain beyond Release `v0.2.0`? | Blind VOPRF/RSA rate-limiting tokens, mobile background wake, multi-device stateless sync, and Tamarin/ProVerif formalization |
+| **10. Limitations, Open Research Problems, and Conclusion** | Which open research problems remain beyond Release `v0.3.0`? | Blind VOPRF/RSA rate-limiting tokens, mobile background wake, multi-device stateless sync, and Tamarin/ProVerif formalization |
 
 ### Measured Reference Microbenchmarks
 

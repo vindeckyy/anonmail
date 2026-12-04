@@ -1,10 +1,12 @@
 [advisories]
 version = 2
 yanked = "warn"
+# See .cargo/audit.toml: x-only X25519 is unaffected by the AVX-512 advisory.
+ignore = ["RUSTSEC-2026-0620"]
 
 [licenses]
 version = 2
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "CC0-1.0", "Unlicense", "OpenSSL"]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "CC0-1.0", "Unlicense", "OpenSSL", "CDLA-Permissive-2.0", "Apache-2.0 WITH LLVM-exception"]
 
 [bans]
 multiple-versions = "warn"

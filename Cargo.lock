@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "anonmail-airlock"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "mail-parser",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "anonmail-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anonmail-airlock",
  "anonmail-crypto",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "anonmail-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "anonmail-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anonmail-airlock",
  "anonmail-crypto",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "anonmail-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anonmail-airlock",
  "anonmail-crypto",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "anonmail-vault"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anonmail-crypto",
  "anonmail-vault",

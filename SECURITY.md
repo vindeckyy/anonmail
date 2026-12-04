@@ -8,8 +8,9 @@ Report security vulnerabilities privately through [GitHub Security Advisories](h
 
 | Release Line | Security Support | Notes |
 |---|---|---|
-| `0.2.x` | Supported | Current reference release line with full `NMEP/1` cryptographic, vault, airlock, and desktop hardening |
-| `< 0.2.0` | Unsupported | Upgrade to `v0.2.0` or later |
+| `0.3.x` | Supported | Current reference release line with staged PQ rekey promotion, store-before-consume, strict quorum `mlock`, and contact lifecycle management |
+| `0.2.x` | Supported | Previous reference release line; upgrade to `v0.3.0` for the latest hardening |
+| `< 0.2.0` | Unsupported | Upgrade to `v0.3.0` or later |
 
 ## Cryptographic Primitives
 

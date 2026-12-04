@@ -52,7 +52,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v0.2.0"
+            TAG="v0.3.0"
           fi
           VERSION="${TAG#v}"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
@@ -196,7 +196,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v0.2.0"
+            TAG="v0.3.0"
           fi
           VERSION="${TAG#v}"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"

@@ -1,0 +1,6 @@
+[advisories]
+# RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend arithmetic bug.
+# The advisory states x-only multiplication (all we use, via x25519-dalek) is
+# unaffected, and the AVX-512 backend requires a nightly build with runtime
+# AVX-512 IFMA/VL selection, which our stable toolchain never enables.
+ignore = ["RUSTSEC-2026-0620"]
