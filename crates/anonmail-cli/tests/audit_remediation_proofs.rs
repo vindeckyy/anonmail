@@ -126,6 +126,7 @@ fn finding_26_tui_header_never_reveals_partition_identity() {
             smtp_addr: None,
             imap_addr: None,
             clearnet_url: None,
+            pending_vault_stores: 0,
         },
     };
     let mut app = TuiApp::new();
@@ -407,6 +408,7 @@ fn finding_29_cli_safe_defaults_production_kdf_and_collocated_warning() {
             smtp_addr: None,
             imap_addr: None,
             clearnet_url: None,
+            pending_vault_stores: 0,
         },
     };
     let mut app = TuiApp::new();
@@ -465,6 +467,7 @@ fn finding_55_tui_burn_confirm_modal_raii_guard_and_exact_epoch_utc() {
             smtp_addr: None,
             imap_addr: None,
             clearnet_url: None,
+            pending_vault_stores: 0,
         },
     };
     let mut app = TuiApp::new();

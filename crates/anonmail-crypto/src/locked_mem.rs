@@ -186,7 +186,7 @@ impl Drop for LockedEpochSlab {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 mod os_mem {
     use crate::CryptoError;
     use core::ffi::c_void;
@@ -262,7 +262,7 @@ mod os_mem {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 mod os_mem {
     use crate::CryptoError;
     use core::ffi::c_void;
@@ -350,7 +350,7 @@ mod os_mem {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(any(miri, not(any(unix, windows))))]
 mod os_mem {
     use crate::CryptoError;
     use std::alloc::{alloc_zeroed, dealloc, Layout};

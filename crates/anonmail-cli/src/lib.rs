@@ -144,6 +144,12 @@ pub enum Commands {
         retention: usize,
         #[arg(long)]
         http_bind: Option<SocketAddr>,
+        /// Allow slabs without mlock when RLIMIT_MEMLOCK is tight (default: fail closed)
+        #[arg(long)]
+        allow_swap: bool,
+        /// Persist the transport static key here (0600) so pinned #pk= endpoints survive restarts
+        #[arg(long)]
+        key_file: Option<PathBuf>,
     },
     /// Run the local constant-rate epoch daemon and optional loopback SMTP/IMAP airlock
     Daemon {
@@ -184,6 +190,19 @@ pub enum Commands {
         beacon_rotation_epochs: u64,
         #[arg(long, default_value = "127.0.0.1:0")]
         control_bind: SocketAddr,
+        #[arg(long)]
+        control_file: Option<PathBuf>,
+    },
+    /// Remove a contact and drop its queued outbound work
+    RemoveContact {
+        petname: String,
+        #[arg(long)]
+        control_file: Option<PathBuf>,
+    },
+    /// Rename a contact (the assembler scope follows the new name)
+    RenameContact {
+        from: String,
+        to: String,
         #[arg(long)]
         control_file: Option<PathBuf>,
     },
@@ -704,7 +723,10 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             domain_bits,
             retention,
             http_bind,
+            allow_swap,
+            key_file,
         } => {
+            anonmail_daemon::quorum_server::set_strict_slab_lock(!allow_swap);
             let seal_addr = seal_listen.unwrap_or_else(|| SocketAddr::new(listen.ip(), 0));
             let decoded_partner_pk = match partner_pubkey {
                 Some(ref s) if !s.trim().is_empty() => Some(
@@ -713,7 +735,7 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 ),
                 _ => None,
             };
-            let srv = QuorumPeerServer::bind_with_seal_addr(
+            let srv = QuorumPeerServer::bind_with_key_file(
                 listen,
                 seal_addr,
                 peer_bit,
@@ -722,6 +744,7 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 epoch_ms,
                 domain_bits,
                 retention,
+                key_file.as_deref(),
             )
             .await?;
             let addr = srv.local_addr();
@@ -772,6 +795,14 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 println!("Quorum Peer {peer_bit} active (volatile RAM only):");
                 println!("  Client Noise-NK : {pinned_client}");
                 println!("  Seal Noise-KK   : {pinned_seal}");
+            }
+            let snap = srv.subpoena_snapshot().await;
+            if snap.strict_slab_lock {
+                println!("  Slab locking    : strict (allocation fails closed without mlock)");
+            } else {
+                eprintln!(
+                    "  WARNING         : strict slab locking disabled; slabs may be swapped to disk"
+                );
             }
 
             let srv_shut = shut_rx.clone();
@@ -1019,6 +1050,41 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             });
             wait_for_ctrl_c(shut_tx).await;
             write_collocated_marker(&ctl_path, false);
+        }
+
+        Commands::RemoveContact {
+            petname,
+            control_file,
+        } => {
+            let ctl = resolve_control_file(control_file);
+            match send_control_request(&ctl, ControlRequest::RemoveContact { petname })
+                .await
+                .map_err(anyhow::Error::msg)?
+            {
+                ControlResponse::OkContactRemoved { petname } => {
+                    println!("Removed contact '{petname}' and its queued outbound work.")
+                }
+                ControlResponse::Err { message } => bail!("{message}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+
+        Commands::RenameContact {
+            from,
+            to,
+            control_file,
+        } => {
+            let ctl = resolve_control_file(control_file);
+            match send_control_request(&ctl, ControlRequest::RenameContact { from, to })
+                .await
+                .map_err(anyhow::Error::msg)?
+            {
+                ControlResponse::OkContactRenamed { from, to } => {
+                    println!("Renamed contact '{from}' to '{to}'.")
+                }
+                ControlResponse::Err { message } => bail!("{message}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
         }
 
         Commands::Invite {

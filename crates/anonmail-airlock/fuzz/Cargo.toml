@@ -1,0 +1,19 @@
+[package]
+name = "anonmail-airlock-fuzz"
+version = "0.0.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+anonmail-airlock = { path = ".." }
+
+[[bin]]
+name = "html_sanitizer"
+path = "fuzz_targets/html_sanitizer.rs"
+test = false
+doc = false

@@ -185,6 +185,19 @@ pub struct SendMailParams {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RemoveContactParams {
+    pub petname: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenameContactParams {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CreateInviteParams {
     pub petname: String,
     pub authenticated: Option<bool>,
@@ -236,6 +249,8 @@ pub enum DesktopRpcRequest {
     ScrubAttachmentPreview(ScrubAttachmentParams),
     SendMail(SendMailParams),
     ListContacts(EmptyParams),
+    RemoveContact(RemoveContactParams),
+    RenameContact(RenameContactParams),
     CreateInvite(CreateInviteParams),
     AcceptInvite(AcceptInviteParams),
     ListQuarantinedIntros(EmptyParams),

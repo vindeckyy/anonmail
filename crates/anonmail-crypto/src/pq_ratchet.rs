@@ -160,6 +160,7 @@ pub struct EpochSlotMaterial {
     pub dv_mac_key: [u8; 32],
     pub used_staged_dh: bool,
     pub candidate_kind: RecvCandidateKind,
+    pub pq_gen: u64,
 }
 
 impl fmt::Debug for EpochSlotMaterial {
@@ -172,6 +173,7 @@ impl fmt::Debug for EpochSlotMaterial {
             .field("dv_mac_key", &"[REDACTED]")
             .field("used_staged_dh", &self.used_staged_dh)
             .field("candidate_kind", &self.candidate_kind)
+            .field("pq_gen", &self.pq_gen)
             .finish()
     }
 }
@@ -183,6 +185,7 @@ impl PartialEq for EpochSlotMaterial {
             || self.slot_secondary != other.slot_secondary
             || self.used_staged_dh != other.used_staged_dh
             || self.candidate_kind != other.candidate_kind
+            || self.pq_gen != other.pq_gen
         {
             return false;
         }
@@ -506,6 +509,8 @@ impl EpochKeyTree {
 struct StagedRecvState {
     root_key: [u8; 32],
     tree: EpochKeyTree,
+    // PQ generation folded into this tree; promotion of staged PQ send state keys off it.
+    pq_gen: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -522,6 +527,13 @@ struct StagedPqOffer {
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct StagedPqSend {
+    pq_gen: u64,
+    root_key: [u8; 32],
+    tree: EpochKeyTree,
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PqRekeyCommit {
     pq_gen: u64,
     ek_hash: [u8; 32],
@@ -535,6 +547,18 @@ impl fmt::Debug for PqRekeyCommit {
             .field("pq_gen", &self.pq_gen)
             .field("pq_ss", &"[REDACTED]")
             .finish()
+    }
+}
+
+/// Returns the PQ generation of an Offer or Accept control payload, or None if malformed.
+pub fn pq_rekey_generation(bytes: &[u8]) -> Option<(bool, u64)> {
+    let (msg, trailing): (PqRekeyWire, &[u8]) = postcard::take_from_bytes(bytes).ok()?;
+    if !trailing.is_empty() {
+        return None;
+    }
+    match msg {
+        PqRekeyWire::Offer { pq_gen, .. } => Some((true, pq_gen)),
+        PqRekeyWire::Accept { pq_gen, .. } => Some((false, pq_gen)),
     }
 }
 
@@ -568,8 +592,8 @@ pub struct BilateralRatchet {
     last_pq_rekey_epoch: u64,
     staged_pq_offer: Option<StagedPqOffer>,
     staged_pq_recv: Option<StagedRecvState>,
+    staged_pq_send: Option<StagedPqSend>,
 }
-
 impl Drop for BilateralRatchet {
     fn drop(&mut self) {
         self.send_root.zeroize();
@@ -584,8 +608,8 @@ impl Drop for BilateralRatchet {
         self.staged_recv = None;
         self.staged_recv_alt = None;
         self.skipped_recv_keys.clear();
-        self.safety_hash.zeroize();
         self.staged_pq_offer = None;
+        self.staged_pq_send = None;
         self.staged_pq_recv = None;
     }
 }
@@ -875,6 +899,7 @@ fn slot_material_from_secret(
     num_slots: usize,
     used_staged_dh: bool,
     candidate_kind: RecvCandidateKind,
+    pq_gen: u64,
 ) -> Result<EpochSlotMaterial, CryptoError> {
     let (slot_primary, slot_secondary) = derive_distinct_slots(epoch_secret, num_slots)?;
 
@@ -896,6 +921,7 @@ fn slot_material_from_secret(
         dv_mac_key,
         used_staged_dh,
         candidate_kind,
+        pq_gen,
     })
 }
 
@@ -1196,6 +1222,7 @@ impl PendingContactInvite {
             pq_generation: 0,
             last_pq_rekey_epoch: handshake_epoch,
             staged_pq_offer: None,
+            staged_pq_send: None,
             staged_pq_recv: None,
         };
         Ok((ratchet, sender_alias))
@@ -1351,6 +1378,7 @@ impl BilateralRatchet {
             pq_generation: 0,
             last_pq_rekey_epoch: target_epoch,
             staged_pq_offer: None,
+            staged_pq_send: None,
             staged_pq_recv: None,
         };
 
@@ -1402,6 +1430,7 @@ impl BilateralRatchet {
             pq_generation: 0,
             last_pq_rekey_epoch: base_epoch,
             staged_pq_offer: None,
+            staged_pq_send: None,
             staged_pq_recv: None,
         };
         let bob = Self {
@@ -1426,6 +1455,7 @@ impl BilateralRatchet {
             pq_generation: 0,
             last_pq_rekey_epoch: base_epoch,
             staged_pq_offer: None,
+            staged_pq_send: None,
             staged_pq_recv: None,
         };
         (alice, bob)
@@ -1457,7 +1487,19 @@ impl BilateralRatchet {
 
     pub fn needs_pq_rekey(&self, current_epoch: u64) -> bool {
         self.staged_pq_offer.is_none()
+            && self.staged_pq_send.is_none()
             && current_epoch.saturating_sub(self.last_pq_rekey_epoch) >= PQ_REKEY_EPOCH_INTERVAL
+    }
+
+    // Drops an unanswered offer after PQ_REKEY_EPOCH_INTERVAL epochs so a lost Accept cannot wedge rekeying.
+    pub fn expire_stale_pq_offer(&mut self, current_epoch: u64) -> bool {
+        if self.staged_pq_offer.is_some()
+            && current_epoch.saturating_sub(self.last_pq_rekey_epoch) >= PQ_REKEY_EPOCH_INTERVAL
+        {
+            self.staged_pq_offer = None;
+            return true;
+        }
+        false
     }
 
     // Generates a staged next DH keypair and precomputes the matching post-rotation receive tree.
@@ -1478,6 +1520,7 @@ impl BilateralRatchet {
         self.staged_recv = Some(StagedRecvState {
             root_key: *next_recv_root,
             tree: staged_tree,
+            pq_gen: self.pq_generation,
         });
         self.staged_recv_alt = None;
         next_pub
@@ -1499,6 +1542,7 @@ impl BilateralRatchet {
             num_slots,
             false,
             RecvCandidateKind::Current,
+            self.pq_generation,
         )?;
         self.send_tree.advance_to(epoch.saturating_add(1));
         self.send_last_epoch = epoch;
@@ -1532,6 +1576,7 @@ impl BilateralRatchet {
                         num_slots,
                         true,
                         RecvCandidateKind::StagedDhPrimary,
+                        staged.pq_gen,
                     )?);
                 }
             }
@@ -1543,6 +1588,7 @@ impl BilateralRatchet {
                         num_slots,
                         true,
                         RecvCandidateKind::StagedDhAlt,
+                        staged_alt.pq_gen,
                     )?);
                 }
             }
@@ -1554,6 +1600,7 @@ impl BilateralRatchet {
                         num_slots,
                         false,
                         RecvCandidateKind::StagedPq,
+                        pq_staged.pq_gen,
                     )?);
                 }
             }
@@ -1564,6 +1611,7 @@ impl BilateralRatchet {
                     num_slots,
                     false,
                     RecvCandidateKind::Current,
+                    self.pq_generation,
                 )?);
             }
         }
@@ -1581,6 +1629,7 @@ impl BilateralRatchet {
                     num_slots,
                     false,
                     kind,
+                    self.pq_generation,
                 )?);
             }
         }
@@ -1674,7 +1723,7 @@ impl BilateralRatchet {
         } else {
             RecvCandidateKind::Current
         };
-        self.consume_recv_internal(epoch, kind, new_peer_dh_pub)
+        self.consume_recv_internal(epoch, kind, self.pq_generation, new_peer_dh_pub)
     }
 
     pub fn mark_recv_material_consumed(
@@ -1682,13 +1731,31 @@ impl BilateralRatchet {
         mat: &EpochSlotMaterial,
         new_peer_dh_pub: Option<[u8; 32]>,
     ) -> Result<(), CryptoError> {
-        self.consume_recv_internal(mat.epoch, mat.candidate_kind, new_peer_dh_pub)
+        self.consume_recv_internal(mat.epoch, mat.candidate_kind, mat.pq_gen, new_peer_dh_pub)
+    }
+
+    // Promotes the staged PQ send chain once a tree folded with that generation decrypted a
+    // peer PURB, proving the peer received the Accept. Never called on unproven receipt.
+    fn promote_staged_pq_send(&mut self, matched_pq_gen: u64) {
+        if let Some(staged_send) = self
+            .staged_pq_send
+            .take_if(|send| send.pq_gen == matched_pq_gen)
+        {
+            self.send_root.zeroize();
+            self.send_root = staged_send.root_key;
+            let mut promoted_send = staged_send.tree.clone();
+            promoted_send.advance_to(self.send_last_epoch.saturating_add(1));
+            self.send_tree.zeroize();
+            self.send_tree = promoted_send;
+            self.pq_generation = staged_send.pq_gen;
+        }
     }
 
     fn consume_recv_internal(
         &mut self,
         epoch: u64,
         kind: RecvCandidateKind,
+        matched_pq_gen: u64,
         new_peer_dh_pub: Option<[u8; 32]>,
     ) -> Result<(), CryptoError> {
         if epoch <= self.base_epoch {
@@ -1786,6 +1853,7 @@ impl BilateralRatchet {
                 }
                 self.staged_dh_sec = None;
                 self.staged_dh_pub = None;
+                self.promote_staged_pq_send(matched_pq_gen);
             }
             RecvCandidateKind::StagedPq => {
                 let old_recv_tree = self.recv_tree.clone();
@@ -1802,6 +1870,7 @@ impl BilateralRatchet {
                 } else {
                     self.recv_tree.advance_to(epoch.saturating_add(1));
                 }
+                self.promote_staged_pq_send(matched_pq_gen);
             }
             RecvCandidateKind::Current => {
                 let old_recv_tree = self.recv_tree.clone();
@@ -1856,6 +1925,7 @@ impl BilateralRatchet {
                 self.staged_recv = Some(StagedRecvState {
                     root_key: *updated_root,
                     tree: updated_tree,
+                    pq_gen: self.pq_generation,
                 });
             }
         }
@@ -1937,6 +2007,9 @@ impl BilateralRatchet {
         if commit.pq_gen <= self.pq_generation {
             return Err(CryptoError::InvalidPqRekey);
         }
+        // Stage the post-PQ send chain instead of swapping it in now: the Accept PURB may be
+        // lost, and the peer only starts sending under the new generation after it arrives.
+        // StagedPqSend is promoted on receipt of the first StagedPq PURB (see consume_recv_internal).
         let (next_send_root, next_send_seed) = kdf_dir_pq_step(
             &self.send_root,
             &commit.pq_ss,
@@ -1945,12 +2018,13 @@ impl BilateralRatchet {
             commit.pq_gen,
             b"resp-to-init",
         );
-        self.send_root.zeroize();
-        self.send_root = *next_send_root;
         let mut next_send_tree = EpochKeyTree::new(self.base_epoch, &next_send_seed);
         next_send_tree.advance_to(self.send_last_epoch.saturating_add(1));
-        self.send_tree.zeroize();
-        self.send_tree = next_send_tree;
+        self.staged_pq_send = Some(StagedPqSend {
+            pq_gen: commit.pq_gen,
+            root_key: *next_send_root,
+            tree: next_send_tree,
+        });
 
         let (next_recv_root, next_recv_seed) = kdf_dir_pq_step(
             &self.recv_root,
@@ -1965,6 +2039,7 @@ impl BilateralRatchet {
         self.staged_pq_recv = Some(StagedRecvState {
             root_key: *next_recv_root,
             tree: staged_pq_tree,
+            pq_gen: commit.pq_gen,
         });
 
         // If a DH key was also staged on the Accept message, fold PQ entropy into staged_recv too.
@@ -1979,6 +2054,7 @@ impl BilateralRatchet {
             );
             staged_dh.root_key.zeroize();
             staged_dh.root_key = *dh_pq_root;
+            staged_dh.pq_gen = commit.pq_gen;
             let floor = staged_dh.tree.min_epoch();
             let mut updated_tree = EpochKeyTree::new(self.base_epoch, &dh_pq_seed);
             updated_tree.advance_to(floor);
@@ -2047,13 +2123,20 @@ impl BilateralRatchet {
             pq_gen,
             b"resp-to-init",
         );
+        // Stage the new receive chain: the old chain stays live until the peer actually sends
+        // under the new generation, so a responder that never promotes cannot strand us.
         let recv_floor = self.recv_tree.min_epoch();
-        self.recv_root.zeroize();
-        self.recv_root = *next_recv_root;
         let mut next_recv_tree = EpochKeyTree::new(self.base_epoch, &next_recv_seed);
         next_recv_tree.advance_to(recv_floor);
-        self.recv_tree.zeroize();
-        self.recv_tree = next_recv_tree;
+        if let Some(mut old) = self.staged_pq_recv.take() {
+            old.tree.zeroize();
+            old.root_key.zeroize();
+        }
+        self.staged_pq_recv = Some(StagedRecvState {
+            root_key: *next_recv_root,
+            tree: next_recv_tree,
+            pq_gen,
+        });
 
         let (next_send_root, next_send_seed) = kdf_dir_pq_step(
             &self.send_root,
@@ -2070,16 +2153,18 @@ impl BilateralRatchet {
         self.send_tree.zeroize();
         self.send_tree = next_send_tree;
 
-        // Refresh any staged local DH receive tree against the updated PQ-ratcheted recv_root.
+        // Refresh any staged local DH receive tree against the staged PQ receive root so both
+        // staged trees carry the same PQ generation.
         if let (Some(staged_sec), Some(staged_pub)) = (self.staged_dh_sec, self.staged_dh_pub) {
             if let Ok(dh_ss) = checked_x25519(&X25519Secret::from(staged_sec), &self.peer_dh_pub) {
                 let (st_root, st_seed) =
-                    kdf_dir_dh_step(&self.recv_root, &dh_ss, &staged_pub, &self.peer_dh_pub);
+                    kdf_dir_dh_step(&next_recv_root, &dh_ss, &staged_pub, &self.peer_dh_pub);
                 let mut st_tree = EpochKeyTree::new(self.base_epoch, &st_seed);
                 st_tree.advance_to(self.recv_tree.min_epoch());
                 self.staged_recv = Some(StagedRecvState {
                     root_key: *st_root,
                     tree: st_tree,
+                    pq_gen,
                 });
             }
         }

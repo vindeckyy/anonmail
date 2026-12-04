@@ -1342,6 +1342,7 @@ mod tests {
                         smtp_addr: None,
                         imap_addr: None,
                         clearnet_url: Some("https://mail.example.org/u/alice".into()),
+                        pending_vault_stores: 0,
                     },
                 },
                 ControlRequest::ListContacts => ControlResponse::OkContacts {

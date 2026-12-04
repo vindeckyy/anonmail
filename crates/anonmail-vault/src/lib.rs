@@ -60,6 +60,10 @@ pub enum VaultError {
     IndexOverflow,
     #[error("message not found in active partition")]
     MessageNotFound,
+    #[error("contact not found in active partition")]
+    ContactNotFound,
+    #[error("contact with that petname already exists")]
+    ContactExists,
     #[error("cryptographic key derivation failure")]
     KdfFailed,
     #[error("serialization failure")]
@@ -1643,6 +1647,31 @@ impl DeniableVault {
         } else {
             next.contacts.push(contact);
         }
+        self.commit_candidate_index(next, &[], &[])
+    }
+
+    pub fn remove_contact(&mut self, petname: &str) -> Result<(), VaultError> {
+        let mut next = self.index.clone();
+        let before = next.contacts.len();
+        next.contacts.retain(|c| c.petname != petname);
+        if next.contacts.len() == before {
+            return Err(VaultError::ContactNotFound);
+        }
+        self.commit_candidate_index(next, &[], &[])
+    }
+
+    pub fn rename_contact(&mut self, from: &str, to: &str) -> Result<(), VaultError> {
+        if from == to {
+            return Ok(());
+        }
+        let mut next = self.index.clone();
+        if next.contacts.iter().any(|c| c.petname == to) {
+            return Err(VaultError::ContactExists);
+        }
+        let Some(contact) = next.contacts.iter_mut().find(|c| c.petname == from) else {
+            return Err(VaultError::ContactNotFound);
+        };
+        contact.petname = to.to_string();
         self.commit_candidate_index(next, &[], &[])
     }
 

@@ -1,0 +1,19 @@
+[package]
+name = "anonmail-crypto-fuzz"
+version = "0.0.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+anonmail-crypto = { path = ".." }
+
+[[bin]]
+name = "invite_uri"
+path = "fuzz_targets/invite_uri.rs"
+test = false
+doc = false

@@ -38,6 +38,28 @@ pub const MAX_PENDING_EPOCHS: usize = 4;
 pub const MAX_CLIENT_CONNS: usize = 128;
 pub const MAX_SEAL_CONNS: usize = 4;
 const MAX_CONCURRENT_VDPF_EVALS: usize = 8;
+
+// Slabs must be mlocked in production; tests and debug builds may run with a tight RLIMIT_MEMLOCK.
+static STRICT_SLAB_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
+    !cfg!(any(test, debug_assertions)),
+);
+
+fn alloc_slab(num_slots: usize) -> Result<LockedEpochSlab, DaemonError> {
+    if STRICT_SLAB_LOCK.load(std::sync::atomic::Ordering::Relaxed) {
+        LockedEpochSlab::new_strict(num_slots).map_err(DaemonError::Crypto)
+    } else {
+        LockedEpochSlab::try_new(num_slots).map_err(DaemonError::Crypto)
+    }
+}
+
+// Sets whether slab allocations must fail closed when mlock is denied.
+pub fn set_strict_slab_lock(strict: bool) {
+    STRICT_SLAB_LOCK.store(strict, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn strict_slab_lock() -> bool {
+    STRICT_SLAB_LOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
 const SEAL_SESSION_TTL_SECS: u64 = 30;
 const MAX_FUTURE_WRITE_EPOCHS: u64 = 4;
 
@@ -146,6 +168,7 @@ pub struct SubpoenaSnapshot {
     pub user_identifiers_held: usize,
     pub pending_write_count: usize,
     pub sealed_slabs_mlocked_count: usize,
+    pub strict_slab_lock: bool,
 }
 
 #[derive(Clone)]
@@ -213,13 +236,19 @@ impl QuorumState {
         retention_epochs: usize,
         partner_seal_addr: Option<String>,
         partner_pubkey: Option<[u8; 32]>,
+        persisted_transport_sec: Option<[u8; 32]>,
     ) -> Self {
         let mut transport_sec = Zeroizing::new([0u8; 32]);
-        let transport_pub = loop {
-            OsRng.fill_bytes(&mut *transport_sec);
-            let pk = X25519Public::from(&X25519Secret::from(*transport_sec)).to_bytes();
-            if validate_static_pubkey(&pk).is_ok() {
-                break pk;
+        let transport_pub = if let Some(persisted) = persisted_transport_sec {
+            *transport_sec = persisted;
+            X25519Public::from(&X25519Secret::from(persisted)).to_bytes()
+        } else {
+            loop {
+                OsRng.fill_bytes(&mut *transport_sec);
+                let pk = X25519Public::from(&X25519Secret::from(*transport_sec)).to_bytes();
+                if validate_static_pubkey(&pk).is_ok() {
+                    break pk;
+                }
             }
         };
         Self {
@@ -460,7 +489,7 @@ fn unflatten_slab_xor_mask(
     if flat.len() != expected || mask.len() != expected {
         return Err(DaemonError::Serialization);
     }
-    let mut slab = LockedEpochSlab::try_new(num_slots)?;
+    let mut slab = alloc_slab(num_slots)?;
     for (idx, dst) in slab.slots_mut().iter_mut().enumerate() {
         let off = idx * PURB_LEN;
         for ((d, &f), &m) in dst
@@ -479,8 +508,8 @@ fn eval_keys_into_slab(
     num_slots: usize,
     keys: Vec<VdpfKey>,
 ) -> Result<LockedEpochSlab, DaemonError> {
-    let mut accum = LockedEpochSlab::try_new(num_slots)?;
-    let mut scratch = LockedEpochSlab::try_new(num_slots)?;
+    let mut accum = alloc_slab(num_slots)?;
+    let mut scratch = alloc_slab(num_slots)?;
     for key in keys {
         key.eval_and_prove_for_peer(peer_bit, scratch.slots_mut())?;
         accum.xor_in_slab(scratch.slots())?;
@@ -578,6 +607,58 @@ pub struct QuorumPeerServer {
     seal_conn_limit: Arc<Semaphore>,
 }
 
+// Loads a persisted transport static key (0600, O_NOFOLLOW, 32 bytes) or writes a fresh one.
+fn load_or_save_transport_key(path: &std::path::Path) -> Result<[u8; 32], DaemonError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(DaemonError::Config(
+                "refusing unsafe symlink or non-file quorum key path".into(),
+            ));
+        }
+        let raw = std::fs::read(path)?;
+        let key: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| DaemonError::Config("quorum key file must be exactly 32 bytes".into()))?;
+        let pk = X25519Public::from(&X25519Secret::from(key)).to_bytes();
+        validate_static_pubkey(&pk)?;
+        return Ok(key);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    let pk = loop {
+        OsRng.fill_bytes(&mut *key);
+        let pk = X25519Public::from(&X25519Secret::from(*key)).to_bytes();
+        if validate_static_pubkey(&pk).is_ok() {
+            break pk;
+        }
+    };
+    let _ = pk;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let mut file = opts.open(path)?;
+        std::io::Write::write_all(&mut file, &*key)?;
+        file.sync_all()?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        return Ok(*key);
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = opts.open(path)?;
+        std::io::Write::write_all(&mut file, &*key)?;
+        file.sync_all()?;
+        Ok(*key)
+    }
+}
+
 fn count_disk_files_in_dir(dir: &PathBuf) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -622,6 +703,7 @@ async fn snapshot_from_state(state: &Arc<RwLock<QuorumState>>) -> SubpoenaSnapsh
         user_identifiers_held,
         pending_write_count,
         sealed_slabs_mlocked_count,
+        strict_slab_lock: STRICT_SLAB_LOCK.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -658,6 +740,38 @@ impl QuorumPeerServer {
         epoch_ms: u64,
         domain_bits: u8,
         retention_epochs: usize,
+    ) -> Result<Self, DaemonError> {
+        Self::bind_with_key_file(
+            listen_addr,
+            seal_listen_addr,
+            peer_bit,
+            pair_peer_addr,
+            partner_pubkey,
+            epoch_ms,
+            domain_bits,
+            retention_epochs,
+            None,
+        )
+        .await
+    }
+
+    /// Binds a quorum peer, optionally loading/saving its transport static key from `key_file`.
+    ///
+    /// Persisting the key keeps pinned `#pk=` endpoints stable across restarts. Over the HTTP
+    /// quorum transport the inner encryption is single-shot ECDH against this static key (no
+    /// server ephemeral), so a seized key file can decrypt recorded HTTP quorum traffic; the
+    /// Noise-NK/KK TCP transports retain forward secrecy via their ephemeral DH.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_with_key_file(
+        listen_addr: SocketAddr,
+        seal_listen_addr: SocketAddr,
+        peer_bit: u8,
+        pair_peer_addr: String,
+        partner_pubkey: Option<[u8; 32]>,
+        epoch_ms: u64,
+        domain_bits: u8,
+        retention_epochs: usize,
+        key_file: Option<&std::path::Path>,
     ) -> Result<Self, DaemonError> {
         if peer_bit > 1 {
             return Err(DaemonError::Config("peer_bit must be 0 or 1".into()));
@@ -697,6 +811,10 @@ impl QuorumPeerServer {
         let seal_listener = TcpListener::bind(seal_listen_addr).await?;
         let seal_local_addr = seal_listener.local_addr()?;
 
+        let persisted = match key_file {
+            Some(path) => Some(load_or_save_transport_key(path)?),
+            None => None,
+        };
         let qstate = QuorumState::new(
             peer_bit,
             domain_bits,
@@ -704,6 +822,7 @@ impl QuorumPeerServer {
             retention_epochs,
             parsed_addr,
             resolved_pk,
+            persisted,
         );
         let transport_pub = qstate.transport_pub;
 
@@ -1596,7 +1715,8 @@ async fn dispatch_client_wire_message(
                 };
                 let key_clone = key.clone();
                 let eval_res = tokio::task::spawn_blocking(move || {
-                    let mut delta = LockedEpochSlab::try_new(num_slots)?;
+                    let mut delta = alloc_slab(num_slots)
+                        .map_err(|_| anonmail_crypto::CryptoError::MemoryLockFailed)?;
                     key_clone.eval_and_prove_for_peer(peer_bit, delta.slots_mut())
                 })
                 .await;

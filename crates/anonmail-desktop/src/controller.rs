@@ -3,6 +3,7 @@ use crate::rpc::{
     parse_quorum_pair_inputs, resolve_default_vault_path, AcceptInviteParams,
     ApproveQuarantinedIntroParams, AttachmentInputDto, BurnGateDto, BurnMessagesParams,
     ConfigureNetworkParams, ContactsPayloadDto, CreateInviteParams, DeniabilityProofDto,
+    RemoveContactParams, RenameContactParams,
     DesktopRpcRequest, DesktopRpcResponse, DraftSavedDto, ErrorDto, InitVaultParams,
     InviteCreatedDto, ListMessagesParams, MessageAttachmentDto, MessageDetailDto,
     MessagesPayloadDto, OverviewDto, QuarantinedIntrosPayloadDto, QueuedDto, ReadMessageParams,
@@ -102,6 +103,8 @@ impl DesktopController {
             DesktopRpcRequest::ScrubAttachmentPreview(params) => scrub_attachment_preview(params),
             DesktopRpcRequest::SendMail(params) => Box::pin(self.send_mail(params)).await,
             DesktopRpcRequest::ListContacts(_) => self.list_contacts().await,
+            DesktopRpcRequest::RemoveContact(params) => self.remove_contact(params).await,
+            DesktopRpcRequest::RenameContact(params) => self.rename_contact(params).await,
             DesktopRpcRequest::CreateInvite(params) => self.create_invite(params).await,
             DesktopRpcRequest::AcceptInvite(params) => Box::pin(self.accept_invite(params)).await,
             DesktopRpcRequest::ListQuarantinedIntros(_) => self.list_quarantined_intros().await,
@@ -240,6 +243,7 @@ impl DesktopController {
             domain_bits: DEFAULT_DOMAIN_BITS,
             quorum_pairs,
             persist_beacon: false,
+            pir_batches_per_epoch: 2,
         };
         let rt = DesktopDaemonRuntime::start(vault, vault_path_str, net_cfg).await?;
         guard.runtime = Some(rt);
@@ -611,6 +615,45 @@ impl DesktopController {
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
         rt.reject_quarantined_intro(&params.intro_id_hex)?;
+        Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
+    }
+
+    async fn remove_contact(
+        &self,
+        params: RemoveContactParams,
+    ) -> Result<DesktopRpcResponse, String> {
+        let guard = self.inner.lock().await;
+        let rt = guard
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "vault is locked".to_string())?;
+        let mut v = rt
+            .shared
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let petname = params.petname.trim();
+        v.remove_contact(petname).map_err(|e| e.to_string())?;
+        Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
+    }
+
+    async fn rename_contact(
+        &self,
+        params: RenameContactParams,
+    ) -> Result<DesktopRpcResponse, String> {
+        let guard = self.inner.lock().await;
+        let rt = guard
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "vault is locked".to_string())?;
+        let mut v = rt
+            .shared
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let from = params.from.trim();
+        let to = params.to.trim();
+        v.rename_contact(from, to).map_err(|e| e.to_string())?;
         Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
     }
 

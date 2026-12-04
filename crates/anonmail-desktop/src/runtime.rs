@@ -14,7 +14,7 @@ use anonmail_crypto::{
     pir::{recombine_pir, PirQueryPair},
     pq_ratchet::{
         derive_intro_slot_material, intro_replay_key, BilateralRatchet, PendingContactInvite,
-        INTRO_BUCKET_SIZE,
+        INTRO_BUCKET_SIZE, MAX_SKIP_EPOCHS,
     },
     purb::{
         open_purb_chunk, plan_purb_chunks, seal_purb_chunk, ChunkAssembler,
@@ -78,6 +78,7 @@ pub struct NetworkRuntimeConfig {
     pub domain_bits: u8,
     pub quorum_pairs: Vec<QuorumPairConfig>,
     pub persist_beacon: bool,
+    pub pir_batches_per_epoch: usize,
 }
 
 impl Default for NetworkRuntimeConfig {
@@ -94,6 +95,7 @@ impl Default for NetworkRuntimeConfig {
             domain_bits: DEFAULT_DOMAIN_BITS,
             quorum_pairs: Vec::new(),
             persist_beacon: false,
+            pir_batches_per_epoch: 2,
         }
     }
 }
@@ -203,6 +205,9 @@ pub struct RuntimeShared {
     pub domain_bits: u8,
     pub quorum_pairs: Vec<QuorumPairConfig>,
     pub socks5_proxy: Option<SocketAddr>,
+    pub pir_batches_per_epoch: usize,
+    // (epoch, slots already polled) for the round-robin pass in progress.
+    rr_state: StdMutex<Option<(u64, usize)>>,
 }
 
 impl RuntimeShared {
@@ -527,6 +532,8 @@ impl DesktopDaemonRuntime {
             domain_bits,
             quorum_pairs: resolved_pairs.clone(),
             socks5_proxy: config.socks5_proxy,
+            pir_batches_per_epoch: config.pir_batches_per_epoch.max(1),
+            rr_state: StdMutex::new(None),
         });
 
         let (smtp_addr, smtp_auth_token) = if let Some(addr) = config.smtp_bind {
@@ -1752,17 +1759,23 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
         asm.evict_expired(candidate_epoch);
     }
 
-    let epochs_to_query: Vec<u64> = {
+    // Scan at most one epoch per tick with a fixed batch budget so wire volume never scales
+    // with contact or pending-intro count (constant-rate metadata privacy).
+    let target_ep = {
         let last = *shared.last_scanned_epoch.lock().unwrap();
         match last {
             Some(prev) if candidate_epoch > prev => {
-                let start = (prev + 1).max(candidate_epoch.saturating_sub(30));
-                (start..=candidate_epoch).collect()
+                (prev + 1).max(candidate_epoch.saturating_sub(MAX_SKIP_EPOCHS))
             }
             Some(_) => return,
-            None => vec![candidate_epoch],
+            None => candidate_epoch,
         }
     };
+    let already_scanned = *shared.last_scanned_epoch.lock().unwrap() == Some(target_ep);
+    if already_scanned {
+        return;
+    }
+    let epochs_to_query: Vec<u64> = vec![target_ep];
 
     let num_pairs = shared.quorum_pairs.len();
     for ep in epochs_to_query {
@@ -1834,7 +1847,17 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
 
         for (pair_idx, pair_cfg) in shared.quorum_pairs.iter().enumerate() {
             let slot_targets = &targets_per_pair[pair_idx];
-            let batch_count = slot_targets.len().div_ceil(FIXED_PIR_BATCH_SIZE).max(1);
+            let batch_count = shared.pir_batches_per_epoch;
+            let budget_slots = batch_count * FIXED_PIR_BATCH_SIZE;
+            let rr_start = {
+                let state = shared.rr_state.lock().unwrap();
+                match *state {
+                    Some((ep, cursor)) if ep == target_ep && slot_targets.len() > budget_slots => {
+                        cursor % slot_targets.len()
+                    }
+                    _ => 0,
+                }
+            };
 
             for batch_idx in 0..batch_count {
                 let mut q0_batch = Vec::with_capacity(FIXED_PIR_BATCH_SIZE);
@@ -1843,7 +1866,12 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
 
                 for offset in 0..FIXED_PIR_BATCH_SIZE {
                     let pos = batch_idx * FIXED_PIR_BATCH_SIZE + offset;
-                    if let Some(&slot) = slot_targets.get(pos) {
+                    let slot_opt = if slot_targets.len() > budget_slots {
+                        slot_targets.get((rr_start + pos) % slot_targets.len())
+                    } else {
+                        slot_targets.get(pos)
+                    };
+                    if let Some(&slot) = slot_opt {
                         let Ok((m0, m1)) = PirQueryPair::generate(slot, num_slots) else {
                             return;
                         };
@@ -1933,7 +1961,23 @@ async fn run_inbound_pir_tick(shared: &Arc<RuntimeShared>, candidate_epoch: u64)
             }
             break;
         }
-        *shared.last_scanned_epoch.lock().unwrap() = Some(ep);
+        // Keep scanning the same epoch until every target slot has been polled once.
+        let max_targets_len = targets_per_pair.iter().map(Vec::len).max().unwrap_or(0);
+        let budget_slots = shared.pir_batches_per_epoch * FIXED_PIR_BATCH_SIZE;
+        let mut state = shared.rr_state.lock().unwrap();
+        let cursor = match *state {
+            Some((s_ep, c)) if s_ep == ep => c,
+            _ => 0,
+        };
+        let next_cursor = cursor.saturating_add(budget_slots);
+        if next_cursor >= max_targets_len {
+            *state = None;
+            drop(state);
+            *shared.last_scanned_epoch.lock().unwrap() = Some(ep);
+        } else {
+            *state = Some((ep, next_cursor));
+            drop(state);
+        }
 
         if per_pair_slots.iter().any(|m| !m.is_empty()) {
             process_recovered_epoch_slots(shared, ep, candidate_epoch, num_slots, &per_pair_slots);

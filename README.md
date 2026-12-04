@@ -318,12 +318,15 @@ Visitors can now open `https://mail.example.org/u/alice` in a browser to drop an
 Run Peer 0 and Peer 1 on separate hosts with dedicated `--seal-listen` Noise-KK ports and pinned static X25519 keys (`#pk=<base64url>` or `?pk=<base64url>`):
 
 ```bash
-# Host A (Quorum Peer 1, volatile RAM only; prints its base64url static pubkey at startup)
+# Host A (Quorum Peer 1; prints its base64url static pubkey at startup)
+# --key-file persists the transport key so pinned #pk= endpoints survive restarts.
+# Omit it for zero-disk volatile operation. Slabs fail closed without mlock; --allow-swap opts out.
 anonmail quorum-node \
   --listen 0.0.0.0:7101 \
   --seal-listen 10.0.0.2:7151 \
   --peer-bit 1 \
   --partner-pubkey <PEER0_BASE64URL_PK> \
+  --key-file ~/.anonmail/quorum-peer1.key \
   --epoch-ms 30000
 
 # Host B (Quorum Peer 0, epoch seal coordinator + optional HTTP quorum RPC)

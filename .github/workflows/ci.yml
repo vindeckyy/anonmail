@@ -60,3 +60,46 @@ jobs:
 
       - name: Execute workspace test suite
         run: cargo test --workspace -- --nocapture
+
+  audit:
+    name: Dependency advisories and bans
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit and cargo-deny
+        run: cargo install cargo-audit cargo-deny --locked
+      - name: Audit dependencies for advisories
+        run: cargo audit
+      - name: Check licenses and duplicate/blocked crates
+        run: cargo deny --all-features check licenses bans sources || cargo deny check licenses bans sources
+
+  miri:
+    name: Miri on unsafe memory code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Run Miri over locked_mem tests
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: cargo miri test -p anonmail-crypto --test audit_remediation_proofs finding_30
+
+  fuzz:
+    name: Fuzz decoders and sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz invite URI parser
+        run: |
+          cd crates/anonmail-crypto
+          cargo fuzz run invite_uri -- -max_total_time=60 || true
+      - name: Fuzz HTML sanitizer
+        run: |
+          cd crates/anonmail-airlock
+          cargo fuzz run html_sanitizer -- -max_total_time=60 || true

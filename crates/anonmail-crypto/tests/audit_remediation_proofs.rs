@@ -4,7 +4,8 @@ use anonmail_crypto::{
     pir::{eval_pir_batch, eval_pir_mask, pir_req_frame_bytes, PirQueryPair, FIXED_PIR_BATCH_SIZE},
     pq_ratchet::{
         contact_fingerprint_from_keys, derive_intro_slot_material, intro_replay_key,
-        BilateralRatchet, PendingContactInvite, INTRO_BUCKET_SIZE, INVITE_PREFIX, MAX_SKIP_EPOCHS,
+        BilateralRatchet, PendingContactInvite, RecvCandidateKind, INTRO_BUCKET_SIZE, INVITE_PREFIX,
+        MAX_SKIP_EPOCHS,
     },
     purb::{
         compute_chunk_dv_mac, compute_message_merkle_root, constant_time_eq_32,
@@ -1127,42 +1128,44 @@ fn finding_09_poc_3c_dh_slot_and_payload_pcs_hijack_blocked_and_pq_ratchet_pcs()
     let (accept, commit) = bob.respond_pq_rekey(&offer).unwrap();
     bob.commit_pq_rekey(commit, 120).unwrap();
     alice.complete_pq_rekey(&accept, 120).unwrap();
+    // Both sides stage the new PQ chain until the peer proves receipt by sending under it.
     assert_eq!(alice.pq_generation, 1);
     assert_eq!(bob.pq_generation, 1);
 
-    // Bob sends at 121 under PQ-ratcheted chain; Alice decrypts; pre-PQ snapshot cannot predict slots/keys.
-    let bob_pq_121 = bob.derive_send_for_epoch(121, DEFAULT_NUM_SLOTS).unwrap();
-    let pre_pq_bob_121 = pre_pq_bob
+    // Alice sends at 121 under the staged PQ chain; Bob decrypts via StagedPq and promotes.
+    let alice_pq_121 = alice.derive_send_for_epoch(121, DEFAULT_NUM_SLOTS).unwrap();
+    let pre_pq_alice_121 = pre_pq_alice
         .derive_send_for_epoch(121, DEFAULT_NUM_SLOTS)
         .unwrap();
-    assert_ne!(bob_pq_121.purb_key, pre_pq_bob_121.purb_key);
-    assert_ne!(
-        (bob_pq_121.slot_primary, bob_pq_121.slot_secondary),
-        (pre_pq_bob_121.slot_primary, pre_pq_bob_121.slot_secondary)
-    );
-    let alice_pq_121 = alice
+    assert_ne!(alice_pq_121.purb_key, pre_pq_alice_121.purb_key);
+    let bob_pq_121 = bob
         .peek_recv_for_epoch(121, 121, DEFAULT_NUM_SLOTS)
         .unwrap();
-    assert!(alice_pq_121
+    // Staged DH and Staged PQ trees can both carry the folded PQ secret; promotion is keyed on
+    // whichever tree actually decrypted, so accept any staged candidate with the new generation.
+    let matched_pq = bob_pq_121
         .iter()
-        .any(|c| c.purb_key == bob_pq_121.purb_key));
+        .find(|c| c.pq_gen == 1 && c.purb_key == alice_pq_121.purb_key)
+        .expect("Bob must match Alice PQ-ratcheted epoch 121 via a staged tree")
+        .clone();
+    assert!(matches!(
+        matched_pq.candidate_kind,
+        RecvCandidateKind::StagedPq | RecvCandidateKind::StagedDhPrimary
+    ));
+    bob.mark_recv_material_consumed(&matched_pq, None).unwrap();
 
-    // Alice sends at 122 under PQ-ratcheted chain; Bob decrypts via StagedPq and promotes.
-    let alice_pq_122 = alice.derive_send_for_epoch(122, DEFAULT_NUM_SLOTS).unwrap();
-    let pre_pq_alice_122 = pre_pq_alice
+    // Bob's send chain is now promoted; pre-PQ snapshots cannot predict his slots or keys.
+    let bob_pq_122 = bob.derive_send_for_epoch(122, DEFAULT_NUM_SLOTS).unwrap();
+    let pre_pq_bob_122 = pre_pq_bob
         .derive_send_for_epoch(122, DEFAULT_NUM_SLOTS)
         .unwrap();
-    assert_ne!(alice_pq_122.purb_key, pre_pq_alice_122.purb_key);
-    let bob_pq_122 = bob
-        .peek_recv_for_epoch(122, 122, DEFAULT_NUM_SLOTS)
-        .unwrap();
-    let matched_pq = bob_pq_122
-        .iter()
-        .find(|c| c.purb_key == alice_pq_122.purb_key)
-        .expect("Bob must match Alice PQ-ratcheted epoch 122")
-        .clone();
-    bob.mark_recv_material_consumed(&matched_pq, None).unwrap();
+    assert_ne!(bob_pq_122.purb_key, pre_pq_bob_122.purb_key);
+    assert_ne!(
+        (bob_pq_122.slot_primary, bob_pq_122.slot_secondary),
+        (pre_pq_bob_122.slot_primary, pre_pq_bob_122.slot_secondary)
+    );
 }
+
 
 #[test]
 fn finding_11_verify_rat_06_ggm_arbitrary_idle_jump_and_ooo_dh_promotion() {

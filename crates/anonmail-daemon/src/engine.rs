@@ -9,7 +9,7 @@ use crate::{
         FIXED_PIR_BATCH_SIZE,
     },
     wire::{
-        client_pir_req_frame, format_pinned_endpoint, validate_static_pubkey, Socks5Isolation,
+        client_pir_req_frame, validate_static_pubkey, Socks5Isolation,
         WireTapObserver, CLIENT_WRITE_REQ_FRAME,
     },
     DaemonError,
@@ -26,13 +26,13 @@ use anonmail_airlock::{
 use anonmail_crypto::{
     pir::{recombine_pir, PirQueryPair},
     pq_ratchet::{
-        derive_intro_slot_material, intro_replay_key, BilateralRatchet, PendingContactInvite,
-        INTRO_BUCKET_SIZE, MAX_SKIP_EPOCHS,
+        derive_intro_slot_material, intro_replay_key, pq_rekey_generation, BilateralRatchet,
+        EpochSlotMaterial, PendingContactInvite, INTRO_BUCKET_SIZE, MAX_SKIP_EPOCHS,
     },
     purb::{
         open_purb_chunk, plan_purb_chunks, seal_purb_chunk, ChunkAssembler,
         DEFAULT_ASSEMBLY_TTL_EPOCHS, DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_PENDING_MESSAGES,
-        FLAG_BURN_AFTER_READ,
+        FLAG_BURN_AFTER_READ, FLAG_PQ_RATCHET_CONTROL,
     },
     vdpf::VdpfKey,
     DEFAULT_DOMAIN_BITS, MAX_DOMAIN_BITS, PURB_LEN,
@@ -44,7 +44,7 @@ use anonmail_vault::{
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{atomic::AtomicU64, Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
@@ -216,6 +216,7 @@ pub struct DaemonStatus {
     pub smtp_addr: Option<String>,
     pub imap_addr: Option<String>,
     pub clearnet_url: Option<String>,
+    pub pending_vault_stores: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -223,6 +224,13 @@ pub struct DaemonStatus {
 pub enum ControlRequest {
     Status,
     ListContacts,
+    RemoveContact {
+        petname: String,
+    },
+    RenameContact {
+        from: String,
+        to: String,
+    },
     CreateInvite {
         petname: String,
     },
@@ -272,6 +280,13 @@ pub enum ControlResponse {
     },
     OkContacts {
         contacts: Vec<ContactSummary>,
+    },
+    OkContactRemoved {
+        petname: String,
+    },
+    OkContactRenamed {
+        from: String,
+        to: String,
     },
     OkInvite {
         uri: String,
@@ -356,6 +371,11 @@ enum OutboundWorkItem {
         merkle_root: Zeroizing<[u8; 32]>,
         payload_slice: Zeroizing<Vec<u8>>,
     },
+    PqControl {
+        to_petname: Zeroizing<String>,
+        payload: Zeroizing<Vec<u8>>,
+        is_offer: bool,
+    },
 }
 
 struct QuarantinedIntroEntry {
@@ -408,6 +428,8 @@ struct SharedState {
     quarantined_intros: StdMutex<VecDeque<QuarantinedIntroEntry>>,
     seen_intro_replay_keys: StdMutex<VecDeque<[u8; 32]>>,
     live_beacon: StdMutex<Option<LiveBeaconState>>,
+    // Decrypted envelopes the vault could not store yet (full/overflow). Bounded; retried each tick.
+    pending_vault_stores: StdMutex<VecDeque<NewVaultMessage>>,
     epoch_ms: u64,
     domain_bits: u8,
     pir_batches_per_epoch: usize,
@@ -482,6 +504,7 @@ impl SharedState {
             smtp_addr: c.smtp_addr.clone(),
             imap_addr: c.imap_addr.clone(),
             clearnet_url: c.clearnet_url.clone(),
+            pending_vault_stores: lock_std(&self.pending_vault_stores).len(),
         })
     }
 
@@ -507,15 +530,52 @@ impl SharedState {
     fn pinned_quorum_hints(&self) -> Vec<String> {
         self.quorum_pairs
             .iter()
-            .map(|q| {
-                format!(
-                    "{},{}",
-                    format_pinned_endpoint(&q.peer0_addr, &q.peer0_pubkey),
-                    format_pinned_endpoint(&q.peer1_addr, &q.peer1_pubkey)
-                )
-            })
+            .map(canonical_pair_hint)
             .collect()
     }
+
+
+    // A recipient's stored hints must match this node's pairs as a set: N-of-N XOR shares are
+    // indexed by pair order, so sending to a different pair set can never be read back.
+    fn recipient_pairs_reachable(&self, hints: &[String]) -> bool {
+        if hints.is_empty() {
+            return true;
+        }
+        let local: BTreeSet<String> = self.pinned_quorum_hints().into_iter().collect();
+        let remote: BTreeSet<String> = hints.iter().map(|h| canonical_hint(h)).collect();
+        local == remote
+    }
+}
+
+// Canonical per-pair identity: sorted peer static public keys. Transport addresses may differ
+// between operators (TCP vs pinned HTTP quorum) without changing which pair a share belongs to.
+fn canonical_pair_hint(q: &QuorumPairConfig) -> String {
+    let p0 = crate::wire::encode_x25519_pubkey(&q.peer0_pubkey);
+    let p1 = crate::wire::encode_x25519_pubkey(&q.peer1_pubkey);
+    if p0 <= p1 {
+        format!("{p0},{p1}")
+    } else {
+        format!("{p1},{p0}")
+    }
+}
+
+// Extracts and sorts the pinned public keys from a hint, accepting either an endpoint
+// ("host:port#pk=...") or a bare base64url key.
+fn canonical_hint(raw: &str) -> String {
+    let mut keys: Vec<String> = raw
+        .split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            if let Ok((_, Some(pk))) = crate::wire::parse_pinned_endpoint(part) {
+                return Some(crate::wire::encode_x25519_pubkey(&pk));
+            }
+            crate::wire::decode_x25519_pubkey(part)
+                .ok()
+                .map(|pk| crate::wire::encode_x25519_pubkey(&pk))
+        })
+        .collect();
+    keys.sort();
+    keys.join(",")
 }
 
 struct VaultImapAdapter {
@@ -777,6 +837,7 @@ impl DaemonEngine {
             quarantined_intros: StdMutex::new(VecDeque::new()),
             seen_intro_replay_keys: StdMutex::new(VecDeque::new()),
             live_beacon: StdMutex::new(None),
+            pending_vault_stores: StdMutex::new(VecDeque::new()),
             epoch_ms,
             domain_bits: config.domain_bits,
             pir_batches_per_epoch,
@@ -1222,18 +1283,35 @@ struct OutboundChunkSpec<'a> {
     payload_slice: &'a [u8],
 }
 
-fn prepare_chunk_in_memory(
+// Seals an arbitrary payload as a PURB for a contact and returns per-pair VDPF shares.
+fn prepare_sealed_send(
     shared: &Arc<SharedState>,
     write_epoch: u64,
     num_slots: usize,
-    spec: &OutboundChunkSpec<'_>,
+    to_petname: &str,
+    msg_id: [u8; 16],
+    chunk_idx: u16,
+    total_chunks: u16,
+    flags: u8,
+    merkle_root: [u8; 32],
+    payload: &[u8],
 ) -> Result<Option<PreparedChunkSend>, DaemonError> {
     let cloned_ratchet = {
         let v = lock_std(&shared.vault);
-        v.get_contact(spec.to_petname).and_then(|c| match &c.state {
+        let Some(contact) = v.get_contact(to_petname) else {
+            return Ok(None);
+        };
+        if !shared.recipient_pairs_reachable(&contact.quorum_hints) {
+            return Err(DaemonError::Config(format!(
+                "contact '{}' was introduced on a different quorum pair set; \
+                 every pair in its hints must be configured locally (N-of-N shares are pair-indexed)",
+                to_petname
+            )));
+        }
+        match &contact.state {
             ContactState::Active(r) => Some(r.clone()),
             ContactState::PendingIntro(_) => None,
-        })
+        }
     };
     let Some(mut ratchet) = cloned_ratchet else {
         return Ok(None);
@@ -1247,13 +1325,13 @@ fn prepare_chunk_in_memory(
         &mat.purb_key,
         &mat.dv_mac_key,
         write_epoch,
-        spec.msg_id,
-        spec.chunk_idx,
-        spec.total_chunks,
-        spec.flags,
+        msg_id,
+        chunk_idx,
+        total_chunks,
+        flags,
         next_dh,
-        spec.merkle_root,
-        spec.payload_slice,
+        merkle_root,
+        payload,
     )?;
 
     let xor_shares = split_purb_xor_shares(&purb, shared.quorum_pairs.len());
@@ -1269,18 +1347,63 @@ fn prepare_chunk_in_memory(
         vdpf_pairs.push(VdpfKey::generate_write(slot, shared.domain_bits, share)?);
     }
 
+    let due_offer = if ratchet.is_initiator && ratchet.needs_pq_rekey(write_epoch) {
+        ratchet.initiate_pq_rekey().ok()
+    } else {
+        None
+    };
+    if let Some(offer) = due_offer {
+        lock_std(&shared.outbound_queue).push_back(OutboundWorkItem::PqControl {
+            to_petname: Zeroizing::new(to_petname.to_string()),
+            payload: Zeroizing::new(offer),
+            is_offer: true,
+        });
+    }
     Ok(Some(PreparedChunkSend {
         shares: vdpf_pairs,
         vault_update: PendingVaultUpdate::UpdateRatchet {
-            petname: spec.to_petname.to_string(),
+            petname: to_petname.to_string(),
             ratchet,
             sync_epoch: write_epoch,
         },
     }))
 }
 
+fn prepare_chunk_in_memory(
+    shared: &Arc<SharedState>,
+    write_epoch: u64,
+    num_slots: usize,
+    spec: &OutboundChunkSpec<'_>,
+) -> Result<Option<PreparedChunkSend>, DaemonError> {
+    prepare_sealed_send(
+        shared,
+        write_epoch,
+        num_slots,
+        spec.to_petname,
+        spec.msg_id,
+        spec.chunk_idx,
+        spec.total_chunks,
+        spec.flags,
+        spec.merkle_root,
+        spec.payload_slice,
+    )
+}
+
 async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Result<(), DaemonError> {
     let num_slots = 1usize << shared.domain_bits;
+    {
+        // Expire unanswered offers so a lost Accept cannot wedge rekeying forever.
+        let mut v = lock_std(&shared.vault);
+        let mut dirty = false;
+        for contact in v.contacts_mut().iter_mut() {
+            if let ContactState::Active(ratchet) = &mut contact.state {
+                dirty |= ratchet.expire_stale_pq_offer(write_epoch);
+            }
+        }
+        if dirty {
+            let _ = v.commit_index();
+        }
+    }
     let popped = lock_std(&shared.outbound_queue).pop_front();
 
     let resolved_item = match popped {
@@ -1438,6 +1561,46 @@ async fn run_outbound_tick(shared: &Arc<SharedState>, write_epoch: u64) -> Resul
                             lock_std(&shared.outbound_queue)
                                 .push_back(OutboundWorkItem::DeferredEnvelope { to_petname, env });
                         }
+                    }
+                }
+            }
+            OutboundWorkItem::PqControl {
+                to_petname,
+                payload,
+                is_offer,
+            } => {
+                // Control PURBs carry the rekey payload as a single-chunk message under the
+                // current epoch keys, flagged so the receiver routes them to the ratchet.
+                let (msg_id, merkle_root, slices) = plan_purb_chunks(&payload, FLAG_PQ_RATCHET_CONTROL)?;
+                if let Some(slice) = slices.first() {
+                    if let Some(prep) = prepare_sealed_send(
+                        shared,
+                        write_epoch,
+                        num_slots,
+                        &to_petname,
+                        msg_id,
+                        0,
+                        slices.len() as u16,
+                        FLAG_PQ_RATCHET_CONTROL,
+                        merkle_root,
+                        slice,
+                    )? {
+                        per_pair_shares = prep.shares;
+                        pending_vault_update = Some(prep.vault_update);
+                        retry_on_reject = Some(OutboundWorkItem::PqControl {
+                            to_petname,
+                            payload,
+                            is_offer,
+                        });
+                        is_real = true;
+                    } else {
+                        lock_std(&shared.outbound_queue).push_front(
+                            OutboundWorkItem::PqControl {
+                                to_petname,
+                                payload,
+                                is_offer,
+                            },
+                        );
                     }
                 }
             }
@@ -1975,6 +2138,42 @@ fn contact_scope_id(petname: &str) -> u64 {
     u64::from_le_bytes(h.as_bytes()[0..8].try_into().unwrap())
 }
 
+const MAX_PENDING_VAULT_STORES: usize = 128;
+
+// Bounded retry queue for decrypted envelopes that could not be stored (vault full/overflow).
+fn queue_pending_vault_store(shared: &Arc<SharedState>, msg: NewVaultMessage) {
+    let mut q = lock_std(&shared.pending_vault_stores);
+    if q.len() >= MAX_PENDING_VAULT_STORES {
+        q.pop_front();
+    }
+    q.push_back(msg);
+}
+
+// Retries queued envelopes each tick; returns how many were stored.
+fn drain_pending_vault_stores(shared: &Arc<SharedState>, vault: &mut DeniableVault) -> usize {
+    let mut stored = 0;
+    loop {
+        let next = {
+            let mut q = lock_std(&shared.pending_vault_stores);
+            match q.front() {
+                Some(_) => {
+                    if vault.can_commit_index().is_err() {
+                        return stored;
+                    }
+                    q.pop_front()
+                }
+                None => return stored,
+            }
+        };
+        let Some(msg) = next else { return stored };
+        if vault.store_message(msg.clone()).is_err() {
+            lock_std(&shared.pending_vault_stores).push_front(msg);
+            return stored;
+        }
+        stored += 1;
+    }
+}
+
 fn process_recovered_epoch_slots(
     shared: &Arc<SharedState>,
     epoch: u64,
@@ -1983,10 +2182,16 @@ fn process_recovered_epoch_slots(
     per_pair_slots: &[BTreeMap<usize, [u8; PURB_LEN]>],
 ) {
     let num_pairs = per_pair_slots.len();
-    let mut completed_messages: Vec<(String, [u8; 16], bool, SanitizedEnvelope)> = Vec::new();
     let mut v = lock_std(&shared.vault);
     let mut vault_dirty = lock_std(&shared.counters).vault_dirty;
 
+    let mut pending_consumes: Vec<(
+        String,
+        EpochSlotMaterial,
+        [u8; 32],
+        Option<(String, [u8; 16], bool, SanitizedEnvelope)>,
+        Option<Vec<u8>>,
+    )> = Vec::new();
     for contact in v.contacts_mut().iter_mut() {
         let petname = contact.petname.clone();
         match &mut contact.state {
@@ -2033,36 +2238,39 @@ fn process_recovered_epoch_slots(
                                 open_purb_chunk(&combined, &cand.purb_key, &cand.dv_mac_key, epoch)
                             {
                                 let next_dh = chunk.next_dh_pub;
-                                if ratchet
-                                    .mark_recv_material_consumed(cand, Some(next_dh))
-                                    .is_ok()
-                                {
-                                    let scope = contact_scope_id(&petname);
+                                let scope = contact_scope_id(&petname);
+                                let assembled = {
                                     let mut asm = lock_std(&shared.assembler);
-                                    if let Ok(Some(full)) =
-                                        asm.push_chunk_scoped(scope, epoch, chunk)
+                                    asm.push_chunk_scoped(scope, epoch, chunk).ok().flatten()
+                                };
+                                let mut completed = None;
+                                let mut pq_control = None;
+                                if let Some(full) = assembled {
+                                    if full.flags & FLAG_PQ_RATCHET_CONTROL != 0 {
+                                        pq_control = Some(full.payload.clone());
+                                    } else if let Ok(raw_env) =
+                                        postcard::from_bytes::<SanitizedEnvelope>(&full.payload)
                                     {
-                                        if let Ok(raw_env) =
-                                            postcard::from_bytes::<SanitizedEnvelope>(&full.payload)
-                                        {
-                                            let (clean_from, _, clean_env) = raw_env
-                                                .validate_and_sanitize_inbound_with_aliases(
-                                                    &petname, "local",
-                                                );
-                                            let burn = (full.flags & FLAG_BURN_AFTER_READ) != 0
-                                                || clean_env.burn_after_read;
-                                            completed_messages.push((
-                                                clean_from,
-                                                full.msg_id,
-                                                burn,
-                                                clean_env,
-                                            ));
-                                        }
+                                        let (clean_from, _, clean_env) = raw_env
+                                            .validate_and_sanitize_inbound_with_aliases(
+                                                &petname, "local",
+                                            );
+                                        let burn = (full.flags & FLAG_BURN_AFTER_READ) != 0
+                                            || clean_env.burn_after_read;
+                                        completed = Some((clean_from, full.msg_id, burn, clean_env));
                                     }
-                                    contact.last_sync_epoch = epoch;
-                                    vault_dirty = true;
-                                    break;
                                 }
+                                // Defer the store and the consume until after the contact borrow
+                                // ends: a failed store must never lose an already-consumed epoch.
+                                pending_consumes.push((
+                                    petname.clone(),
+                                    cand.clone(),
+                                    next_dh,
+                                    completed,
+                                    pq_control,
+                                ));
+                                vault_dirty = true;
+                                break;
                             }
                         }
                     }
@@ -2080,29 +2288,80 @@ fn process_recovered_epoch_slots(
         }
     }
 
-    for (petname, msg_id, burn, env) in completed_messages {
-        let store_res = v.store_message(NewVaultMessage {
-            id: msg_id,
-            petname,
-            direction: MessageDirection::Inbound,
-            epoch_utc: env.coarse_epoch_utc,
-            burn_after_read: burn,
-            ttl_expiry_epoch: None,
-            body: VaultMessageBody {
-                subject: env.subject,
-                body_text: env.body_text,
-                attachments: env
-                    .attachments
-                    .into_iter()
-                    .map(|a| VaultAttachment {
-                        filename: a.filename,
-                        content_type: a.content_type,
-                        data: a.data,
-                    })
-                    .collect(),
-            },
-        });
-        vault_dirty = store_res.is_err();
+
+    for (petname, cand, next_dh, completed, pq_control) in pending_consumes {
+        if v.can_commit_index().is_err() {
+            vault_dirty = true;
+            continue;
+        }
+        if let Some((clean_from, msg_id, burn, clean_env)) = completed {
+            let msg = NewVaultMessage {
+                id: msg_id,
+                petname: clean_from,
+                direction: MessageDirection::Inbound,
+                epoch_utc: clean_env.coarse_epoch_utc,
+                burn_after_read: burn,
+                ttl_expiry_epoch: None,
+                body: VaultMessageBody {
+                    subject: clean_env.subject,
+                    body_text: clean_env.body_text,
+                    attachments: clean_env
+                        .attachments
+                        .into_iter()
+                        .map(|a| VaultAttachment {
+                            filename: a.filename,
+                            content_type: a.content_type,
+                            data: a.data,
+                        })
+                        .collect(),
+                },
+            };
+            if v.store_message(msg.clone()).is_err() {
+                queue_pending_vault_store(shared, msg);
+                vault_dirty = true;
+                continue;
+            }
+        }
+        if let Some(contact) = v.contacts_mut().iter_mut().find(|c| c.petname == petname) {
+            if let ContactState::Active(ratchet) = &mut contact.state {
+                if ratchet
+                    .mark_recv_material_consumed(&cand, Some(next_dh))
+                    .is_ok()
+                {
+                    contact.last_sync_epoch = epoch;
+                    if let Some(payload) = pq_control {
+                        if let Some((is_offer, pq_gen)) = pq_rekey_generation(&payload) {
+                            let queued = if is_offer {
+                                // Deterministic glare rule: the initiator side always responds,
+                                // the other side only initiates, so both cannot offer at once.
+                                match ratchet.respond_pq_rekey(&payload) {
+                                    Ok((accept, commit)) => {
+                                        ratchet.commit_pq_rekey(commit, epoch).ok();
+                                        Some((accept, false))
+                                    }
+                                    Err(_) => None,
+                                }
+                            } else {
+                                match ratchet.complete_pq_rekey(&payload, epoch) {
+                                    Ok(()) => None,
+                                    Err(_) => None,
+                                }
+                            };
+                            if let Some((reply, is_offer_reply)) = queued {
+                                lock_std(&shared.outbound_queue).push_back(
+                                    OutboundWorkItem::PqControl {
+                                        to_petname: Zeroizing::new(petname.clone()),
+                                        payload: Zeroizing::new(reply),
+                                        is_offer: is_offer_reply,
+                                    },
+                                );
+                            }
+                            let _ = pq_gen;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Borrow live clearnet beacons and quarantine unsolicited intros outside PartitionIndex.
@@ -2118,6 +2377,9 @@ fn process_recovered_epoch_slots(
     }
 
     if vault_dirty && v.commit_index().is_ok() {
+        vault_dirty = false;
+    }
+    if drain_pending_vault_stores(shared, &mut v) > 0 && v.commit_index().is_ok() {
         vault_dirty = false;
     }
     lock_std(&shared.counters).vault_dirty = vault_dirty;
@@ -2287,6 +2549,32 @@ async fn handle_control_request(shared: &Arc<SharedState>, req: ControlRequest) 
                 })
                 .collect();
             ControlResponse::OkContacts { contacts }
+        }
+        ControlRequest::RemoveContact { petname } => {
+            let mut v = lock_std(&shared.vault);
+            // Drop queued outbound work for the removed contact so nothing keeps sealing to it.
+            lock_std(&shared.outbound_queue).retain(|item| match item {
+                OutboundWorkItem::PendingBeaconResolve { petname: p, .. }
+                | OutboundWorkItem::Intro { petname: p, .. }
+                | OutboundWorkItem::DeferredEnvelope { to_petname: p, .. }
+                | OutboundWorkItem::PqControl { to_petname: p, .. }
+                | OutboundWorkItem::Chunk { to_petname: p, .. } => p.as_str() != petname,
+            });
+            match v.remove_contact(&petname) {
+                Ok(()) => ControlResponse::OkContactRemoved { petname },
+                Err(e) => ControlResponse::Err {
+                    message: e.to_string(),
+                },
+            }
+        }
+        ControlRequest::RenameContact { from, to } => {
+            let mut v = lock_std(&shared.vault);
+            match v.rename_contact(&from, &to) {
+                Ok(()) => ControlResponse::OkContactRenamed { from, to },
+                Err(e) => ControlResponse::Err {
+                    message: e.to_string(),
+                },
+            }
         }
         ControlRequest::CreateInvite { petname } => {
             let hints = shared.pinned_quorum_hints();
