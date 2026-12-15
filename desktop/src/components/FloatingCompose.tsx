@@ -5,7 +5,12 @@ import {
   type ContactDto,
   type ScrubbedAttachmentDto
 } from "../types/rpc";
-import { fileToBase64, formatBytes } from "../lib/format";
+import {
+  fileToBase64,
+  formatBytes,
+  isActiveAttachmentFile,
+  MAX_PURB_PAYLOAD_BYTES
+} from "../lib/format";
 import {
   ClipIcon,
   CloseIcon,
@@ -68,6 +73,9 @@ export function FloatingCompose({
   const [savingDraft, setSavingDraft] = useState(false);
 
   const toInputRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
+  const scrubbingRef = useRef(false);
+  const savingDraftRef = useRef(false);
 
   useEffect(() => {
     if (!open) {
@@ -123,17 +131,52 @@ export function FloatingCompose({
   async function handleFileSelect(event: React.ChangeEvent<HTMLInputElement>) {
     const files = event.target.files;
     if (!files || files.length === 0) return;
+    if (submittingRef.current || scrubbingRef.current || submitting || scrubbing) {
+      event.target.value = "";
+      return;
+    }
+
+    const fileList = Array.from(files);
+    for (const file of fileList) {
+      if (isActiveAttachmentFile(file.name, file.type || "")) {
+        setValidationError(
+          `Blocked active attachment "${file.name}": HTML, SVG, XML, script, and email files cannot be attached.`
+        );
+        event.target.value = "";
+        return;
+      }
+    }
+
+    const existingBytes = attachments.reduce((acc, item) => acc + item.cleaned_bytes, 0);
+    const bodyBytes = new TextEncoder().encode(subject + bodyText).length;
+    const incomingBytes = fileList.reduce((acc, f) => acc + f.size, 0);
+    if (bodyBytes + existingBytes + incomingBytes > MAX_PURB_PAYLOAD_BYTES) {
+      setValidationError(
+        `Attachment payload exceeds the ${formatBytes(MAX_PURB_PAYLOAD_BYTES)} PURB message size cap.`
+      );
+      event.target.value = "";
+      return;
+    }
+
+    scrubbingRef.current = true;
     setScrubbing(true);
     setValidationError(null);
     try {
       const scrubbedList: ScrubbedAttachmentDto[] = [];
-      for (const file of Array.from(files)) {
+      let cumulativeBytes = bodyBytes + existingBytes;
+      for (const file of fileList) {
         const data_base64 = await fileToBase64(file);
         const scrubbed = await rpc.scrubAttachmentPreview({
           filename: file.name,
           content_type: file.type || "application/octet-stream",
           data_base64
         });
+        cumulativeBytes += scrubbed.cleaned_bytes;
+        if (cumulativeBytes > MAX_PURB_PAYLOAD_BYTES) {
+          throw new Error(
+            `Attachments exceed the ${formatBytes(MAX_PURB_PAYLOAD_BYTES)} PURB message size cap.`
+          );
+        }
         scrubbedList.push(scrubbed);
       }
       setAttachments((prev) => [...prev, ...scrubbedList]);
@@ -156,13 +199,25 @@ export function FloatingCompose({
       const msg = err instanceof Error ? err.message : "Failed to sanitize attachment.";
       setValidationError(msg);
     } finally {
+      scrubbingRef.current = false;
       setScrubbing(false);
       event.target.value = "";
     }
   }
 
   async function handleSaveDraft() {
+    if (
+      savingDraftRef.current ||
+      submittingRef.current ||
+      scrubbingRef.current ||
+      savingDraft ||
+      submitting ||
+      scrubbing
+    ) {
+      return;
+    }
     setValidationError(null);
+    savingDraftRef.current = true;
     setSavingDraft(true);
     try {
       const res = await rpc.saveDraft({
@@ -178,11 +233,15 @@ export function FloatingCompose({
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : "Failed to save draft.");
     } finally {
+      savingDraftRef.current = false;
       setSavingDraft(false);
     }
   }
 
   async function handleSend() {
+    if (submittingRef.current || scrubbingRef.current || submitting || scrubbing) {
+      return;
+    }
     setValidationError(null);
     const trimmedTo = to.trim();
     if (!trimmedTo) {
@@ -194,6 +253,16 @@ export function FloatingCompose({
       setValidationError("Add a subject or message body before queueing send.");
       return;
     }
+    const totalPayloadBytes =
+      new TextEncoder().encode(subject + bodyText).length +
+      attachments.reduce((acc, att) => acc + att.cleaned_bytes, 0);
+    if (totalPayloadBytes > MAX_PURB_PAYLOAD_BYTES) {
+      setValidationError(
+        `Message and attachments exceed the ${formatBytes(MAX_PURB_PAYLOAD_BYTES)} PURB payload limit.`
+      );
+      return;
+    }
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await rpc.sendMail({
@@ -208,6 +277,7 @@ export function FloatingCompose({
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : "Failed to queue encrypted send.");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -215,6 +285,9 @@ export function FloatingCompose({
   function handleFormKeyDown(event: React.KeyboardEvent) {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
+      if (submittingRef.current || scrubbingRef.current || submitting || scrubbing) {
+        return;
+      }
       void handleSend();
     }
   }

@@ -19,9 +19,13 @@ pub const MAX_CHUNKS_PER_MSG: usize = 1024;
 
 pub const FLAG_BURN_AFTER_READ: u8 = 0x01;
 pub const FLAG_PQ_RATCHET_CONTROL: u8 = 0x04;
+pub const ALLOWED_PURB_FLAGS_MASK: u8 = FLAG_BURN_AFTER_READ | FLAG_PQ_RATCHET_CONTROL;
 
 pub const DEFAULT_MAX_PENDING_MESSAGES: usize = 64;
+pub const DEFAULT_MAX_PENDING_PER_SCOPE: usize = 8;
 pub const DEFAULT_MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_BUFFERED_BYTES_PER_SCOPE: usize = 4 * 1024 * 1024;
+pub const CHUNK_ENTRY_OVERHEAD_BYTES: usize = 64;
 pub const DEFAULT_ASSEMBLY_TTL_EPOCHS: u64 = 64;
 
 const PURB_INNER_VERSION: u8 = 0x02;
@@ -77,6 +81,16 @@ impl PartialEq for DecodedPurbChunk {
 
 impl Eq for DecodedPurbChunk {}
 
+fn validate_flags(flags: u8) -> Result<(), CryptoError> {
+    if (flags & !ALLOWED_PURB_FLAGS_MASK) != 0 {
+        return Err(CryptoError::MalformedPurb);
+    }
+    if (flags & FLAG_PQ_RATCHET_CONTROL) != 0 && (flags & FLAG_BURN_AFTER_READ) != 0 {
+        return Err(CryptoError::MalformedPurb);
+    }
+    Ok(())
+}
+
 fn validate_chunk_bounds(
     chunk_idx: u16,
     total_chunks: u16,
@@ -91,6 +105,10 @@ fn validate_chunk_bounds(
     if chunk_idx >= total_chunks || payload_len > MAX_CHUNK_PAYLOAD {
         return Err(CryptoError::MalformedPurb);
     }
+    // Multi-chunk messages must carry non-empty chunks so 0-byte payloads cannot bloat map entries.
+    if total_chunks > 1 && payload_len == 0 {
+        return Err(CryptoError::MalformedPurb);
+    }
     Ok(())
 }
 
@@ -100,6 +118,7 @@ pub fn compute_message_merkle_root<S: AsRef<[u8]>>(
     flags: u8,
     chunks: &[S],
 ) -> Result<[u8; 32], CryptoError> {
+    validate_flags(flags)?;
     if chunks.is_empty() {
         return Err(CryptoError::MalformedPurb);
     }
@@ -107,7 +126,7 @@ pub fn compute_message_merkle_root<S: AsRef<[u8]>>(
         return Err(CryptoError::MessageTooLarge);
     }
     let total_chunks = chunks.len() as u16;
-    let mut root_hasher = blake3::Hasher::new_derive_key("nmep-v1-msg-root-v2");
+    let mut root_hasher = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-msg-root-v2"));
     root_hasher.update(msg_id);
     root_hasher.update(&total_chunks.to_le_bytes());
     root_hasher.update(&[flags]);
@@ -117,14 +136,16 @@ pub fn compute_message_merkle_root<S: AsRef<[u8]>>(
         if slice.len() > MAX_CHUNK_PAYLOAD {
             return Err(CryptoError::MalformedPurb);
         }
-        let mut leaf_hasher = blake3::Hasher::new_derive_key("nmep-v1-msg-chunk-leaf-v2");
+        let mut leaf_hasher =
+            Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-msg-chunk-leaf-v2"));
         leaf_hasher.update(msg_id);
         leaf_hasher.update(&total_chunks.to_le_bytes());
         leaf_hasher.update(&[flags]);
         leaf_hasher.update(&(idx as u16).to_le_bytes());
         leaf_hasher.update(&(slice.len() as u64).to_le_bytes());
         leaf_hasher.update(slice);
-        root_hasher.update(leaf_hasher.finalize().as_bytes());
+        let leaf_hash = Zeroizing::new(*leaf_hasher.finalize().as_bytes());
+        root_hasher.update(&*leaf_hash);
     }
 
     Ok(*root_hasher.finalize().as_bytes())
@@ -142,8 +163,9 @@ pub fn compute_chunk_dv_mac(
     merkle_root: &[u8; 32],
     payload: &[u8],
 ) -> Result<[u8; 32], CryptoError> {
+    validate_flags(flags)?;
     validate_chunk_bounds(chunk_idx, total_chunks, payload.len())?;
-    let mut hasher = blake3::Hasher::new_keyed(dv_mac_key);
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(dv_mac_key));
     hasher.update(&[PURB_INNER_VERSION]);
     hasher.update(&epoch.to_le_bytes());
     hasher.update(msg_id);
@@ -170,9 +192,10 @@ pub fn seal_purb_chunk(
     merkle_root: [u8; 32],
     chunk_payload: &[u8],
 ) -> Result<[u8; PURB_LEN], CryptoError> {
+    validate_flags(flags)?;
     validate_chunk_bounds(chunk_idx, total_chunks, chunk_payload.len())?;
 
-    let dv_mac = compute_chunk_dv_mac(
+    let dv_mac = Zeroizing::new(compute_chunk_dv_mac(
         dv_mac_key,
         epoch,
         &msg_id,
@@ -182,11 +205,13 @@ pub fn seal_purb_chunk(
         &next_dh_pub,
         &merkle_root,
         chunk_payload,
-    )?;
+    )?);
 
     let mut plain = Zeroizing::new([0u8; PURB_PLAINTEXT_LEN]);
     // Randomize unused tail bytes so padded chunks leak no length metadata.
-    OsRng.fill_bytes(&mut plain[PURB_HEADER_LEN + chunk_payload.len()..]);
+    OsRng
+        .try_fill_bytes(&mut plain[PURB_HEADER_LEN + chunk_payload.len()..])
+        .map_err(|_| CryptoError::Rng)?;
 
     plain[0] = PURB_INNER_VERSION;
     plain[1..17].copy_from_slice(&msg_id);
@@ -195,12 +220,14 @@ pub fn seal_purb_chunk(
     plain[21] = flags;
     plain[22..54].copy_from_slice(&next_dh_pub);
     plain[54..86].copy_from_slice(&merkle_root);
-    plain[86..118].copy_from_slice(&dv_mac);
+    plain[86..118].copy_from_slice(&*dv_mac);
     plain[118..120].copy_from_slice(&(chunk_payload.len() as u16).to_le_bytes());
     plain[120..120 + chunk_payload.len()].copy_from_slice(chunk_payload);
 
     let mut nonce_bytes = [0u8; PURB_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    OsRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .map_err(|_| CryptoError::Rng)?;
     let aad = purb_aead_aad(epoch);
 
     let cipher = XChaCha20Poly1305::new(purb_key.into());
@@ -237,26 +264,27 @@ pub fn open_purb_chunk(
         return Err(CryptoError::MalformedPurb);
     }
 
-    let mut msg_id = [0u8; 16];
+    let mut msg_id = Zeroizing::new([0u8; 16]);
     msg_id.copy_from_slice(&plain[1..17]);
     let chunk_idx = u16::from_le_bytes(plain[17..19].try_into().unwrap());
     let total_chunks = u16::from_le_bytes(plain[19..21].try_into().unwrap());
     let flags = plain[21];
+    validate_flags(flags)?;
 
-    let mut next_dh_pub = [0u8; 32];
+    let mut next_dh_pub = Zeroizing::new([0u8; 32]);
     next_dh_pub.copy_from_slice(&plain[22..54]);
 
-    let mut merkle_root = [0u8; 32];
+    let mut merkle_root = Zeroizing::new([0u8; 32]);
     merkle_root.copy_from_slice(&plain[54..86]);
 
-    let mut dv_mac = [0u8; 32];
+    let mut dv_mac = Zeroizing::new([0u8; 32]);
     dv_mac.copy_from_slice(&plain[86..118]);
 
     let chunk_len = u16::from_le_bytes(plain[118..120].try_into().unwrap()) as usize;
     validate_chunk_bounds(chunk_idx, total_chunks, chunk_len)?;
 
-    let payload = plain[120..120 + chunk_len].to_vec();
-    let expected_mac = compute_chunk_dv_mac(
+    let payload_slice = &plain[120..120 + chunk_len];
+    let expected_mac = Zeroizing::new(compute_chunk_dv_mac(
         dv_mac_key,
         epoch,
         &msg_id,
@@ -265,20 +293,22 @@ pub fn open_purb_chunk(
         flags,
         &next_dh_pub,
         &merkle_root,
-        &payload,
-    )?;
+        payload_slice,
+    )?);
     if !constant_time_eq_32(&dv_mac, &expected_mac) {
         return Err(CryptoError::InvalidMac);
     }
 
+    // Only allocate the returned payload after MAC verification succeeds; plain zeroizes on drop.
+    let payload = payload_slice.to_vec();
     Ok(DecodedPurbChunk {
-        msg_id,
+        msg_id: *msg_id,
         chunk_idx,
         total_chunks,
         flags,
-        next_dh_pub,
-        merkle_root,
-        dv_mac,
+        next_dh_pub: *next_dh_pub,
+        merkle_root: *merkle_root,
+        dv_mac: *dv_mac,
         payload,
     })
 }
@@ -286,29 +316,34 @@ pub fn open_purb_chunk(
 pub type PlannedPurbChunks = ([u8; 16], [u8; 32], Vec<Vec<u8>>);
 
 pub fn plan_purb_chunks(full_payload: &[u8], flags: u8) -> Result<PlannedPurbChunks, CryptoError> {
-    let slices: Vec<Vec<u8>> = if full_payload.is_empty() {
-        vec![Vec::new()]
-    } else {
-        full_payload
-            .chunks(PURB_CHUNK_CAPACITY)
-            .map(|c| c.to_vec())
-            .collect()
-    };
-    if slices.len() > MAX_CHUNKS_PER_MSG {
+    validate_flags(flags)?;
+    if full_payload.len() > MAX_CHUNKS_PER_MSG * PURB_CHUNK_CAPACITY {
         return Err(CryptoError::MessageTooLarge);
     }
-    let mut msg_id = [0u8; 16];
-    OsRng.fill_bytes(&mut msg_id);
-    let merkle_root = compute_message_merkle_root(&msg_id, flags, &slices)?;
-    Ok((msg_id, merkle_root, slices))
+    let chunk_refs: Vec<&[u8]> = if full_payload.is_empty() {
+        vec![&[]]
+    } else {
+        full_payload.chunks(PURB_CHUNK_CAPACITY).collect()
+    };
+    if chunk_refs.len() > MAX_CHUNKS_PER_MSG {
+        return Err(CryptoError::MessageTooLarge);
+    }
+    let mut msg_id = Zeroizing::new([0u8; 16]);
+    OsRng
+        .try_fill_bytes(&mut *msg_id)
+        .map_err(|_| CryptoError::Rng)?;
+    let merkle_root = compute_message_merkle_root(&msg_id, flags, &chunk_refs)?;
+    let slices: Vec<Vec<u8>> = chunk_refs.into_iter().map(|c| c.to_vec()).collect();
+    Ok((*msg_id, merkle_root, slices))
 }
 
 struct PartialMessage {
     total_chunks: u16,
     merkle_root: [u8; 32],
     flags: u8,
-    last_seen_epoch: u64,
+    first_seen_epoch: u64,
     bytes: usize,
+    payload_bytes: usize,
     chunks: BTreeMap<u16, Zeroizing<Vec<u8>>>,
 }
 
@@ -317,6 +352,7 @@ impl Drop for PartialMessage {
         self.merkle_root.zeroize();
         self.chunks.clear();
         self.bytes = 0;
+        self.payload_bytes = 0;
     }
 }
 
@@ -325,6 +361,8 @@ pub struct ChunkAssembler {
     buffered_bytes: usize,
     max_pending_messages: usize,
     max_buffered_bytes: usize,
+    max_pending_per_scope: usize,
+    max_buffered_bytes_per_scope: usize,
     ttl_epochs: u64,
 }
 
@@ -335,6 +373,11 @@ impl fmt::Debug for ChunkAssembler {
             .field("buffered_bytes", &self.buffered_bytes)
             .field("max_pending_messages", &self.max_pending_messages)
             .field("max_buffered_bytes", &self.max_buffered_bytes)
+            .field("max_pending_per_scope", &self.max_pending_per_scope)
+            .field(
+                "max_buffered_bytes_per_scope",
+                &self.max_buffered_bytes_per_scope,
+            )
             .field("ttl_epochs", &self.ttl_epochs)
             .finish()
     }
@@ -342,9 +385,11 @@ impl fmt::Debug for ChunkAssembler {
 
 impl Default for ChunkAssembler {
     fn default() -> Self {
-        Self::with_limits(
+        Self::with_scoped_limits(
             DEFAULT_MAX_PENDING_MESSAGES,
             DEFAULT_MAX_BUFFERED_BYTES,
+            DEFAULT_MAX_PENDING_PER_SCOPE,
+            DEFAULT_MAX_BUFFERED_BYTES_PER_SCOPE,
             DEFAULT_ASSEMBLY_TTL_EPOCHS,
         )
     }
@@ -397,11 +442,41 @@ impl ChunkAssembler {
         max_buffered_bytes: usize,
         ttl_epochs: u64,
     ) -> Self {
+        let max_pending_per_scope = if max_pending_messages == 0 {
+            0
+        } else {
+            (max_pending_messages / 4)
+                .clamp(1, DEFAULT_MAX_PENDING_PER_SCOPE)
+                .min(max_pending_messages)
+        };
+        let max_buffered_bytes_per_scope = if max_buffered_bytes <= 1024 {
+            max_buffered_bytes
+        } else {
+            (max_buffered_bytes / 4).clamp(1024, max_buffered_bytes)
+        };
+        Self::with_scoped_limits(
+            max_pending_messages,
+            max_buffered_bytes,
+            max_pending_per_scope,
+            max_buffered_bytes_per_scope,
+            ttl_epochs,
+        )
+    }
+
+    pub fn with_scoped_limits(
+        max_pending_messages: usize,
+        max_buffered_bytes: usize,
+        max_pending_per_scope: usize,
+        max_buffered_bytes_per_scope: usize,
+        ttl_epochs: u64,
+    ) -> Self {
         Self {
             pending: BTreeMap::new(),
             buffered_bytes: 0,
             max_pending_messages,
             max_buffered_bytes,
+            max_pending_per_scope: max_pending_per_scope.min(max_pending_messages),
+            max_buffered_bytes_per_scope: max_buffered_bytes_per_scope.min(max_buffered_bytes),
             ttl_epochs,
         }
     }
@@ -414,10 +489,32 @@ impl ChunkAssembler {
         self.buffered_bytes
     }
 
+    pub fn pending_messages_for_scope(&self, contact_scope: u64) -> usize {
+        self.scope_usage(contact_scope).0
+    }
+
+    pub fn buffered_bytes_for_scope(&self, contact_scope: u64) -> usize {
+        self.scope_usage(contact_scope).1
+    }
+
+    fn scope_usage(&self, contact_scope: u64) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for (_, entry) in self
+            .pending
+            .range((contact_scope, [0u8; 16])..=(contact_scope, [0xFFu8; 16]))
+        {
+            count += 1;
+            bytes = bytes.saturating_add(entry.bytes);
+        }
+        (count, bytes)
+    }
+
     pub fn evict_expired(&mut self, current_epoch: u64) -> usize {
         let mut expired_keys = Vec::new();
         for (&key, entry) in &self.pending {
-            if current_epoch.saturating_sub(entry.last_seen_epoch) > self.ttl_epochs {
+            // Non-sliding TTL anchored to first_seen_epoch prevents indefinite slot pinning.
+            if current_epoch.saturating_sub(entry.first_seen_epoch) > self.ttl_epochs {
                 expired_keys.push(key);
             }
         }
@@ -445,20 +542,23 @@ impl ChunkAssembler {
         epoch: u64,
         mut chunk: DecodedPurbChunk,
     ) -> Result<Option<AssembledMessage>, CryptoError> {
-        self.evict_expired(epoch);
+        validate_flags(chunk.flags)?;
         validate_chunk_bounds(chunk.chunk_idx, chunk.total_chunks, chunk.payload.len())?;
 
         let msg_id = chunk.msg_id;
         let key = (contact_scope, msg_id);
 
         if chunk.total_chunks == 1 {
-            if self.pending.contains_key(&key) {
-                return Err(CryptoError::MalformedPurb);
-            }
             let actual_root = compute_message_merkle_root(&msg_id, chunk.flags, &[&chunk.payload])?;
             if !constant_time_eq_32(&actual_root, &chunk.merkle_root) {
                 return Err(CryptoError::MalformedPurb);
             }
+            if let Some(existing) = self.pending.get(&key) {
+                if epoch.saturating_sub(existing.first_seen_epoch) <= self.ttl_epochs {
+                    return Err(CryptoError::MalformedPurb);
+                }
+            }
+            self.evict_expired(epoch);
             let payload = core::mem::take(&mut chunk.payload);
             return Ok(Some(AssembledMessage {
                 msg_id,
@@ -467,76 +567,110 @@ impl ChunkAssembler {
             }));
         }
 
+        // Validate against an active (unexpired) pending entry before evicting any state.
         if let Some(entry) = self.pending.get(&key) {
-            if entry.total_chunks != chunk.total_chunks
-                || entry.flags != chunk.flags
-                || !constant_time_eq_32(&entry.merkle_root, &chunk.merkle_root)
-            {
-                return Err(CryptoError::MalformedPurb);
-            }
-            if entry.chunks.contains_key(&chunk.chunk_idx) {
-                return Err(CryptoError::MalformedPurb);
-            }
-
-            let completing = entry.chunks.len() + 1 == entry.total_chunks as usize;
-            if completing {
-                let mut ordered: Vec<&[u8]> = Vec::with_capacity(entry.total_chunks as usize);
-                for idx in 0..entry.total_chunks {
-                    if idx == chunk.chunk_idx {
-                        ordered.push(chunk.payload.as_slice());
-                    } else {
-                        let part = entry.chunks.get(&idx).ok_or(CryptoError::MalformedPurb)?;
-                        ordered.push(part.as_slice());
-                    }
+            if epoch.saturating_sub(entry.first_seen_epoch) <= self.ttl_epochs {
+                if entry.total_chunks != chunk.total_chunks
+                    || entry.flags != chunk.flags
+                    || !constant_time_eq_32(&entry.merkle_root, &chunk.merkle_root)
+                {
+                    return Err(CryptoError::MalformedPurb);
                 }
-                let actual_root = compute_message_merkle_root(&msg_id, entry.flags, &ordered)?;
-                if !constant_time_eq_32(&actual_root, &entry.merkle_root) {
+                if entry.chunks.contains_key(&chunk.chunk_idx) {
                     return Err(CryptoError::MalformedPurb);
                 }
 
-                let completed = self.pending.remove(&key).unwrap();
-                self.buffered_bytes = self.buffered_bytes.saturating_sub(completed.bytes);
-                let mut full = Vec::with_capacity(completed.bytes + chunk.payload.len());
-                for idx in 0..completed.total_chunks {
-                    if idx == chunk.chunk_idx {
-                        full.extend_from_slice(&chunk.payload);
-                    } else if let Some(part) = completed.chunks.get(&idx) {
-                        full.extend_from_slice(part);
+                let completing = entry.chunks.len() + 1 == entry.total_chunks as usize;
+                if completing {
+                    let mut ordered: Vec<&[u8]> = Vec::with_capacity(entry.total_chunks as usize);
+                    for idx in 0..entry.total_chunks {
+                        if idx == chunk.chunk_idx {
+                            ordered.push(chunk.payload.as_slice());
+                        } else {
+                            let part = entry.chunks.get(&idx).ok_or(CryptoError::MalformedPurb)?;
+                            ordered.push(part.as_slice());
+                        }
                     }
+                    let actual_root = compute_message_merkle_root(&msg_id, entry.flags, &ordered)?;
+                    if !constant_time_eq_32(&actual_root, &entry.merkle_root) {
+                        return Err(CryptoError::MalformedPurb);
+                    }
+
+                    self.evict_expired(epoch);
+                    let completed = self.pending.remove(&key).unwrap();
+                    self.buffered_bytes = self.buffered_bytes.saturating_sub(completed.bytes);
+                    let mut full =
+                        Vec::with_capacity(completed.payload_bytes + chunk.payload.len());
+                    for idx in 0..completed.total_chunks {
+                        if idx == chunk.chunk_idx {
+                            full.extend_from_slice(&chunk.payload);
+                        } else if let Some(part) = completed.chunks.get(&idx) {
+                            full.extend_from_slice(part);
+                        }
+                    }
+                    return Ok(Some(AssembledMessage {
+                        msg_id,
+                        flags: completed.flags,
+                        payload: full,
+                    }));
                 }
-                return Ok(Some(AssembledMessage {
-                    msg_id,
-                    flags: completed.flags,
-                    payload: full,
-                }));
-            }
 
-            let new_buffered = self
-                .buffered_bytes
-                .checked_add(chunk.payload.len())
-                .ok_or(CryptoError::ResourceLimitExceeded)?;
-            if new_buffered > self.max_buffered_bytes {
-                return Err(CryptoError::ResourceLimitExceeded);
-            }
+                let entry_charge = chunk
+                    .payload
+                    .len()
+                    .checked_add(CHUNK_ENTRY_OVERHEAD_BYTES)
+                    .ok_or(CryptoError::ResourceLimitExceeded)?;
+                self.evict_expired(epoch);
+                let (_, scope_bytes) = self.scope_usage(contact_scope);
+                let new_scope_bytes = scope_bytes
+                    .checked_add(entry_charge)
+                    .ok_or(CryptoError::ResourceLimitExceeded)?;
+                if new_scope_bytes > self.max_buffered_bytes_per_scope {
+                    return Err(CryptoError::ResourceLimitExceeded);
+                }
+                let new_buffered = self
+                    .buffered_bytes
+                    .checked_add(entry_charge)
+                    .ok_or(CryptoError::ResourceLimitExceeded)?;
+                if new_buffered > self.max_buffered_bytes {
+                    return Err(CryptoError::ResourceLimitExceeded);
+                }
 
-            let entry_mut = self.pending.get_mut(&key).unwrap();
-            let part_len = chunk.payload.len();
-            let payload = core::mem::take(&mut chunk.payload);
-            entry_mut
-                .chunks
-                .insert(chunk.chunk_idx, Zeroizing::new(payload));
-            entry_mut.bytes += part_len;
-            entry_mut.last_seen_epoch = entry_mut.last_seen_epoch.max(epoch);
-            self.buffered_bytes = new_buffered;
-            return Ok(None);
+                let entry_mut = self.pending.get_mut(&key).unwrap();
+                let part_len = chunk.payload.len();
+                let payload = core::mem::take(&mut chunk.payload);
+                entry_mut
+                    .chunks
+                    .insert(chunk.chunk_idx, Zeroizing::new(payload));
+                entry_mut.bytes += entry_charge;
+                entry_mut.payload_bytes += part_len;
+                self.buffered_bytes = new_buffered;
+                return Ok(None);
+            }
         }
 
-        if self.pending.len() >= self.max_pending_messages {
+        let entry_charge = chunk
+            .payload
+            .len()
+            .checked_add(CHUNK_ENTRY_OVERHEAD_BYTES)
+            .ok_or(CryptoError::ResourceLimitExceeded)?;
+        self.evict_expired(epoch);
+
+        let (scope_count, scope_bytes) = self.scope_usage(contact_scope);
+        if scope_count >= self.max_pending_per_scope
+            || self.pending.len() >= self.max_pending_messages
+        {
+            return Err(CryptoError::ResourceLimitExceeded);
+        }
+        let new_scope_bytes = scope_bytes
+            .checked_add(entry_charge)
+            .ok_or(CryptoError::ResourceLimitExceeded)?;
+        if new_scope_bytes > self.max_buffered_bytes_per_scope {
             return Err(CryptoError::ResourceLimitExceeded);
         }
         let new_buffered = self
             .buffered_bytes
-            .checked_add(chunk.payload.len())
+            .checked_add(entry_charge)
             .ok_or(CryptoError::ResourceLimitExceeded)?;
         if new_buffered > self.max_buffered_bytes {
             return Err(CryptoError::ResourceLimitExceeded);
@@ -552,8 +686,9 @@ impl ChunkAssembler {
                 total_chunks: chunk.total_chunks,
                 merkle_root: chunk.merkle_root,
                 flags: chunk.flags,
-                last_seen_epoch: epoch,
-                bytes: part_len,
+                first_seen_epoch: epoch,
+                bytes: entry_charge,
+                payload_bytes: part_len,
                 chunks,
             },
         );

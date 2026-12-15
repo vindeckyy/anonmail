@@ -133,6 +133,102 @@ export function triggerAttachmentDownload(filename: string, dataBase64: string):
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export const CLIPBOARD_CLEAR_MS = 45_000;
+export const MAX_PURB_PAYLOAD_BYTES = 3_800_000;
+
+const ACTIVE_ATTACHMENT_EXTS = [
+  ".html",
+  ".htm",
+  ".svg",
+  ".svgz",
+  ".xhtml",
+  ".xml",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".hta",
+  ".eml",
+  ".mhtml",
+  ".mht"
+];
+
+const ACTIVE_ATTACHMENT_MIMES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "text/xml",
+  "application/xml",
+  "text/javascript",
+  "application/javascript",
+  "application/x-javascript",
+  "text/ecmascript",
+  "application/ecmascript",
+  "message/rfc822"
+]);
+
+/** Returns true if a file's extension or MIME type represents an active/scriptable attachment. */
+export function isActiveAttachmentFile(filename: string, mimeType: string): boolean {
+  const lowerName = filename.trim().toLowerCase();
+  if (ACTIVE_ATTACHMENT_EXTS.some((ext) => lowerName.endsWith(ext))) {
+    return true;
+  }
+  const baseMime = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return ACTIVE_ATTACHMENT_MIMES.has(baseMime);
+}
+
+let sensitiveClipboardTimer: ReturnType<typeof setTimeout> | null = null;
+let sensitiveClipboardActive = false;
+
+/**
+ * Copies sensitive text to the clipboard and schedules an app/module-level auto-clear timer
+ * that survives view unmounts and can be flushed immediately on vault lock or app teardown.
+ */
+export async function copySensitiveText(
+  value: string,
+  clearMs = CLIPBOARD_CLEAR_MS
+): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(value);
+    sensitiveClipboardActive = true;
+    if (sensitiveClipboardTimer !== null) {
+      clearTimeout(sensitiveClipboardTimer);
+    }
+    sensitiveClipboardTimer = setTimeout(() => {
+      clearSensitiveClipboard();
+    }, clearMs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Immediately wipes the clipboard if AnonMail previously copied sensitive data into it. */
+export function clearSensitiveClipboard(): void {
+  if (sensitiveClipboardTimer !== null) {
+    clearTimeout(sensitiveClipboardTimer);
+    sensitiveClipboardTimer = null;
+  }
+  if (!sensitiveClipboardActive) {
+    return;
+  }
+  sensitiveClipboardActive = false;
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText("").catch(() => {});
+  }
+}
+
+/** Resets clipboard tracking state for tests without touching clipboard spies unnecessarily. */
+export function resetSensitiveClipboardStateForTests(): void {
+  if (sensitiveClipboardTimer !== null) {
+    clearTimeout(sensitiveClipboardTimer);
+    sensitiveClipboardTimer = null;
+  }
+  sensitiveClipboardActive = false;
+}
+
 export function isEditableTarget(target: EventTarget | null): boolean {
   if (!target || !(target instanceof HTMLElement)) {
     return false;

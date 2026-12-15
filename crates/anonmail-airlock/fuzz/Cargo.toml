@@ -18,3 +18,33 @@ name = "html_sanitizer"
 path = "fuzz_targets/html_sanitizer.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "mime_sanitizer"
+path = "fuzz_targets/mime_sanitizer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "jpeg_scrubber"
+path = "fuzz_targets/jpeg_scrubber.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "png_scrubber"
+path = "fuzz_targets/png_scrubber.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "recipient_target"
+path = "fuzz_targets/recipient_target.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "protocol_parsers"
+path = "fuzz_targets/protocol_parsers.rs"
+test = false
+doc = false

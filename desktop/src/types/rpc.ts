@@ -29,6 +29,7 @@ export interface OverviewDto {
   smtp_auth_token: string | null;
   imap_addr: string | null;
   imap_auth_token: string | null;
+  socks5_proxy: string | null;
 }
 
 export interface MessageSummaryDto {
@@ -145,6 +146,7 @@ export type DesktopRpcRequest =
         public_url?: string;
         smtp_bind?: string;
         imap_bind?: string;
+        socks5_proxy?: string | null;
         epoch_ms?: number;
         quorum_pairs?: string[];
       };
@@ -160,7 +162,7 @@ export type DesktopRpcRequest =
         persist_beacon?: boolean;
         smtp_bind?: string;
         imap_bind?: string;
-        socks5_proxy?: string;
+        socks5_proxy?: string | null;
         epoch_ms?: number;
         quorum_pairs?: string[];
       };
@@ -231,10 +233,15 @@ export type DesktopRpcRequest =
       };
     }
   | { method: "list_contacts"; params: Record<string, never> }
-  | { method: "create_invite"; params: { petname: string; authenticated?: boolean } }
+  | { method: "remove_contact"; params: { petname: string } }
+  | { method: "rename_contact"; params: { from: string; to: string } }
+  | {
+      method: "create_invite";
+      params: { petname: string; authenticated?: boolean; expires_epochs?: number | null };
+    }
   | {
       method: "accept_invite";
-      params: { petname: string; uri_or_url: string; auth_token_hex?: string };
+      params: { petname: string; uri_or_url: string; auth_token_hex?: string | null };
     }
   | { method: "list_quarantined_intros"; params: Record<string, never> }
   | {
@@ -286,26 +293,45 @@ export function setRpcTransportForTests(transport: RpcTransport | null): void {
   customTransport = transport;
 }
 
+/** Resets cached headless bridge bearer token between tests. */
+export function resetBridgeTokenForTests(): void {
+  bridgeBearerToken = null;
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.removeItem("anonmail_bridge_token");
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
 function resolveBridgeBearerToken(): string | null {
+  if (typeof window !== "undefined") {
+    const hash = window.location.hash || "";
+    if (hash.startsWith("#token=")) {
+      let extracted = "";
+      try {
+        extracted = decodeURIComponent(hash.slice("#token=".length)).trim();
+      } catch {
+        extracted = hash.slice("#token=".length).trim();
+      }
+      if (extracted) {
+        bridgeBearerToken = extracted;
+        try {
+          sessionStorage.setItem("anonmail_bridge_token", extracted);
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        } catch {
+          // Ignore restricted storage or history API environments
+        }
+        return bridgeBearerToken;
+      }
+    }
+  }
   if (bridgeBearerToken) {
     return bridgeBearerToken;
   }
   if (typeof window === "undefined") {
     return null;
-  }
-  const hash = window.location.hash || "";
-  if (hash.startsWith("#token=")) {
-    const extracted = decodeURIComponent(hash.slice("#token=".length)).trim();
-    if (extracted) {
-      bridgeBearerToken = extracted;
-      try {
-        sessionStorage.setItem("anonmail_bridge_token", extracted);
-        window.history.replaceState(null, "", window.location.pathname + window.location.search);
-      } catch {
-        // Ignore restricted storage or history API environments
-      }
-      return bridgeBearerToken;
-    }
   }
   try {
     const stored = sessionStorage.getItem("anonmail_bridge_token");
@@ -414,9 +440,23 @@ export const rpc = {
   sendMail: (params: Extract<DesktopRpcRequest, { method: "send_mail" }>["params"]) =>
     rpcExpect({ method: "send_mail", params }, "queued"),
   listContacts: () => rpcExpect({ method: "list_contacts", params: {} }, "contacts"),
-  createInvite: (petname: string, authenticated?: boolean) =>
-    rpcExpect({ method: "create_invite", params: { petname, authenticated } }, "invite_created"),
-  acceptInvite: (petname: string, uri_or_url: string, auth_token_hex?: string) =>
+  removeContact: (petname: string) =>
+    rpcExpect({ method: "remove_contact", params: { petname } }, "unit"),
+  renameContact: (from_petname: string, to_petname: string) =>
+    rpcExpect({ method: "rename_contact", params: { from: from_petname, to: to_petname } }, "unit"),
+  createInvite: (petname: string, authenticated = true, expires_epochs?: number | null) =>
+    rpcExpect(
+      {
+        method: "create_invite",
+        params: {
+          petname,
+          authenticated,
+          ...(expires_epochs !== undefined ? { expires_epochs } : {})
+        }
+      },
+      "invite_created"
+    ),
+  acceptInvite: (petname: string, uri_or_url: string, auth_token_hex?: string | null) =>
     rpcExpect(
       { method: "accept_invite", params: { petname, uri_or_url, auth_token_hex } },
       "unit"

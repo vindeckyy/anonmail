@@ -12,9 +12,28 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 anonmail-crypto = { path = ".." }
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 
 [[bin]]
 name = "invite_uri"
 path = "fuzz_targets/invite_uri.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vdpf_decode_eval"
+path = "fuzz_targets/vdpf_decode_eval.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "purb_open_assemble"
+path = "fuzz_targets/purb_open_assemble.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pir_eval"
+path = "fuzz_targets/pir_eval.rs"
 test = false
 doc = false

@@ -1,3 +1,4 @@
+pub mod elligator2;
 pub mod locked_mem;
 pub mod pir;
 pub mod pq_ratchet;
@@ -9,6 +10,7 @@ pub use pq_ratchet::checked_x25519;
 use thiserror::Error;
 
 pub const PURB_LEN: usize = 4096;
+pub const MIN_DOMAIN_BITS: u8 = 3;
 pub const DEFAULT_DOMAIN_BITS: u8 = 10;
 pub const DEFAULT_NUM_SLOTS: usize = 1 << DEFAULT_DOMAIN_BITS;
 pub const MAX_DOMAIN_BITS: u8 = 14;

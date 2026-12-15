@@ -2,7 +2,7 @@ use crate::{CryptoError, MAX_DOMAIN_BITS, PURB_LEN};
 use core::fmt;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const VDPF_VERIFY_CS_LEN: usize = 64;
@@ -88,6 +88,7 @@ impl Eq for TreeCorrectionWord {}
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VdpfKey {
     pub domain_bits: u8,
+    pub salt: [u8; 16],
     pub root_seed: [u8; 16],
     pub root_t: u8,
     pub tree_cws: Vec<TreeCorrectionWord>,
@@ -100,6 +101,7 @@ impl fmt::Debug for VdpfKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VdpfKey")
             .field("domain_bits", &self.domain_bits)
+            .field("salt", &"[REDACTED]")
             .field("root_seed", &"[REDACTED]")
             .field("root_t", &self.root_t)
             .field("tree_cws_len", &self.tree_cws.len())
@@ -117,7 +119,8 @@ impl PartialEq for VdpfKey {
         {
             return false;
         }
-        let mut eq = self.root_seed.ct_eq(&other.root_seed)
+        let mut eq = self.salt.ct_eq(&other.salt)
+            & self.root_seed.ct_eq(&other.root_seed)
             & self.root_t.ct_eq(&other.root_t)
             & self
                 .payload_cw
@@ -135,10 +138,18 @@ impl PartialEq for VdpfKey {
 
 impl Eq for VdpfKey {}
 
-fn prg_tree(seed: &[u8; 16]) -> (Zeroizing<[u8; 16]>, u8, Zeroizing<[u8; 16]>, u8) {
-    let mut hasher = blake3::Hasher::new_derive_key("nmep-v1-bgi16-tree");
+fn prg_tree(
+    salt: &[u8; 16],
+    level: u8,
+    prefix_idx: usize,
+    seed: &[u8; 16],
+) -> (Zeroizing<[u8; 16]>, u8, Zeroizing<[u8; 16]>, u8) {
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-bgi16-tree"));
+    hasher.update(salt);
+    hasher.update(&[level]);
+    hasher.update(&(prefix_idx as u64).to_le_bytes());
     hasher.update(seed);
-    let mut xof = hasher.finalize_xof();
+    let mut xof = Zeroizing::new(hasher.finalize_xof());
     let mut buf = Zeroizing::new([0u8; 34]);
     xof.fill(&mut *buf);
 
@@ -151,25 +162,30 @@ fn prg_tree(seed: &[u8; 16]) -> (Zeroizing<[u8; 16]>, u8, Zeroizing<[u8; 16]>, u
     (sl, tl, sr, tr)
 }
 
-fn prg_payload(seed: &[u8; 16], out: &mut [u8; PURB_LEN]) {
-    let mut hasher = blake3::Hasher::new_derive_key("nmep-v1-bgi16-payload");
+fn prg_payload(salt: &[u8; 16], leaf_idx: usize, seed: &[u8; 16], out: &mut [u8; PURB_LEN]) {
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-bgi16-payload"));
+    hasher.update(salt);
+    hasher.update(&(leaf_idx as u64).to_le_bytes());
     hasher.update(seed);
-    let mut xof = hasher.finalize_xof();
+    let mut xof = Zeroizing::new(hasher.finalize_xof());
     xof.fill(out);
 }
 
-// Binding t_bit into the 512-bit leaf tag blocks identical-seed multi-slot poisoning and Wagner 4-XOR attacks.
+// Binding salt, leaf_idx, and t_bit into the 512-bit leaf tag blocks multi-target, identical-seed, and 4-XOR attacks.
 fn leaf_proof_hash(
+    salt: &[u8; 16],
     leaf_idx: usize,
     t_bit: u8,
     seed: &[u8; 16],
 ) -> Zeroizing<[u8; VDPF_VERIFY_CS_LEN]> {
-    let mut hasher = blake3::Hasher::new_derive_key("nmep-v1-vdpf-leaf-v2");
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-vdpf-leaf-v2"));
+    hasher.update(salt);
     hasher.update(&(leaf_idx as u64).to_le_bytes());
     hasher.update(&[t_bit & 1]);
     hasher.update(seed);
+    let mut xof = Zeroizing::new(hasher.finalize_xof());
     let mut out = Zeroizing::new([0u8; VDPF_VERIFY_CS_LEN]);
-    hasher.finalize_xof().fill(&mut *out);
+    xof.fill(&mut *out);
     out
 }
 
@@ -213,62 +229,70 @@ impl VdpfKey {
         let root_t1: u8 = 1;
 
         loop {
+            let mut salt = Zeroizing::new([0u8; 16]);
             let mut root_seed0 = Zeroizing::new([0u8; 16]);
             let mut root_seed1 = Zeroizing::new([0u8; 16]);
-            OsRng.fill_bytes(&mut *root_seed0);
-            OsRng.fill_bytes(&mut *root_seed1);
+            OsRng
+                .try_fill_bytes(&mut *salt)
+                .map_err(|_| CryptoError::Rng)?;
+            OsRng
+                .try_fill_bytes(&mut *root_seed0)
+                .map_err(|_| CryptoError::Rng)?;
+            OsRng
+                .try_fill_bytes(&mut *root_seed1)
+                .map_err(|_| CryptoError::Rng)?;
 
             let mut cur_s0 = root_seed0.clone();
             let mut cur_s1 = root_seed1.clone();
             let mut cur_t0 = root_t0;
             let mut cur_t1 = root_t1;
+            let mut prefix_idx: usize = 0;
 
             let mut tree_cws = Vec::with_capacity(domain_bits as usize);
 
             for level in 0..domain_bits {
                 let bit = ((alpha >> (domain_bits - 1 - level)) & 1) as u8;
-                let (s0_l, t0_l, s0_r, t0_r) = prg_tree(&cur_s0);
-                let (s1_l, t1_l, s1_r, t1_r) = prg_tree(&cur_s1);
+                let (s0_l, t0_l, s0_r, t0_r) = prg_tree(&salt, level, prefix_idx, &cur_s0);
+                let (s1_l, t1_l, s1_r, t1_r) = prg_tree(&salt, level, prefix_idx, &cur_s1);
 
-                // Branchless selection avoids leaking secret alpha bits or control bits via timing.
-                let keep_r_mask = 0u8.wrapping_sub(bit);
-                let keep_l_mask = !keep_r_mask;
+                // Constant-time subtle::Choice selection avoids leaking secret alpha or control bits.
+                let keep_right = Choice::from(bit);
 
-                let mut seed_cw = [0u8; 16];
+                let mut seed_cw = Zeroizing::new([0u8; 16]);
                 for i in 0..16 {
-                    let lose_s0 = (s0_r[i] & keep_l_mask) | (s0_l[i] & keep_r_mask);
-                    let lose_s1 = (s1_r[i] & keep_l_mask) | (s1_l[i] & keep_r_mask);
+                    let lose_s0 = u8::conditional_select(&s0_r[i], &s0_l[i], keep_right);
+                    let lose_s1 = u8::conditional_select(&s1_r[i], &s1_l[i], keep_right);
                     seed_cw[i] = lose_s0 ^ lose_s1;
                 }
                 let t_cw_left = (t0_l ^ t1_l ^ bit ^ 1) & 1;
                 let t_cw_right = (t0_r ^ t1_r ^ bit) & 1;
 
                 tree_cws.push(TreeCorrectionWord {
-                    seed_cw,
+                    seed_cw: *seed_cw,
                     t_cw_left,
                     t_cw_right,
                 });
 
-                let t0_mask = 0u8.wrapping_sub(cur_t0 & 1);
-                let t1_mask = 0u8.wrapping_sub(cur_t1 & 1);
+                let t0_choice = Choice::from(cur_t0 & 1);
+                let t1_choice = Choice::from(cur_t1 & 1);
                 for i in 0..16 {
-                    let keep_s0 = (s0_l[i] & keep_l_mask) | (s0_r[i] & keep_r_mask);
-                    let keep_s1 = (s1_l[i] & keep_l_mask) | (s1_r[i] & keep_r_mask);
-                    cur_s0[i] = keep_s0 ^ (seed_cw[i] & t0_mask);
-                    cur_s1[i] = keep_s1 ^ (seed_cw[i] & t1_mask);
+                    let keep_s0 = u8::conditional_select(&s0_l[i], &s0_r[i], keep_right);
+                    let keep_s1 = u8::conditional_select(&s1_l[i], &s1_r[i], keep_right);
+                    cur_s0[i] = keep_s0 ^ u8::conditional_select(&0u8, &seed_cw[i], t0_choice);
+                    cur_s1[i] = keep_s1 ^ u8::conditional_select(&0u8, &seed_cw[i], t1_choice);
                 }
 
-                let not_bit = bit ^ 1;
-                let keep_t0 = (t0_l & not_bit) | (t0_r & bit);
-                let keep_t1 = (t1_l & not_bit) | (t1_r & bit);
-                let t_cw_keep = (t_cw_left & not_bit) | (t_cw_right & bit);
-                cur_t0 = (keep_t0 ^ (cur_t0 & t_cw_keep)) & 1;
-                cur_t1 = (keep_t1 ^ (cur_t1 & t_cw_keep)) & 1;
+                let keep_t0 = u8::conditional_select(&t0_l, &t0_r, keep_right);
+                let keep_t1 = u8::conditional_select(&t1_l, &t1_r, keep_right);
+                let t_cw_keep = u8::conditional_select(&t_cw_left, &t_cw_right, keep_right);
+                cur_t0 = (keep_t0 ^ u8::conditional_select(&0u8, &t_cw_keep, t0_choice)) & 1;
+                cur_t1 = (keep_t1 ^ u8::conditional_select(&0u8, &t_cw_keep, t1_choice)) & 1;
+                prefix_idx = (prefix_idx << 1) | (bit as usize);
             }
 
-            let lp0 = leaf_proof_hash(alpha, cur_t0, &cur_s0);
-            let lp1 = leaf_proof_hash(alpha, cur_t1, &cur_s1);
-            let mut verify_cs = [0u8; VDPF_VERIFY_CS_LEN];
+            let lp0 = leaf_proof_hash(&salt, alpha, cur_t0, &cur_s0);
+            let lp1 = leaf_proof_hash(&salt, alpha, cur_t1, &cur_s1);
+            let mut verify_cs = Zeroizing::new([0u8; VDPF_VERIFY_CS_LEN]);
             for i in 0..VDPF_VERIFY_CS_LEN {
                 verify_cs[i] = lp0[i] ^ lp1[i];
             }
@@ -278,29 +302,31 @@ impl VdpfKey {
 
             let mut pad0 = Zeroizing::new([0u8; PURB_LEN]);
             let mut pad1 = Zeroizing::new([0u8; PURB_LEN]);
-            prg_payload(&cur_s0, &mut pad0);
-            prg_payload(&cur_s1, &mut pad1);
+            prg_payload(&salt, alpha, &cur_s0, &mut pad0);
+            prg_payload(&salt, alpha, &cur_s1, &mut pad1);
 
-            let mut payload_cw = vec![0u8; PURB_LEN];
+            let mut payload_cw = Zeroizing::new(vec![0u8; PURB_LEN]);
             for i in 0..PURB_LEN {
                 payload_cw[i] = pad0[i] ^ pad1[i] ^ payload[i];
             }
 
             let k0 = Self {
                 domain_bits,
+                salt: *salt,
                 root_seed: *root_seed0,
                 root_t: root_t0,
                 tree_cws: tree_cws.clone(),
-                payload_cw: payload_cw.clone(),
-                verify_cs,
+                payload_cw: (*payload_cw).clone(),
+                verify_cs: *verify_cs,
             };
             let k1 = Self {
                 domain_bits,
+                salt: *salt,
                 root_seed: *root_seed1,
                 root_t: root_t1,
                 tree_cws,
-                payload_cw,
-                verify_cs,
+                payload_cw: core::mem::take(&mut *payload_cw),
+                verify_cs: *verify_cs,
             };
             return Ok((k0, k1));
         }
@@ -312,7 +338,9 @@ impl VdpfKey {
         }
         let num_slots = 1usize << domain_bits;
         let mut rand_bytes = Zeroizing::new([0u8; 8]);
-        OsRng.fill_bytes(&mut *rand_bytes);
+        OsRng
+            .try_fill_bytes(&mut *rand_bytes)
+            .map_err(|_| CryptoError::Rng)?;
         let alpha_rand = (u64::from_le_bytes(*rand_bytes) as usize) & (num_slots - 1);
         let zero_payload = [0u8; PURB_LEN];
         Self::generate_write(alpha_rand, domain_bits, &zero_payload)
@@ -320,8 +348,9 @@ impl VdpfKey {
 
     pub fn cw_digest(&self) -> Result<[u8; 32], CryptoError> {
         self.validate()?;
-        let mut hasher = blake3::Hasher::new_derive_key("nmep-v1-vdpf-cw-v2");
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-vdpf-cw-v2"));
         hasher.update(&[self.domain_bits]);
+        hasher.update(&self.salt);
         for cw in &self.tree_cws {
             hasher.update(&cw.seed_cw);
             hasher.update(&[cw.t_cw_left, cw.t_cw_right]);
@@ -339,11 +368,14 @@ impl VdpfKey {
         self.validate()?;
         let num_slots = 1usize << self.domain_bits;
         if out_slab_delta.len() != num_slots {
-            return Err(CryptoError::MalformedVdpfKey);
+            return Err(CryptoError::SlabLengthMismatch {
+                expected: num_slots,
+                actual: out_slab_delta.len(),
+            });
         }
 
         let cw_digest = self.cw_digest()?;
-        let mut pi_hasher = blake3::Hasher::new_derive_key("nmep-v1-vdpf-pi-v2");
+        let mut pi_hasher = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-vdpf-pi-v2"));
         let root_seed = Zeroizing::new(self.root_seed);
         self.eval_recursive(0, 0, root_seed, self.root_t, out_slab_delta, &mut pi_hasher);
         let pi_digest = *pi_hasher.finalize().as_bytes();
@@ -371,31 +403,32 @@ impl VdpfKey {
         out_slab_delta: &mut [[u8; PURB_LEN]],
         pi_hasher: &mut blake3::Hasher,
     ) {
-        let mask = 0u8.wrapping_sub(t_bit & 1);
+        let t_choice = Choice::from(t_bit & 1);
         if level == self.domain_bits as usize {
             let slot = &mut out_slab_delta[prefix_idx];
-            prg_payload(&seed, slot);
+            prg_payload(&self.salt, prefix_idx, &seed, slot);
             for (d, &c) in slot.iter_mut().zip(self.payload_cw.iter()) {
-                *d ^= c & mask;
+                *d ^= u8::conditional_select(&0u8, &c, t_choice);
             }
-            let mut leaf_tag = leaf_proof_hash(prefix_idx, t_bit, &seed);
+            let mut leaf_tag = leaf_proof_hash(&self.salt, prefix_idx, t_bit, &seed);
             for (lt, &cs) in leaf_tag.iter_mut().zip(self.verify_cs.iter()) {
-                *lt ^= cs & mask;
+                *lt ^= u8::conditional_select(&0u8, &cs, t_choice);
             }
             pi_hasher.update(&*leaf_tag);
             return;
         }
 
-        let (mut sl, mut tl, mut sr, mut tr) = prg_tree(&seed);
+        let (mut sl, mut tl, mut sr, mut tr) = prg_tree(&self.salt, level as u8, prefix_idx, &seed);
         drop(seed);
 
         let cw = &self.tree_cws[level];
         for i in 0..16 {
-            sl[i] ^= cw.seed_cw[i] & mask;
-            sr[i] ^= cw.seed_cw[i] & mask;
+            let cw_byte = u8::conditional_select(&0u8, &cw.seed_cw[i], t_choice);
+            sl[i] ^= cw_byte;
+            sr[i] ^= cw_byte;
         }
-        tl ^= cw.t_cw_left & (t_bit & 1);
-        tr ^= cw.t_cw_right & (t_bit & 1);
+        tl ^= u8::conditional_select(&0u8, &cw.t_cw_left, t_choice);
+        tr ^= u8::conditional_select(&0u8, &cw.t_cw_right, t_choice);
 
         let left_idx = prefix_idx << 1;
         let right_idx = left_idx | 1;

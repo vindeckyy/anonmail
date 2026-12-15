@@ -23,6 +23,8 @@ export function ConfirmModal({
 }: ConfirmModalProps) {
   const modalRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
 
   useEffect(() => {
     if (!open) {
@@ -39,7 +41,7 @@ export function ConfirmModal({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        onCancel();
+        onCancelRef.current();
         return;
       }
       if (event.key === "Tab" && modal) {
@@ -66,7 +68,7 @@ export function ConfirmModal({
       document.removeEventListener("keydown", handleKeyDown, true);
       previousFocusRef.current?.focus();
     };
-  }, [open, onCancel]);
+  }, [open]);
 
   if (!open) {
     return null;

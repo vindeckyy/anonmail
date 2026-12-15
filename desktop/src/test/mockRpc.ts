@@ -35,6 +35,8 @@ export interface MockBackendOptions {
 export function createMockRpcBackend(options: MockBackendOptions = {}): {
   transport: RpcTransport;
   calls: DesktopRpcRequest[];
+  forceBackendLock: () => void;
+  pushQuarantinedIntro: (intro: QuarantinedIntroDto) => void;
 } {
   let initialized = options.preInitialized ?? false;
   let outerPass = "primary-pass";
@@ -54,6 +56,7 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
   let smtpAuthToken: string | null = null;
   let imapAddr: string | null = null;
   let imapAuthToken: string | null = null;
+  let socks5Proxy: string | null = null;
   let idSeq = 100;
 
   const partitions: Record<"inner" | "outer", PartitionState> = {
@@ -109,7 +112,8 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
       smtp_addr: unlocked ? smtpAddr : null,
       smtp_auth_token: unlocked ? smtpAuthToken : null,
       imap_addr: unlocked ? imapAddr : null,
-      imap_auth_token: unlocked ? imapAuthToken : null
+      imap_auth_token: unlocked ? imapAuthToken : null,
+      socks5_proxy: unlocked ? socks5Proxy : null
     };
   }
 
@@ -143,8 +147,16 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
         if (!initialized) {
           return { kind: "error", data: { message: "Vault file not found." } };
         }
-        const { vault_path, passphrase, handle, public_url, smtp_bind, imap_bind, epoch_ms } =
-          request.params;
+        const {
+          vault_path,
+          passphrase,
+          handle,
+          public_url,
+          smtp_bind,
+          imap_bind,
+          socks5_proxy,
+          epoch_ms
+        } = request.params;
         vaultPath = vault_path;
         if (passphrase === innerPass) {
           unlocked = true;
@@ -165,6 +177,9 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
           imapAddr = imap_bind;
           imapAuthToken = "mock-imap-session-token-0123456789abcdef";
         }
+        if (socks5_proxy !== undefined) {
+          socks5Proxy = socks5_proxy && socks5_proxy.trim() ? socks5_proxy.trim() : null;
+        }
         if (epoch_ms) epochMs = epoch_ms;
         return { kind: "overview", data: buildOverview() };
       }
@@ -172,10 +187,12 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
       case "lock_vault":
         unlocked = false;
         activeVolume = null;
+        queuedChunks = 0;
+        socks5Proxy = null;
         return { kind: "overview", data: buildOverview() };
 
       case "configure_network": {
-        const { handle, public_url, smtp_bind, imap_bind, epoch_ms } = request.params;
+        const { handle, public_url, smtp_bind, imap_bind, socks5_proxy, epoch_ms } = request.params;
         if (handle) {
           handleName = handle;
           if (!public_url) {
@@ -183,13 +200,26 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
           }
         }
         if (public_url) publicUrl = public_url;
-        if (smtp_bind) {
-          smtpAddr = smtp_bind;
-          smtpAuthToken = "mock-smtp-session-token-0123456789abcdef";
+        if (smtp_bind !== undefined) {
+          if (smtp_bind.trim() === "") {
+            smtpAddr = null;
+            smtpAuthToken = null;
+          } else {
+            smtpAddr = smtp_bind;
+            smtpAuthToken = "mock-smtp-session-token-0123456789abcdef";
+          }
         }
-        if (imap_bind) {
-          imapAddr = imap_bind;
-          imapAuthToken = "mock-imap-session-token-0123456789abcdef";
+        if (imap_bind !== undefined) {
+          if (imap_bind.trim() === "") {
+            imapAddr = null;
+            imapAuthToken = null;
+          } else {
+            imapAddr = imap_bind;
+            imapAuthToken = "mock-imap-session-token-0123456789abcdef";
+          }
+        }
+        if (socks5_proxy !== undefined) {
+          socks5Proxy = socks5_proxy && socks5_proxy.trim() ? socks5_proxy.trim() : null;
         }
         if (epoch_ms) epochMs = epoch_ms;
         return { kind: "overview", data: buildOverview() };
@@ -399,6 +429,34 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
       case "list_contacts":
         return { kind: "contacts", data: { contacts: [...currentPartition().contacts] } };
 
+      case "remove_contact": {
+        const part = currentPartition();
+        const before = part.contacts.length;
+        part.contacts = part.contacts.filter((c) => c.petname !== request.params.petname);
+        if (part.contacts.length === before) {
+          return { kind: "error", data: { message: `Contact '${request.params.petname}' not found.` } };
+        }
+        return { kind: "unit", data: { ok: true } };
+      }
+
+      case "rename_contact": {
+        const part = currentPartition();
+        const from = request.params.from.trim();
+        const to = request.params.to.trim();
+        if (!to) {
+          return { kind: "error", data: { message: "Target petname is required." } };
+        }
+        const existing = part.contacts.find((c) => c.petname === from);
+        if (!existing) {
+          return { kind: "error", data: { message: `Contact '${from}' not found.` } };
+        }
+        if (part.contacts.some((c) => c.petname === to)) {
+          return { kind: "error", data: { message: `Contact '${to}' already exists.` } };
+        }
+        existing.petname = to;
+        return { kind: "unit", data: { ok: true } };
+      }
+
       case "list_quarantined_intros":
         return {
           kind: "quarantined_intros",
@@ -439,6 +497,7 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
 
       case "create_invite": {
         const petname = request.params.petname;
+        const authenticated = request.params.authenticated ?? true;
         currentPartition().contacts.push({
           petname,
           status: "PendingIntro",
@@ -449,7 +508,11 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
         });
         return {
           kind: "invite_created",
-          data: { petname, uri: `nmep1:invite-${petname}-pqbundle`, auth_token_hex: null }
+          data: {
+            petname,
+            uri: `nmep1:invite-${petname}-pqbundle`,
+            auth_token_hex: authenticated ? "a1b2c3d4".repeat(8) : null
+          }
         };
       }
 
@@ -505,7 +568,17 @@ export function createMockRpcBackend(options: MockBackendOptions = {}): {
     }
   };
 
-  return { transport, calls };
+  return {
+    transport,
+    calls,
+    forceBackendLock: () => {
+      unlocked = false;
+      activeVolume = null;
+    },
+    pushQuarantinedIntro: (intro: QuarantinedIntroDto) => {
+      currentPartition().quarantined.push(intro);
+    }
+  };
 }
 
 export function makeSeededMessage(

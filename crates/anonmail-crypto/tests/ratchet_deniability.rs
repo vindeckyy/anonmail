@@ -8,12 +8,18 @@ use anonmail_crypto::{
 
 #[test]
 fn pq_invite_handshake_forward_secrecy_and_deniability() {
-    let (pending, invite_uri) =
-        PendingContactInvite::generate(vec!["127.0.0.1:7100".to_string()]).unwrap();
-
     let intro_epoch = 100u64;
-    let accepted =
-        BilateralRatchet::accept_invite(&invite_uri, intro_epoch, DEFAULT_NUM_SLOTS).unwrap();
+    let (pending, invite_uri, auth_token) =
+        PendingContactInvite::generate(vec!["127.0.0.1:7100".to_string()], intro_epoch).unwrap();
+
+    let accepted = BilateralRatchet::accept_invite_with_options(
+        &invite_uri,
+        intro_epoch,
+        DEFAULT_NUM_SLOTS,
+        "",
+        Some(&auth_token),
+    )
+    .unwrap();
     let mut bob = accepted.ratchet;
     let mut alice = pending
         .complete_from_intro_purb(&accepted.intro_purb, intro_epoch, DEFAULT_NUM_SLOTS)
@@ -152,7 +158,13 @@ fn pq_invite_handshake_forward_secrecy_and_deniability() {
         .expect("recipient-forged PURB must satisfy identical AEAD and dv_mac checks");
     assert_eq!(verified.payload, forged_msg);
     assert_ne!(
-        verified.next_dh_pub, bob.peer_dh_pub,
+        verified.next_dh_pub,
+        bob.peer_dh_pub(),
         "forged PURB must advertise a fresh DH key matching genuine sender distribution"
+    );
+    assert_ne!(
+        verified.next_dh_pub,
+        bob.my_dh_pub(),
+        "forged PURB must never reflect recipient my_dh_pub"
     );
 }

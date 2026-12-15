@@ -1,3 +1,8 @@
+# Action pinning policy: actions currently track major version tags because this
+# hardening pass ran offline without live GitHub commit SHA resolution. Maintainers
+# should pin all `uses:` references to verified 40-char commit SHAs (e.g., via
+# Dependabot or `pinact`) before tagging a public release.
+
 name: Release
 
 on:
@@ -5,18 +10,161 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (must match v<Cargo.toml version>, e.g. v0.3.0)"
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CI: "true"
 
 jobs:
+  verify-release:
+    name: Verify release tag, tests, and supply chain
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.release-meta.outputs.release_tag }}
+      release_version: ${{ steps.release-meta.outputs.release_version }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate release tag and workspace version
+        id: release-meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            echo "::error::Unsupported release trigger (event=${GITHUB_EVENT_NAME}, ref_type=${GITHUB_REF_TYPE})"
+            exit 1
+          fi
+
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '${TAG}': expected vMAJOR.MINOR.PATCH (optional prerelease)"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          WORKSPACE_VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_sec=1; next }
+            /^\[/ { in_sec=0 }
+            in_sec && /^[[:space:]]*version[[:space:]]*=/ {
+              gsub(/.*=[[:space:]]*"/, "");
+              gsub(/".*/, "");
+              print;
+              exit
+            }
+          ' Cargo.toml)"
+
+          if [ -z "${WORKSPACE_VERSION}" ]; then
+            echo "::error::Failed to read [workspace.package].version from Cargo.toml"
+            exit 1
+          fi
+          if [ "${VERSION}" != "${WORKSPACE_VERSION}" ]; then
+            echo "::error::Release tag '${TAG}' (version '${VERSION}') does not match Cargo.toml workspace version '${WORKSPACE_VERSION}'"
+            exit 1
+          fi
+
+          TAURI_VERSION="$(jq -r '.version // empty' crates/anonmail-desktop/tauri.conf.json)"
+          if [ "${VERSION}" != "${TAURI_VERSION}" ]; then
+            echo "::error::Release tag '${TAG}' (version '${VERSION}') does not match tauri.conf.json version '${TAURI_VERSION}'"
+            exit 1
+          fi
+
+          if [ ! -f ".github/release-notes-${TAG}.md" ]; then
+            echo "::error::Missing release notes file .github/release-notes-${TAG}.md"
+            exit 1
+          fi
+
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux Tauri v2 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            patchelf \
+            build-essential
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Audit, test, and build desktop frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix desktop audit --audit-level=moderate
+          npm --prefix desktop ci
+          npm --prefix desktop test
+          npm --prefix desktop run build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Execute workspace test suite
+        run: cargo test --workspace --locked -- --nocapture
+
+      - name: Verify Production Argon2id KDF without fast-test-kdf
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p anonmail-vault --release --no-default-features --locked
+          out_file="$(mktemp)"
+          trap 'rm -f "${out_file}"' EXIT
+          cargo test -p anonmail-vault --release --no-default-features --locked \
+            --test audit_remediation_proofs production_kdf_smoke_test -- --exact --nocapture | tee "${out_file}"
+          grep -q '1 passed; 0 failed' "${out_file}"
+
+      - name: Install cargo-audit and cargo-deny
+        run: cargo install cargo-audit cargo-deny --locked
+
+      - name: Audit Rust dependencies and policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo audit
+          cargo deny --locked check advisories bans licenses sources
+          cargo deny --all-features --locked check advisories bans licenses sources
+
   build-release:
     name: Build release (${{ matrix.label }})
+    needs: verify-release
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
     strategy:
       fail-fast: false
       matrix:
@@ -46,21 +194,11 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Determine release tag and version
-        shell: bash
-        run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="v0.3.0"
-          fi
-          VERSION="${TAG#v}"
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
-
       - name: Install Linux Tauri and packaging dependencies
         if: matrix.platform == 'linux'
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
@@ -73,7 +211,7 @@ jobs:
             file \
             xdg-utils \
             build-essential
-          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
 
       - name: Install Node.js 22
         uses: actions/setup-node@v4
@@ -98,25 +236,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build anonmail CLI binary
-        run: cargo build --release --bin anonmail --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin anonmail --target ${{ matrix.target }}
 
       - name: Build and package Linux release artifacts
         if: matrix.platform == 'linux'
         shell: bash
         run: |
           set -euo pipefail
-          (cd crates/anonmail-desktop && node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles deb,rpm)
-          if (cd crates/anonmail-desktop && NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1 node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles appimage); then
-            echo "AppImage bundle succeeded"
-          else
-            echo "AppImage bundle unavailable on this runner; skipping AppImage"
-          fi
+          (cd crates/anonmail-desktop && node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles deb,rpm -- --locked)
+          (cd crates/anonmail-desktop && NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1 node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles appimage -- --locked)
           mkdir -p release-out stage-bin
           cp "target/${{ matrix.target }}/release/bundle/deb/"*.deb release-out/
           cp "target/${{ matrix.target }}/release/bundle/rpm/"*.rpm release-out/
-          if compgen -G "target/${{ matrix.target }}/release/bundle/appimage/*.AppImage" > /dev/null; then
-            cp "target/${{ matrix.target }}/release/bundle/appimage/"*.AppImage release-out/
-          fi
+          cp "target/${{ matrix.target }}/release/bundle/appimage/"*.AppImage release-out/
           cp "target/${{ matrix.target }}/release/anonmail-desktop" stage-bin/
           cp "target/${{ matrix.target }}/release/anonmail" stage-bin/
           cp README.md SPEC.md LICENSE-MIT LICENSE-APACHE stage-bin/
@@ -130,7 +262,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           Push-Location crates/anonmail-desktop
           try {
-            node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles msi,nsis
+            node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles msi,nsis '--' '--locked'
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
@@ -152,7 +284,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd crates/anonmail-desktop && node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles app,dmg)
+          (cd crates/anonmail-desktop && node ../../desktop/node_modules/@tauri-apps/cli/tauri.js build --ci --target "${{ matrix.target }}" --bundles app,dmg -- --locked)
           mkdir -p release-out stage-bin
           cp "target/${{ matrix.target }}/release/bundle/dmg/"*.dmg release-out/
           COPYFILE_DISABLE=1 tar -C "target/${{ matrix.target }}/release/bundle/macos" -czf \
@@ -181,26 +313,19 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-release
+    needs: [verify-release, build-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Determine release tag and version
-        shell: bash
-        run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -n "${GITHUB_REF_NAME}" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="v0.3.0"
-          fi
-          VERSION="${TAG#v}"
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -217,6 +342,7 @@ jobs:
 
           compgen -G "release-assets/*.deb" > /dev/null
           compgen -G "release-assets/*.rpm" > /dev/null
+          compgen -G "release-assets/*.AppImage" > /dev/null
           test -f "release-assets/anonmail-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
           test -f "release-assets/anonmail-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz"
 
@@ -230,9 +356,15 @@ jobs:
           test -f "release-assets/anonmail-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
           test -f "release-assets/anonmail-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
 
-          (cd release-assets && sha256sum * > ../SHA256SUMS.txt)
+          (cd release-assets && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt)
+          (cd release-assets && sha256sum -c ../SHA256SUMS.txt)
           mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
           cat release-assets/SHA256SUMS.txt
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -242,4 +374,5 @@ jobs:
           body_path: .github/release-notes-${{ env.RELEASE_TAG }}.md
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: release-assets/*

@@ -405,7 +405,8 @@ describe("AnonMail Desktop UI", () => {
             smtp_addr: null,
             smtp_auth_token: null,
             imap_addr: null,
-            imap_auth_token: null
+            imap_auth_token: null,
+            socks5_proxy: null
           }
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -446,7 +447,8 @@ describe("AnonMail Desktop UI", () => {
         smtp_addr: null,
         smtp_auth_token: null,
         imap_addr: null,
-        imap_auth_token: null
+        imap_auth_token: null,
+        socks5_proxy: null
       }
     });
     (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {

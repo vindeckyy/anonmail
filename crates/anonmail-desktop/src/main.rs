@@ -38,7 +38,52 @@ fn resolve_dist_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_dir())
 }
 
+#[cfg(target_os = "linux")]
+fn disable_core_dumps() {
+    // SAFETY: prctl(PR_SET_DUMPABLE, 0) sets a process-wide kernel flag taking integer args.
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn disable_core_dumps() {
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit(RLIMIT_CORE, &zero) disables core dumps on Unix.
+    unsafe {
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
+    }
+}
+
+#[cfg(not(unix))]
+fn disable_core_dumps() {}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 fn main() {
+    disable_core_dumps();
     let cli = Cli::parse();
     let controller = DesktopController::new();
 
@@ -51,8 +96,8 @@ fn main() {
                 HeadlessBridgeServer::bind(bind_addr, controller.clone(), dist_dir).await?;
             let bound = server.local_addr();
             println!("AnonMail headless bridge listening on http://{bound}");
-            if let Some(path) = token_file {
-                server.write_token_file(&path)?;
+            if let Some(ref path) = token_file {
+                server.write_token_file(path)?;
                 println!(
                     "Headless bridge bearer token written (0600) to {}",
                     path.display()
@@ -66,12 +111,15 @@ fn main() {
                 let _ = server.run(shut_rx).await;
             });
 
-            let _ = tokio::signal::ctrl_c().await;
+            wait_for_shutdown_signal().await;
             let _ = shut_tx.send(true);
             let _ = run_task.await;
             let _ = controller
                 .handle(DesktopRpcRequest::LockVault(EmptyParams {}))
                 .await;
+            if let Some(ref path) = token_file {
+                let _ = std::fs::remove_file(path);
+            }
             Ok::<(), String>(())
         });
         if let Err(err) = exit_res {

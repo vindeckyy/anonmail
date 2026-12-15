@@ -8,7 +8,7 @@ import {
   type OverviewDto,
   type QuarantinedIntroDto
 } from "./types/rpc";
-import { isEditableTarget } from "./lib/format";
+import { clearSensitiveClipboard, isEditableTarget } from "./lib/format";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { ContactsView } from "./components/ContactsView";
 import { FloatingCompose, type ComposeDraftState } from "./components/FloatingCompose";
@@ -97,21 +97,97 @@ export function App() {
 
   const [shredModalIds, setShredModalIds] = useState<string[] | null>(null);
   const [shredBusy, setShredBusy] = useState(false);
+  const [lockConfirmOpen, setLockConfirmOpen] = useState(false);
 
   const [notices, setNotices] = useState<ToastNotice[]>([]);
 
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const noticeCounter = useRef(0);
+  const sessionGenRef = useRef(0);
+  const listSeqRef = useRef(0);
+  const contactsSeqRef = useRef(0);
+  const readSeqRef = useRef(0);
+  const heartbeatInFlightRef = useRef(false);
+  const prevUnlockedRef = useRef(false);
+  const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      clearSensitiveClipboard();
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const notify = useCallback((kind: ToastNotice["kind"], message: string) => {
     noticeCounter.current += 1;
     const id = noticeCounter.current;
     setNotices((prev) => [...prev.slice(-2), { id, kind, message }]);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(timer);
       setNotices((prev) => prev.filter((item) => item.id !== id));
     }, 5000);
+    toastTimersRef.current.add(timer);
   }, []);
+
+  const clearSessionState = useCallback(() => {
+    sessionGenRef.current += 1;
+    listSeqRef.current += 1;
+    contactsSeqRef.current += 1;
+    readSeqRef.current += 1;
+    clearSensitiveClipboard();
+    for (const timer of toastTimersRef.current) {
+      clearTimeout(timer);
+    }
+    toastTimersRef.current.clear();
+    setMessages([]);
+    setFolderCounts({});
+    setServerLabels([]);
+    setCustomLabels([]);
+    setContacts([]);
+    setQuarantinedIntros([]);
+    setCheckedIds([]);
+    setSelectedMessageId(null);
+    setSearchQuery("");
+    setLastVaultPath("");
+    setShredModalIds(null);
+    setLockConfirmOpen(false);
+    setMobileShowReader(false);
+    setMobileNavOpen(false);
+    setComposeOpen(false);
+    setComposeInitial({
+      to: "",
+      subject: "",
+      body_text: "",
+      burn_after_read: false,
+      attachments: []
+    });
+    setReaderState({ kind: "empty" });
+    setMessagesError(null);
+    setContactsError(null);
+    setAuthError(null);
+    setNotices([]);
+  }, []);
+
+  const applyOverviewUpdate = useCallback(
+    (next: OverviewDto) => {
+      const wasUnlocked = prevUnlockedRef.current;
+      prevUnlockedRef.current = next.unlocked;
+      if (wasUnlocked && !next.unlocked) {
+        clearSessionState();
+        setHasLockedSession(true);
+      }
+      setOverview(next);
+      if (next.unlocked && next.vault_path) {
+        setLastVaultPath(next.vault_path);
+      }
+    },
+    [clearSessionState]
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -127,22 +203,26 @@ export function App() {
   }, []);
 
   const loadOverview = useCallback(async () => {
+    const gen = sessionGenRef.current;
     try {
       const data = await rpc.getOverview();
-      setOverview(data);
-      if (data.vault_path) {
-        setLastVaultPath(data.vault_path);
+      if (gen !== sessionGenRef.current) {
+        return null;
       }
+      applyOverviewUpdate(data);
       setBootError(null);
       return data;
     } catch (err) {
+      if (gen !== sessionGenRef.current) {
+        return null;
+      }
       const msg = err instanceof Error ? err.message : "Unable to reach AnonMail backend.";
       setBootError(msg);
       return null;
     } finally {
       setInitialLoading(false);
     }
-  }, []);
+  }, [applyOverviewUpdate]);
 
   useEffect(() => {
     void loadOverview();
@@ -151,6 +231,8 @@ export function App() {
   const loadMessages = useCallback(
     async (quiet = false) => {
       if (!overview?.unlocked) return;
+      const gen = sessionGenRef.current;
+      const seq = ++listSeqRef.current;
       if (!quiet) {
         setMessagesLoading(true);
       }
@@ -172,6 +254,9 @@ export function App() {
         if (searchQuery.trim()) params.query = searchQuery.trim();
 
         const payload = await rpc.listMessages(params);
+        if (gen !== sessionGenRef.current || seq !== listSeqRef.current) {
+          return;
+        }
         setMessages(payload.messages);
         setFolderCounts(payload.folder_counts);
         setServerLabels(payload.labels);
@@ -180,11 +265,14 @@ export function App() {
           return prev.filter((id) => valid.has(id));
         });
       } catch (err) {
+        if (gen !== sessionGenRef.current || seq !== listSeqRef.current) {
+          return;
+        }
         setMessagesError(
           err instanceof Error ? err.message : "Could not list encrypted messages."
         );
       } finally {
-        if (!quiet) {
+        if (!quiet && gen === sessionGenRef.current && seq === listSeqRef.current) {
           setMessagesLoading(false);
         }
       }
@@ -194,21 +282,36 @@ export function App() {
 
   const loadContacts = useCallback(async () => {
     if (!overview?.unlocked) return;
+    const gen = sessionGenRef.current;
+    const seq = ++contactsSeqRef.current;
     setContactsLoading(true);
     setContactsError(null);
     try {
       const data = await rpc.listContacts();
+      if (gen !== sessionGenRef.current || seq !== contactsSeqRef.current) {
+        return;
+      }
       setContacts(data.contacts);
       try {
         const q = await rpc.listQuarantinedIntros();
+        if (gen !== sessionGenRef.current || seq !== contactsSeqRef.current) {
+          return;
+        }
         setQuarantinedIntros(q.intros);
       } catch {
-        setQuarantinedIntros([]);
+        if (gen === sessionGenRef.current && seq === contactsSeqRef.current) {
+          setQuarantinedIntros([]);
+        }
       }
     } catch (err) {
+      if (gen !== sessionGenRef.current || seq !== contactsSeqRef.current) {
+        return;
+      }
       setContactsError(err instanceof Error ? err.message : "Could not load contacts.");
     } finally {
-      setContactsLoading(false);
+      if (gen === sessionGenRef.current && seq === contactsSeqRef.current) {
+        setContactsLoading(false);
+      }
     }
   }, [overview?.unlocked]);
 
@@ -234,25 +337,45 @@ export function App() {
   useEffect(() => {
     if (!overview?.unlocked) return;
     const interval = setInterval(async () => {
+      if (heartbeatInFlightRef.current) return;
+      heartbeatInFlightRef.current = true;
+      const gen = sessionGenRef.current;
       try {
         const next = await rpc.getOverview();
+        if (gen !== sessionGenRef.current) {
+          return;
+        }
         const prev = prevOverviewRef.current;
-        const changed =
+        if (!next.unlocked) {
+          applyOverviewUpdate(next);
+          notify("info", "Vault locked and local session state cleared.");
+          return;
+        }
+        const messagesChanged =
           prev &&
           (prev.epoch_now !== next.epoch_now ||
             prev.inbox_unread_count !== next.inbox_unread_count ||
             prev.queued_outbound_chunks !== next.queued_outbound_chunks ||
             prev.contact_count !== next.contact_count);
-        setOverview(next);
-        if (changed) {
+        const contactsChanged =
+          prev &&
+          (prev.contact_count !== next.contact_count ||
+            prev.quarantined_intro_count !== next.quarantined_intro_count);
+        applyOverviewUpdate(next);
+        if (messagesChanged) {
           void loadMessages(true);
+        }
+        if (contactsChanged) {
+          void loadContacts();
         }
       } catch {
         // Keep last known overview on transient poll failures
+      } finally {
+        heartbeatInFlightRef.current = false;
       }
     }, 1500);
     return () => clearInterval(interval);
-  }, [overview?.unlocked, loadMessages]);
+  }, [overview?.unlocked, loadMessages, loadContacts, applyOverviewUpdate, notify]);
 
   const allLabels = useMemo(
     () => Array.from(new Set([...serverLabels, ...customLabels])).sort(),
@@ -266,11 +389,16 @@ export function App() {
 
   const openMessage = useCallback(
     async (msg: MessageSummaryDto, confirmBurn = false) => {
+      const gen = sessionGenRef.current;
+      const seq = ++readSeqRef.current;
       setSelectedMessageId(msg.id_hex);
       setMobileShowReader(true);
       setReaderState({ kind: "loading", meta: msg });
       try {
         const res = await rpc.readMessage(msg.id_hex, confirmBurn);
+        if (gen !== sessionGenRef.current || seq !== readSeqRef.current) {
+          return;
+        }
         if (res.kind === "burn_gate_required") {
           setReaderState({ kind: "burn_gate", meta: res.data.meta });
           return;
@@ -296,8 +424,14 @@ export function App() {
           });
         }
         await loadMessages(true);
+        if (gen !== sessionGenRef.current) {
+          return;
+        }
         await loadOverview();
       } catch (err) {
+        if (gen !== sessionGenRef.current || seq !== readSeqRef.current) {
+          return;
+        }
         setReaderState({
           kind: "error",
           idHex: msg.id_hex,
@@ -310,19 +444,33 @@ export function App() {
 
   const handleConfirmBurnRead = useCallback(
     async (idHex: string) => {
+      const gen = sessionGenRef.current;
+      const seq = ++readSeqRef.current;
       const targetMeta =
         messages.find((m) => m.id_hex === idHex) ||
         (readerState.kind === "burn_gate" ? readerState.meta : undefined);
       setReaderState({ kind: "loading", meta: targetMeta });
       try {
         const res = await rpc.readMessage(idHex, true);
+        if (gen !== sessionGenRef.current || seq !== readSeqRef.current) {
+          return;
+        }
         if (res.kind === "message_detail") {
           setReaderState({ kind: "detail", detail: res.data });
           await loadMessages(true);
+          if (gen !== sessionGenRef.current) {
+            return;
+          }
           await loadOverview();
+          if (gen !== sessionGenRef.current) {
+            return;
+          }
           notify("info", "Burn-on-read message decrypted and shredded on disk.");
         }
       } catch (err) {
+        if (gen !== sessionGenRef.current || seq !== readSeqRef.current) {
+          return;
+        }
         setReaderState({
           kind: "error",
           idHex,
@@ -342,11 +490,12 @@ export function App() {
     setAuthError(null);
     try {
       const next = await rpc.initVault(params);
+      clearSessionState();
+      prevUnlockedRef.current = next.unlocked;
       setOverview(next);
       setLastVaultPath(next.vault_path || params.vault_path);
       setActiveView("mail");
       setMailboxFilter({ kind: "folder", folder: "inbox" });
-      setReaderState({ kind: "empty" });
       notify("success", "Vault initialized and unlocked.");
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Failed to initialize vault.");
@@ -360,11 +509,12 @@ export function App() {
     setAuthError(null);
     try {
       const next = await rpc.unlockVault(params);
+      clearSessionState();
+      prevUnlockedRef.current = next.unlocked;
       setOverview(next);
       setLastVaultPath(next.vault_path || params.vault_path);
       setActiveView("mail");
       setMailboxFilter({ kind: "folder", folder: "inbox" });
-      setReaderState({ kind: "empty" });
       notify("success", "Vault unlocked.");
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Failed to open vault.");
@@ -373,35 +523,16 @@ export function App() {
     }
   };
 
-  const handleLockVault = async () => {
+  const handleLockVault = useCallback(async () => {
     setLocking(true);
+    // Invalidate all in-flight RPC responses immediately so stale plaintext cannot land post-lock.
+    sessionGenRef.current += 1;
+    clearSensitiveClipboard();
     try {
       const next = await rpc.lockVault();
+      clearSessionState();
+      prevUnlockedRef.current = next.unlocked;
       setOverview(next);
-      setMessages([]);
-      setFolderCounts({});
-      setServerLabels([]);
-      setCustomLabels([]);
-      setContacts([]);
-      setQuarantinedIntros([]);
-      setCheckedIds([]);
-      setSelectedMessageId(null);
-      setSearchQuery("");
-      setLastVaultPath("");
-      setShredModalIds(null);
-      setMobileShowReader(false);
-      setMobileNavOpen(false);
-      setComposeOpen(false);
-      setComposeInitial({
-        to: "",
-        subject: "",
-        body_text: "",
-        burn_after_read: false,
-        attachments: []
-      });
-      setReaderState({ kind: "empty" });
-      setAuthError(null);
-      setNotices([]);
       setHasLockedSession(true);
       notify("info", "Vault locked and local session state cleared.");
     } catch (err) {
@@ -409,82 +540,131 @@ export function App() {
     } finally {
       setLocking(false);
     }
-  };
+  }, [clearSessionState, notify]);
+
+  const handleRequestLockVault = useCallback(() => {
+    if (overview && overview.queued_outbound_chunks > 0) {
+      setLockConfirmOpen(true);
+      return;
+    }
+    void handleLockVault();
+  }, [overview, handleLockVault]);
+
+  const handleCloseMobileNav = useCallback(() => {
+    setMobileNavOpen(false);
+  }, []);
+
+  const handleCancelShredModal = useCallback(() => {
+    if (!shredBusy) {
+      setShredModalIds(null);
+    }
+  }, [shredBusy]);
+
+  const handleCancelLockConfirm = useCallback(() => {
+    if (!locking) {
+      setLockConfirmOpen(false);
+    }
+  }, [locking]);
 
   const handleToggleStar = async (meta: MessageSummaryDto) => {
+    const gen = sessionGenRef.current;
     try {
       await rpc.updateMessages({ ids: [meta.id_hex], starred: !meta.starred });
+      if (gen !== sessionGenRef.current) return;
       await loadMessages(true);
-      if (readerState.kind === "detail" && readerState.detail.meta.id_hex === meta.id_hex) {
-        setReaderState({
-          kind: "detail",
-          detail: {
-            ...readerState.detail,
-            meta: { ...readerState.detail.meta, starred: !meta.starred }
-          }
-        });
-      }
+      if (gen !== sessionGenRef.current) return;
+      setReaderState((prev) =>
+        prev.kind === "detail" && prev.detail.meta.id_hex === meta.id_hex
+          ? {
+              kind: "detail",
+              detail: {
+                ...prev.detail,
+                meta: { ...prev.detail.meta, starred: !meta.starred }
+              }
+            }
+          : prev
+      );
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       notify("error", err instanceof Error ? err.message : "Could not update star.");
     }
   };
 
   const handleMarkUnread = async (idHex: string) => {
+    const gen = sessionGenRef.current;
     try {
       await rpc.updateMessages({ ids: [idHex], read: false });
-      if (readerState.kind === "detail" && readerState.detail.meta.id_hex === idHex) {
-        setReaderState({
-          kind: "detail",
-          detail: {
-            ...readerState.detail,
-            meta: { ...readerState.detail.meta, read: false }
-          }
-        });
-      }
+      if (gen !== sessionGenRef.current) return;
+      setReaderState((prev) =>
+        prev.kind === "detail" && prev.detail.meta.id_hex === idHex
+          ? {
+              kind: "detail",
+              detail: {
+                ...prev.detail,
+                meta: { ...prev.detail.meta, read: false }
+              }
+            }
+          : prev
+      );
       await loadMessages(true);
+      if (gen !== sessionGenRef.current) return;
       await loadOverview();
+      if (gen !== sessionGenRef.current) return;
       notify("info", "Marked message unread.");
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       notify("error", err instanceof Error ? err.message : "Could not mark unread.");
     }
   };
 
   const handleMoveFolder = async (idHex: string, folder: MailFolder) => {
+    const gen = sessionGenRef.current;
     try {
       await rpc.updateMessages({ ids: [idHex], folder });
+      if (gen !== sessionGenRef.current) return;
       setReaderState({ kind: "empty" });
       setSelectedMessageId(null);
       setMobileShowReader(false);
       await loadMessages(true);
+      if (gen !== sessionGenRef.current) return;
       await loadOverview();
+      if (gen !== sessionGenRef.current) return;
       notify("success", `Moved message to ${folder}.`);
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       notify("error", err instanceof Error ? err.message : "Could not move message.");
     }
   };
 
   const handleUpdateLabels = async (idHex: string, labels: string[]) => {
+    const gen = sessionGenRef.current;
     try {
       await rpc.updateMessages({ ids: [idHex], labels });
-      if (readerState.kind === "detail" && readerState.detail.meta.id_hex === idHex) {
-        setReaderState({
-          kind: "detail",
-          detail: {
-            ...readerState.detail,
-            meta: { ...readerState.detail.meta, labels }
-          }
-        });
-      }
+      if (gen !== sessionGenRef.current) return;
+      setReaderState((prev) =>
+        prev.kind === "detail" && prev.detail.meta.id_hex === idHex
+          ? {
+              kind: "detail",
+              detail: {
+                ...prev.detail,
+                meta: { ...prev.detail.meta, labels }
+              }
+            }
+          : prev
+      );
       await loadMessages(true);
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       notify("error", err instanceof Error ? err.message : "Could not update labels.");
     }
   };
 
   const handleBulkUpdate = async (patch: { folder?: MailFolder; read?: boolean }) => {
     if (checkedIds.length === 0) return;
+    const gen = sessionGenRef.current;
     try {
       await rpc.updateMessages({ ids: checkedIds, ...patch });
+      if (gen !== sessionGenRef.current) return;
       if (patch.folder && selectedMessageId && checkedIds.includes(selectedMessageId)) {
         setSelectedMessageId(null);
         setReaderState({ kind: "empty" });
@@ -492,30 +672,39 @@ export function App() {
       }
       setCheckedIds([]);
       await loadMessages(true);
+      if (gen !== sessionGenRef.current) return;
       await loadOverview();
+      if (gen !== sessionGenRef.current) return;
       notify("success", "Updated selected messages.");
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       notify("error", err instanceof Error ? err.message : "Bulk update failed.");
     }
   };
 
   const handleConfirmShred = async () => {
     if (!shredModalIds || shredModalIds.length === 0) return;
+    const gen = sessionGenRef.current;
+    const targetIds = shredModalIds;
     setShredBusy(true);
     try {
-      await rpc.burnMessages(shredModalIds);
-      if (selectedMessageId && shredModalIds.includes(selectedMessageId)) {
+      await rpc.burnMessages(targetIds);
+      if (gen !== sessionGenRef.current) return;
+      if (selectedMessageId && targetIds.includes(selectedMessageId)) {
         setSelectedMessageId(null);
         setReaderState({ kind: "empty" });
         setMobileShowReader(false);
       }
-      setCheckedIds((prev) => prev.filter((id) => !shredModalIds.includes(id)));
-      const count = shredModalIds.length;
+      setCheckedIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+      const count = targetIds.length;
       setShredModalIds(null);
       await loadMessages(true);
+      if (gen !== sessionGenRef.current) return;
       await loadOverview();
+      if (gen !== sessionGenRef.current) return;
       notify("success", `Shredded ${count} ${count === 1 ? "message" : "messages"} permanently.`);
     } catch (err) {
+      if (gen !== sessionGenRef.current) return;
       notify("error", err instanceof Error ? err.message : "Could not shred message blocks.");
     } finally {
       setShredBusy(false);
@@ -649,7 +838,7 @@ export function App() {
         mobileNavOpen={mobileNavOpen}
         onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
         menuButtonRef={menuButtonRef}
-        onLockVault={() => void handleLockVault()}
+        onLockVault={handleRequestLockVault}
         locking={locking}
         onNavigateView={(view) => {
           setActiveView(view);
@@ -692,7 +881,7 @@ export function App() {
             collapsed={sidebarCollapsed}
             onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
             mobileOpen={mobileNavOpen}
-            onCloseMobile={() => setMobileNavOpen(false)}
+            onCloseMobile={handleCloseMobileNav}
             mobileTriggerRef={menuButtonRef}
             activeView={activeView}
             onSelectView={(view) => {
@@ -823,7 +1012,7 @@ export function App() {
             {activeView === "network" && (
               <NetworkView
                 overview={overview}
-                onOverviewUpdated={setOverview}
+                onOverviewUpdated={applyOverviewUpdate}
                 onRefreshOverview={() => void loadOverview()}
                 onOpenInbox={() => {
                   setMailboxFilter({ kind: "folder", folder: "inbox" });
@@ -843,7 +1032,7 @@ export function App() {
                 onChangeDensity={setDensity}
                 layoutMode={layoutMode}
                 onChangeLayoutMode={setLayoutMode}
-                onLockVault={() => void handleLockVault()}
+                onLockVault={handleRequestLockVault}
                 onNotify={notify}
               />
             )}
@@ -901,11 +1090,20 @@ export function App() {
         danger
         busy={shredBusy}
         onConfirm={() => void handleConfirmShred()}
-        onCancel={() => {
-          if (!shredBusy) {
-            setShredModalIds(null);
-          }
-        }}
+        onCancel={handleCancelShredModal}
+      />
+
+      <ConfirmModal
+        open={lockConfirmOpen}
+        title="Lock vault with queued outbound messages?"
+        description={`You have ${overview?.queued_outbound_chunks ?? 0} queued outbound PURB ${
+          (overview?.queued_outbound_chunks ?? 0) === 1 ? "chunk" : "chunks"
+        } awaiting epoch transmission. Locking now will discard unsent chunks from volatile memory.`}
+        confirmLabel="Lock and discard queue"
+        danger
+        busy={locking}
+        onConfirm={() => void handleLockVault()}
+        onCancel={handleCancelLockConfirm}
       />
 
       <ToastRegion

@@ -4,18 +4,22 @@ use crate::rpc::{
     ApproveQuarantinedIntroParams, AttachmentInputDto, BurnGateDto, BurnMessagesParams,
     ConfigureNetworkParams, ContactsPayloadDto, CreateInviteParams, DeniabilityProofDto,
     DesktopRpcRequest, DesktopRpcResponse, DraftSavedDto, ErrorDto, InitVaultParams,
-    InviteCreatedDto, ListMessagesParams, MessageAttachmentDto, MessageDetailDto,
-    MessagesPayloadDto, OverviewDto, QuarantinedIntrosPayloadDto, QueuedDto, ReadMessageParams,
-    RejectQuarantinedIntroParams, RemoveContactParams, RenameContactParams, SaveDraftParams,
-    ScrubAttachmentParams, ScrubbedAttachmentDto, SendLoopbackDemoDropParams, SendMailParams,
-    UnitDto, UnlockVaultParams, UpdateMessagesParams,
+    InviteCreatedDto, ListMessagesParams, MessageDetailDto, MessagesPayloadDto, OverviewDto,
+    QuarantinedIntrosPayloadDto, QueuedDto, ReadMessageParams, RejectQuarantinedIntroParams,
+    RemoveContactParams, RenameContactParams, SaveDraftParams, ScrubAttachmentParams,
+    ScrubbedAttachmentDto, SendLoopbackDemoDropParams, SendMailParams, UnitDto, UnlockVaultParams,
+    UpdateMessagesParams,
 };
-use crate::runtime::{DesktopDaemonRuntime, NetworkRuntimeConfig};
+use crate::runtime::{
+    inspect_stored_attachment, queue_mail_for_target, send_loopback_demo_drop_shared,
+    DesktopDaemonRuntime, NetworkRuntimeConfig,
+};
 use anonmail_airlock::{
     ensure_loopback,
     sanitizer::{
-        sanitize_attachment_content_type, sanitize_filename, scrub_jpeg_metadata,
-        scrub_png_metadata, SanitizedAttachment, SanitizedEnvelope,
+        is_active_attachment, sanitize_attachment_content_type, sanitize_filename,
+        scrub_jpeg_metadata, scrub_png_metadata, SanitizedAttachment, SanitizedEnvelope,
+        MAX_ATTACHMENTS,
     },
 };
 use anonmail_crypto::{
@@ -24,10 +28,9 @@ use anonmail_crypto::{
     DEFAULT_DOMAIN_BITS, DEFAULT_NUM_SLOTS,
 };
 use anonmail_daemon::{
-    clearnet::{fetch_clearnet_beacon_with_options, parse_clearnet_recipient},
+    clearnet::{fetch_clearnet_beacon_verified, parse_clearnet_recipient},
     engine::DEFAULT_EPOCH_MS,
     quorum_server::{current_unix_ms, epoch_from_unix_ms},
-    wire::format_pinned_endpoint,
 };
 use anonmail_vault::{
     ContactState, DeniableVault, DraftMessageInput, KdfPreset, MailFolder, MessageFilter,
@@ -45,6 +48,9 @@ use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+/// Upfront PURB payload budget (~3.8 MiB, safely under MAX_CHUNKS_PER_MSG * PURB_CHUNK_CAPACITY).
+pub const MAX_PURB_PAYLOAD_BYTES: usize = 3_800_000;
 
 struct ControllerState {
     default_vault_path: String,
@@ -122,9 +128,6 @@ impl DesktopController {
     }
 
     async fn init_vault(&self, params: InitVaultParams) -> Result<DesktopRpcResponse, String> {
-        let path = validate_new_vault_path(&params.vault_path)?;
-        let vault_path_str = path.to_string_lossy().into_owned();
-
         let outer = Zeroizing::new(params.outer_pass.clone());
         let inner = Zeroizing::new(params.inner_pass.clone());
         if outer.is_empty() || inner.is_empty() {
@@ -136,7 +139,12 @@ impl DesktopController {
 
         let kdf = resolve_kdf_preset(params.fast_kdf)?;
 
+        // Hold controller lock across path validation + atomic create_new vault init to prevent
+        // concurrent init_vault races on the same path (DESK-09).
         let mut guard = self.inner.lock().await;
+        let path = validate_new_vault_path(&params.vault_path)?;
+        let vault_path_str = path.to_string_lossy().into_owned();
+
         if let Some(old_rt) = guard.runtime.take() {
             old_rt.shutdown_and_drop().await;
         }
@@ -145,9 +153,23 @@ impl DesktopController {
         let vault = tokio::task::spawn_blocking(move || -> Result<DeniableVault, String> {
             if let Some(parent) = init_path.parent() {
                 if !parent.as_os_str().is_empty() {
+                    let existed = parent.exists();
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("failed creating vault directory: {e}"))?;
+                    #[cfg(unix)]
+                    if !existed {
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
                 }
+            }
+            if std::fs::symlink_metadata(&init_path).is_ok() {
+                return Err(format!(
+                    "refusing to overwrite existing file at {}; choose a new .vault path",
+                    init_path.display()
+                ));
             }
             DeniableVault::init(
                 &init_path,
@@ -168,7 +190,9 @@ impl DesktopController {
         .map_err(|e| format!("vault initialization task failed: {e}"))??;
 
         let net_cfg = NetworkRuntimeConfig::default();
-        let rt = DesktopDaemonRuntime::start(vault, vault_path_str, net_cfg).await?;
+        let rt = DesktopDaemonRuntime::start(vault, vault_path_str, net_cfg)
+            .await
+            .map_err(|err| err.1)?;
         guard.runtime = Some(rt);
         Ok(DesktopRpcResponse::Overview(build_overview(&guard)?))
     }
@@ -189,14 +213,20 @@ impl DesktopController {
             return Err("passphrase is required".to_string());
         }
         let path = PathBuf::from(&vault_path_str);
-        if !path.exists() {
-            return Err(format!("vault file not found at {}", path.display()));
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|_| format!("vault file not found at {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err("refusing to open vault through a symlink".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("vault_path must point to a regular file".to_string());
         }
 
         // Keep HTTP gateway, SMTP, and IMAP airlocks disabled unless explicitly configured.
         let http_bind = parse_optional_socket(params.http_bind.as_deref())?;
         let smtp_bind = parse_optional_loopback(params.smtp_bind.as_deref())?;
         let imap_bind = parse_optional_loopback(params.imap_bind.as_deref())?;
+        let socks5_proxy = parse_optional_socket(params.socks5_proxy.as_deref())?;
         let quorum_pairs = match params.quorum_pairs {
             Some(ref inputs) if !inputs.is_empty() => parse_quorum_pair_inputs(inputs)?,
             _ => Vec::new(),
@@ -221,10 +251,12 @@ impl DesktopController {
             .map(str::trim)
             .filter(|h| !h.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| vault.handle_beacon().map(|b| b.handle.clone()))
+            .or_else(|| vault.primary_handle_beacon().map(|b| b.handle.clone()))
             .unwrap_or_else(|| "desktop".to_string());
 
         let epoch_ms = params.epoch_ms.unwrap_or(DEFAULT_EPOCH_MS).max(50);
+        let has_beacon_polling = http_bind.is_some() || !vault.handle_beacons().is_empty();
+        let pir_batches_per_epoch = if has_beacon_polling { 4 } else { 2 };
 
         let net_cfg = NetworkRuntimeConfig {
             handle,
@@ -238,14 +270,16 @@ impl DesktopController {
             public_quorum_urls: Vec::new(),
             smtp_bind,
             imap_bind,
-            socks5_proxy: None,
+            socks5_proxy,
             epoch_ms,
             domain_bits: DEFAULT_DOMAIN_BITS,
             quorum_pairs,
             persist_beacon: false,
-            pir_batches_per_epoch: 2,
+            pir_batches_per_epoch,
         };
-        let rt = DesktopDaemonRuntime::start(vault, vault_path_str, net_cfg).await?;
+        let rt = DesktopDaemonRuntime::start(vault, vault_path_str, net_cfg)
+            .await
+            .map_err(|err| err.1)?;
         guard.runtime = Some(rt);
         Ok(DesktopRpcResponse::Overview(build_overview(&guard)?))
     }
@@ -276,14 +310,35 @@ impl DesktopController {
             .take()
             .ok_or_else(|| "vault is locked".to_string())?;
         let vault_path = old_rt.vault_path.clone();
-        let vault = old_rt.shutdown_and_take_vault().await?;
+        let (vault, preserved) = old_rt.shutdown_and_take_vault_with_state().await?;
 
-        match DesktopDaemonRuntime::start(vault, vault_path, next_cfg).await {
+        match DesktopDaemonRuntime::start_with_preserved(
+            vault,
+            vault_path.clone(),
+            next_cfg,
+            preserved,
+        )
+        .await
+        {
             Ok(new_rt) => {
                 guard.runtime = Some(new_rt);
                 Ok(DesktopRpcResponse::Overview(build_overview(&guard)?))
             }
-            Err(e) => Err(format!("failed applying network config: {e}")),
+            Err(boxed_err) => {
+                let (recovered_vault, preserved_back, err) = *boxed_err;
+                // Restore previous working runtime so a bad bind/config never silently drops the vault (DESK-04).
+                if let Ok(restored) = DesktopDaemonRuntime::start_with_preserved(
+                    recovered_vault,
+                    vault_path,
+                    current_cfg,
+                    preserved_back,
+                )
+                .await
+                {
+                    guard.runtime = Some(restored);
+                }
+                Err(format!("failed applying network config: {err}"))
+            }
         }
     }
 
@@ -315,12 +370,9 @@ impl DesktopController {
             query: params.query,
         };
 
-        let v = rt
+        let res = rt
             .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
-        let res = v.list_messages_filtered(&filter);
+            .with_vault(|v| Ok(v.list_messages_filtered(&filter)))?;
 
         Ok(DesktopRpcResponse::Messages(MessagesPayloadDto {
             messages: res.messages.iter().map(meta_to_summary).collect(),
@@ -338,62 +390,62 @@ impl DesktopController {
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
 
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
-        let meta = v
-            .get_message_meta(&id)
-            .cloned()
-            .ok_or_else(|| "message not found".to_string())?;
+        rt.shared.with_vault_mut(|v| {
+            let meta = v
+                .get_message_meta(&id)
+                .cloned()
+                .ok_or_else(|| "message not found".to_string())?;
 
-        let is_draft = meta.folder == MailFolder::Drafts;
-        if !is_draft && meta.burn_after_read && !params.confirm_burn {
-            return Ok(DesktopRpcResponse::BurnGateRequired(BurnGateDto {
-                meta: meta_to_summary(&meta),
-            }));
-        }
+            let is_draft = meta.folder == MailFolder::Drafts;
+            if !is_draft && meta.burn_after_read && !params.confirm_burn {
+                return Ok(DesktopRpcResponse::BurnGateRequired(BurnGateDto {
+                    meta: meta_to_summary(&meta),
+                }));
+            }
 
-        let trigger_burn = !is_draft && meta.burn_after_read && params.confirm_burn;
-        let (mut read_meta, body, burned_now) = v
-            .read_message(&id, trigger_burn)
-            .map_err(|e| e.to_string())?;
-        if burned_now {
-            read_meta.read = true;
-        }
-        let mut summary = meta_to_summary(&read_meta);
-        summary.subject = body.subject.clone();
+            let trigger_burn = !is_draft && meta.burn_after_read && params.confirm_burn;
+            let (mut read_meta, body, burned_now) = v
+                .read_message(&id, trigger_burn)
+                .map_err(|e| e.to_string())?;
+            if burned_now {
+                read_meta.read = true;
+            }
+            let mut summary = meta_to_summary(&read_meta);
+            summary.subject = body.subject.clone();
 
-        let attachments = body
-            .attachments
-            .iter()
-            .enumerate()
-            .map(|(idx, a)| inspect_stored_attachment(a, idx + 1))
-            .collect();
+            let attachments = body
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(idx, a)| inspect_stored_attachment(a, idx + 1))
+                .collect();
 
-        let security_summary = if is_draft {
-            "Encrypted locally in vault with XChaCha20-Poly1305.".to_string()
-        } else if burned_now {
-            "Verified XChaCha20-Poly1305 AEAD, PQ ratchet, and designated-verifier MAC; vault blocks shredded with OS CSPRNG.".to_string()
-        } else {
-            "Verified XChaCha20-Poly1305 AEAD, PQ ratchet, and designated-verifier MAC; stored encrypted at rest.".to_string()
-        };
+            let security_summary = if is_draft {
+                "Encrypted locally in vault with XChaCha20-Poly1305.".to_string()
+            } else if burned_now {
+                "Verified XChaCha20-Poly1305 AEAD, PQ ratchet, and designated-verifier MAC; vault blocks shredded with OS CSPRNG.".to_string()
+            } else {
+                "Verified XChaCha20-Poly1305 AEAD, PQ ratchet, and designated-verifier MAC; stored encrypted at rest.".to_string()
+            };
 
-        Ok(DesktopRpcResponse::MessageDetail(MessageDetailDto {
-            meta: summary,
-            to_target: read_meta.to_target.clone(),
-            body_text: body.body_text.clone(),
-            attachments,
-            burned_now,
-            security_summary,
-        }))
+            Ok(DesktopRpcResponse::MessageDetail(MessageDetailDto {
+                meta: summary,
+                to_target: read_meta.to_target.clone(),
+                body_text: body.body_text.clone(),
+                attachments,
+                burned_now,
+                security_summary,
+            }))
+        })
     }
 
     async fn update_messages(
         &self,
         params: UpdateMessagesParams,
     ) -> Result<DesktopRpcResponse, String> {
+        if params.ids.is_empty() {
+            return Err("at least one message id is required".to_string());
+        }
         let mut decoded_ids = Vec::with_capacity(params.ids.len());
         for hex_id in &params.ids {
             let id = hex_decode_16(hex_id)
@@ -413,24 +465,27 @@ impl DesktopController {
             .runtime
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
 
-        v.update_messages(
-            &decoded_ids,
-            &MessageUpdate {
-                folder,
-                starred: params.starred,
-                read: params.read,
-                labels: params.labels,
-            },
-        )
-        .map_err(|e| e.to_string())?;
-
-        Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
+        rt.shared.with_vault_mut(|v| {
+            // Reject updates targeting shredded/non-existent messages instead of returning false ok (DESK-16).
+            if decoded_ids
+                .iter()
+                .any(|id| v.get_message_meta(id).is_none())
+            {
+                return Err("message not found or already burned".to_string());
+            }
+            v.update_messages(
+                &decoded_ids,
+                &MessageUpdate {
+                    folder,
+                    starred: params.starred,
+                    read: params.read,
+                    labels: params.labels,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
+        })
     }
 
     async fn burn_messages(
@@ -449,16 +504,13 @@ impl DesktopController {
             .runtime
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
 
-        for id in decoded_ids {
-            v.burn_message(&id).map_err(|e| e.to_string())?;
-        }
-        Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
+        rt.shared.with_vault_mut(|v| {
+            for id in decoded_ids {
+                v.burn_message(&id).map_err(|e| e.to_string())?;
+            }
+            Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
+        })
     }
 
     async fn save_draft(&self, params: SaveDraftParams) -> Result<DesktopRpcResponse, String> {
@@ -466,7 +518,11 @@ impl DesktopController {
             None | Some("") => None,
             Some(s) => Some(hex_decode_16(s).ok_or_else(|| "invalid draft_id_hex".to_string())?),
         };
-        let (attachments, _) = decode_and_scrub_attachments(&params.attachments, false)?;
+        let (attachments, _) = decode_and_scrub_attachments(
+            &params.attachments,
+            false,
+            params.subject.len().saturating_add(params.body_text.len()),
+        )?;
 
         let guard = self.inner.lock().await;
         let rt = guard
@@ -475,13 +531,8 @@ impl DesktopController {
             .ok_or_else(|| "vault is locked".to_string())?;
         let epoch_utc = epoch_from_unix_ms(current_unix_ms(), rt.shared.epoch_ms);
 
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
-        let saved_id = v
-            .save_or_update_draft(DraftMessageInput {
+        let saved_id = rt.shared.with_vault_mut(|v| {
+            v.save_or_update_draft(DraftMessageInput {
                 draft_id,
                 to_target: params.to,
                 epoch_utc,
@@ -492,7 +543,8 @@ impl DesktopController {
                     attachments,
                 },
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+        })?;
 
         Ok(DesktopRpcResponse::DraftSaved(DraftSavedDto {
             id_hex: hex_encode(&saved_id),
@@ -508,8 +560,11 @@ impl DesktopController {
             None | Some("") => None,
             Some(s) => Some(hex_decode_16(s).ok_or_else(|| "invalid draft_id_hex".to_string())?),
         };
-        let (vault_atts, sanitized_flags) =
-            decode_and_scrub_attachments(&params.attachments, true)?;
+        let (vault_atts, sanitized_flags) = decode_and_scrub_attachments(
+            &params.attachments,
+            true,
+            params.subject.len().saturating_add(params.body_text.len()),
+        )?;
         let sanitized_atts: Vec<SanitizedAttachment> = vault_atts
             .iter()
             .zip(sanitized_flags)
@@ -521,12 +576,16 @@ impl DesktopController {
             })
             .collect();
 
-        let guard = self.inner.lock().await;
-        let rt = guard
-            .runtime
-            .as_ref()
-            .ok_or_else(|| "vault is locked".to_string())?;
-        let cur_epoch = epoch_from_unix_ms(current_unix_ms(), rt.shared.epoch_ms);
+        // Snapshot Arc<RuntimeShared> and drop controller mutex BEFORE any clearnet HTTP await (DESK-07).
+        let (shared, cur_epoch) = {
+            let guard = self.inner.lock().await;
+            let rt = guard
+                .runtime
+                .as_ref()
+                .ok_or_else(|| "vault is locked".to_string())?;
+            let ep = epoch_from_unix_ms(current_unix_ms(), rt.shared.epoch_ms);
+            (rt.shared.clone(), ep)
+        };
 
         let env = SanitizedEnvelope {
             subject: params.subject.clone(),
@@ -536,30 +595,29 @@ impl DesktopController {
             burn_after_read: params.burn_after_read,
         };
 
-        let (msg_id, chunks, resolved_petname) = rt.queue_outbound_mail(to_trimmed, env).await?;
+        let (msg_id, chunks, resolved_petname) =
+            queue_mail_for_target(&shared, to_trimmed, env).await?;
 
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
-        v.record_sent_message(SentMessageInput {
-            id: msg_id,
-            petname: resolved_petname,
-            to_target: to_trimmed.to_string(),
-            epoch_utc: cur_epoch,
-            burn_after_read: params.burn_after_read,
-            body: VaultMessageBody {
-                subject: params.subject,
-                body_text: params.body_text,
-                attachments: vault_atts,
-            },
-        })
-        .map_err(|e| e.to_string())?;
+        shared.with_vault_mut(|v| {
+            v.record_sent_message(SentMessageInput {
+                id: msg_id,
+                petname: resolved_petname,
+                to_target: to_trimmed.to_string(),
+                epoch_utc: cur_epoch,
+                burn_after_read: params.burn_after_read,
+                body: VaultMessageBody {
+                    subject: params.subject,
+                    body_text: params.body_text,
+                    attachments: vault_atts,
+                },
+            })
+            .map_err(|e| e.to_string())?;
 
-        if let Some(id) = draft_id {
-            let _ = v.delete_draft(&id);
-        }
+            if let Some(id) = draft_id {
+                let _ = v.delete_draft(&id);
+            }
+            Ok(())
+        })?;
 
         Ok(DesktopRpcResponse::Queued(QueuedDto {
             msg_id_hex: hex_encode(&msg_id),
@@ -622,18 +680,15 @@ impl DesktopController {
         &self,
         params: RemoveContactParams,
     ) -> Result<DesktopRpcResponse, String> {
+        let petname = validate_contact_petname(&params.petname)?;
         let guard = self.inner.lock().await;
         let rt = guard
             .runtime
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
-        let petname = params.petname.trim();
-        v.remove_contact(petname).map_err(|e| e.to_string())?;
+        rt.shared
+            .with_vault_mut(|v| v.remove_contact(petname).map_err(|e| e.to_string()))?;
+        rt.purge_contact_volatile_state(petname);
         Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
     }
 
@@ -641,19 +696,16 @@ impl DesktopController {
         &self,
         params: RenameContactParams,
     ) -> Result<DesktopRpcResponse, String> {
+        let from = validate_contact_petname(&params.from)?;
+        let to = validate_contact_petname(&params.to)?;
         let guard = self.inner.lock().await;
         let rt = guard
             .runtime
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
-        let from = params.from.trim();
-        let to = params.to.trim();
-        v.rename_contact(from, to).map_err(|e| e.to_string())?;
+        rt.shared
+            .with_vault_mut(|v| v.rename_contact(from, to).map_err(|e| e.to_string()))?;
+        rt.rename_contact_volatile_state(from, to);
         Ok(DesktopRpcResponse::Unit(UnitDto { ok: true }))
     }
 
@@ -661,9 +713,9 @@ impl DesktopController {
         &self,
         params: CreateInviteParams,
     ) -> Result<DesktopRpcResponse, String> {
-        let petname = params.petname.trim().to_string();
-        if petname.is_empty() {
-            return Err("petname is required".to_string());
+        let petname = validate_contact_petname(&params.petname)?.to_string();
+        if let Some(0) = params.expires_epochs {
+            return Err("expires_epochs must be at least 1".to_string());
         }
 
         let guard = self.inner.lock().await;
@@ -672,42 +724,46 @@ impl DesktopController {
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
 
-        let hints: Vec<String> = rt
-            .shared
-            .quorum_pairs
-            .iter()
-            .map(|q| {
-                format!(
-                    "{},{}",
-                    format_pinned_endpoint(&q.peer0_addr, &q.peer0_pubkey),
-                    format_pinned_endpoint(&q.peer1_addr, &q.peer1_pubkey)
+        // Key-only canonical quorum hints (never leak raw local addresses / 127.0.0.1:port).
+        let hints = rt.shared.pinned_quorum_hints();
+        let now_ep = epoch_from_unix_ms(current_unix_ms(), rt.shared.epoch_ms);
+        // Private invites default to authenticated + bounded TTL (DESK-12 / M-05).
+        let authenticated = params.authenticated.unwrap_or(true);
+        let (pending, uri, auth_token_hex) = if authenticated {
+            let (p, u, tok) = match params.expires_epochs {
+                Some(ttl) => PendingContactInvite::generate_authenticated(
+                    hints.clone(),
+                    Some(now_ep.saturating_add(ttl)),
                 )
-            })
-            .collect();
-        let (pending, uri, auth_token_hex) = if params.authenticated.unwrap_or(false) {
-            let (p, u, tok) = PendingContactInvite::generate_authenticated(hints.clone())
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?,
+                None => PendingContactInvite::generate(hints.clone(), now_ep)
+                    .map_err(|e| e.to_string())?,
+            };
             (p, u, Some(hex_encode(&*tok)))
         } else {
-            let (p, u) =
-                PendingContactInvite::generate(hints.clone()).map_err(|e| e.to_string())?;
+            let expires = params.expires_epochs.map(|ttl| now_ep.saturating_add(ttl));
+            let (p, u) = PendingContactInvite::generate_public_beacon(hints.clone(), expires)
+                .map_err(|e| e.to_string())?;
             (p, u, None)
         };
-        let now_ep = epoch_from_unix_ms(current_unix_ms(), rt.shared.epoch_ms);
 
-        let mut v = rt
-            .shared
-            .vault
-            .lock()
-            .map_err(|_| "vault lock poisoned".to_string())?;
-        v.upsert_contact(VaultContact {
-            petname: petname.clone(),
-            state: ContactState::PendingIntro(pending),
-            quorum_hints: hints,
-            created_epoch: now_ep,
-            last_sync_epoch: now_ep,
-        })
-        .map_err(|e| e.to_string())?;
+        rt.shared.with_vault_mut(|v| {
+            if let Some(existing) = v.get_contact(&petname) {
+                if matches!(existing.state, ContactState::Active(_)) {
+                    return Err(format!(
+                        "contact '{petname}' is already active; remove or rename it before creating a new invite"
+                    ));
+                }
+            }
+            v.upsert_contact(VaultContact {
+                petname: petname.clone(),
+                state: ContactState::PendingIntro(pending),
+                quorum_hints: hints,
+                created_epoch: now_ep,
+                last_sync_epoch: now_ep,
+            })
+            .map_err(|e| e.to_string())
+        })?;
 
         Ok(DesktopRpcResponse::InviteCreated(InviteCreatedDto {
             petname,
@@ -720,9 +776,9 @@ impl DesktopController {
         &self,
         params: AcceptInviteParams,
     ) -> Result<DesktopRpcResponse, String> {
-        let petname = params.petname.trim().to_string();
+        let petname = validate_contact_petname(&params.petname)?.to_string();
         let uri_or_url = params.uri_or_url.trim().to_string();
-        if petname.is_empty() || uri_or_url.is_empty() {
+        if uri_or_url.is_empty() {
             return Err("petname and invite URI or URL are required".to_string());
         }
         let auth_token = match params.auth_token_hex.as_deref().map(str::trim) {
@@ -734,16 +790,27 @@ impl DesktopController {
             }
         };
 
-        let (socks5_proxy, sender_alias, own_beacon_url) = {
+        let (socks5_proxy, sender_alias, own_beacon_url, cur_epoch) = {
             let guard = self.inner.lock().await;
             let rt = guard
                 .runtime
                 .as_ref()
                 .ok_or_else(|| "vault is locked".to_string())?;
+            rt.shared.with_vault(|v| {
+                if let Some(existing) = v.get_contact(&petname) {
+                    if matches!(existing.state, ContactState::Active(_)) {
+                        return Err(format!(
+                            "contact '{petname}' already exists; choose a different petname"
+                        ));
+                    }
+                }
+                Ok(())
+            })?;
             (
                 rt.shared.socks5_proxy,
                 rt.shared.my_alias_hint(),
                 rt.beacon_url.clone(),
+                epoch_from_unix_ms(current_unix_ms(), rt.shared.epoch_ms),
             )
         };
 
@@ -751,10 +818,11 @@ impl DesktopController {
         let is_clearnet = maybe_parsed.is_some();
         let resolved_uri = if let Some(parsed) = maybe_parsed {
             let allow_loopback = own_beacon_url.as_deref() == Some(parsed.beacon_url.as_str());
-            let beacon = fetch_clearnet_beacon_with_options(
+            let beacon = fetch_clearnet_beacon_verified(
                 &parsed.beacon_url,
                 socks5_proxy,
                 allow_loopback,
+                Some(cur_epoch),
             )
             .await
             .map_err(|e| format!("clearnet beacon lookup failed: {e}"))?;
@@ -763,13 +831,38 @@ impl DesktopController {
             uri_or_url
         };
 
-        PendingContactInvite::parse_invite_uri(&resolved_uri).map_err(|e| e.to_string())?;
+        let bundle =
+            PendingContactInvite::parse_invite_uri(&resolved_uri).map_err(|e| e.to_string())?;
+        if bundle.requires_auth_token && auth_token.is_none() {
+            return Err("this invite requires an out-of-band 64-char hex auth token".to_string());
+        }
+        if let Some(exp) = bundle.expires_epoch {
+            if cur_epoch > exp {
+                return Err(format!("invite URI expired at epoch {exp}"));
+            }
+        }
 
         let guard = self.inner.lock().await;
         let rt = guard
             .runtime
             .as_ref()
             .ok_or_else(|| "vault is locked".to_string())?;
+        if !rt.shared.recipient_pairs_reachable(&bundle.quorum_hints) {
+            return Err(
+                "invite quorum pairs do not match configured quorum pairs (order or pinned keys mismatch)"
+                    .to_string(),
+            );
+        }
+        rt.shared.with_vault(|v| {
+            if let Some(existing) = v.get_contact(&petname) {
+                if matches!(existing.state, ContactState::Active(_)) {
+                    return Err(format!(
+                        "contact '{petname}' already exists; choose a different petname"
+                    ));
+                }
+            }
+            Ok(())
+        })?;
         let alias = if is_clearnet {
             sender_alias
         } else {
@@ -799,19 +892,31 @@ impl DesktopController {
             return Err("subject and body_text must not be empty".to_string());
         }
 
-        let guard = self.inner.lock().await;
-        let rt = guard
-            .runtime
-            .as_ref()
-            .ok_or_else(|| "vault is locked".to_string())?;
-        let (msg_id_hex, chunks) = rt
-            .send_loopback_demo_drop(
-                &params.sender_alias,
-                &params.subject,
-                &params.body_text,
-                params.burn_after_read,
-            )
-            .await?;
+        // Snapshot shared runtime and drop controller lock BEFORE multi-epoch awaits (DESK-07).
+        let (shared, shutdown_rx) = {
+            let guard = self.inner.lock().await;
+            let rt = guard
+                .runtime
+                .as_ref()
+                .ok_or_else(|| "vault is locked".to_string())?;
+            if !rt.embedded_local {
+                return Err(
+                    "loopback test drops are only permitted on the embedded local quorum pair"
+                        .to_string(),
+                );
+            }
+            (rt.shared.clone(), rt.shutdown_subscribe())
+        };
+
+        let (msg_id_hex, chunks) = send_loopback_demo_drop_shared(
+            shared,
+            shutdown_rx,
+            &params.sender_alias,
+            &params.subject,
+            &params.body_text,
+            params.burn_after_read,
+        )
+        .await?;
 
         Ok(DesktopRpcResponse::Queued(QueuedDto { msg_id_hex, chunks }))
     }
@@ -823,6 +928,20 @@ pub async fn desktop_rpc(
     request: DesktopRpcRequest,
 ) -> Result<DesktopRpcResponse, String> {
     Ok(state.handle(request).await)
+}
+
+fn validate_contact_petname(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("petname is required".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("petname exceeds 128-byte limit".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("petname must not contain control characters".to_string());
+    }
+    Ok(trimmed)
 }
 
 fn resolve_kdf_preset(fast_kdf: Option<bool>) -> Result<KdfPreset, String> {
@@ -898,6 +1017,7 @@ fn build_overview(guard: &ControllerState) -> Result<OverviewDto, String> {
             smtp_auth_token: None,
             imap_addr: None,
             imap_auth_token: None,
+            socks5_proxy: None,
         })
     }
 }
@@ -1007,15 +1127,23 @@ fn merge_network_config(
             next.imap_bind = Some(addr);
         }
     }
-    if let Some(socks_raw) = params.socks5_proxy {
-        let trimmed = socks_raw.trim();
-        if trimmed.is_empty() {
-            next.socks5_proxy = None;
-        } else {
-            let addr = trimmed
-                .parse::<SocketAddr>()
-                .map_err(|e| format!("invalid socks5_proxy '{trimmed}': {e}"))?;
-            next.socks5_proxy = Some(addr);
+    if let Some(socks_opt) = params.socks5_proxy {
+        match socks_opt {
+            None => next.socks5_proxy = None,
+            Some(socks_raw) => {
+                let trimmed = socks_raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("off")
+                    || trimmed.eq_ignore_ascii_case("disabled")
+                {
+                    next.socks5_proxy = None;
+                } else {
+                    let addr = trimmed
+                        .parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid socks5_proxy '{trimmed}': {e}"))?;
+                    next.socks5_proxy = Some(addr);
+                }
+            }
         }
     }
     if let Some(ep_ms) = params.epoch_ms {
@@ -1023,6 +1151,9 @@ fn merge_network_config(
     }
     if let Some(pairs) = params.quorum_pairs {
         next.quorum_pairs = parse_quorum_pair_inputs(&pairs)?;
+    }
+    if next.http_bind.is_some() && next.pir_batches_per_epoch < 4 {
+        next.pir_batches_per_epoch = 4;
     }
     Ok(next)
 }
@@ -1034,6 +1165,16 @@ fn scrub_attachment_bytes(
     fallback_idx: usize,
 ) -> Result<(String, String, Vec<u8>, bool), String> {
     let clean_name = sanitize_filename(Some(filename), fallback_idx);
+    if is_active_attachment(content_type, &clean_name, raw) {
+        return Err(format!(
+            "active attachment '{clean_name}' is disallowed (HTML/SVG/XML/script/RFC822)"
+        ));
+    }
+    if raw.len() > MAX_PURB_PAYLOAD_BYTES {
+        return Err(format!(
+            "attachment '{clean_name}' exceeds the 3.8 MB PURB payload limit"
+        ));
+    }
     let safe_ct = sanitize_attachment_content_type(content_type);
 
     if raw.starts_with(&[0xFF, 0xD8, 0xFF]) || safe_ct == "image/jpeg" {
@@ -1060,38 +1201,14 @@ fn scrub_attachment_bytes(
     }
 }
 
-fn inspect_stored_attachment(att: &VaultAttachment, fallback_idx: usize) -> MessageAttachmentDto {
-    let clean_name = sanitize_filename(Some(&att.filename), fallback_idx);
-    let safe_ct = sanitize_attachment_content_type(&att.content_type);
-
-    let (resolved_ct, sanitized) = if att.data.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        let is_clean = scrub_jpeg_metadata(&att.data)
-            .map(|cleaned| cleaned == att.data)
-            .unwrap_or(false);
-        ("image/jpeg".to_string(), is_clean)
-    } else if att.data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let is_clean = scrub_png_metadata(&att.data)
-            .map(|cleaned| cleaned == att.data)
-            .unwrap_or(false);
-        ("image/png".to_string(), is_clean)
-    } else if safe_ct == "text/plain" && std::str::from_utf8(&att.data).is_ok() {
-        (safe_ct, true)
-    } else {
-        (safe_ct, false)
-    };
-
-    MessageAttachmentDto {
-        filename: clean_name,
-        content_type: resolved_ct,
-        size_bytes: att.data.len(),
-        data_base64: BASE64_STD.encode(&att.data),
-        sanitized,
-    }
-}
-
 fn scrub_attachment_preview(params: ScrubAttachmentParams) -> Result<DesktopRpcResponse, String> {
+    let trimmed_b64 = params.data_base64.trim();
+    // Base64 expands 3 bytes into 4 chars; reject obviously oversized payloads before allocating.
+    if trimmed_b64.len() > (MAX_PURB_PAYLOAD_BYTES / 3 + 2) * 4 {
+        return Err("attachment exceeds the 3.8 MB PURB payload limit".to_string());
+    }
     let raw = BASE64_STD
-        .decode(params.data_base64.trim())
+        .decode(trimmed_b64)
         .map_err(|e| format!("invalid attachment base64: {e}"))?;
     let original_bytes = raw.len();
     let (clean_name, safe_ct, cleaned, sanitized) =
@@ -1115,23 +1232,45 @@ fn scrub_attachment_preview(params: ScrubAttachmentParams) -> Result<DesktopRpcR
 fn decode_and_scrub_attachments(
     inputs: &[AttachmentInputDto],
     scrub: bool,
+    base_payload_bytes: usize,
 ) -> Result<(Vec<VaultAttachment>, Vec<bool>), String> {
+    if inputs.len() > MAX_ATTACHMENTS {
+        return Err(format!("too many attachments (maximum {MAX_ATTACHMENTS})"));
+    }
+    let mut total_bytes = base_payload_bytes;
     let mut out = Vec::with_capacity(inputs.len());
     let mut sanitized_flags = Vec::with_capacity(inputs.len());
     for (idx, att) in inputs.iter().enumerate() {
+        let trimmed_b64 = att.data_base64.trim();
+        if trimmed_b64.len() > (MAX_PURB_PAYLOAD_BYTES / 3 + 2) * 4 {
+            return Err(format!(
+                "attachment '{}' exceeds the 3.8 MB PURB payload limit",
+                att.filename
+            ));
+        }
         let raw = BASE64_STD
-            .decode(att.data_base64.trim())
+            .decode(trimmed_b64)
             .map_err(|e| format!("invalid attachment '{}' base64: {e}", att.filename))?;
         let (clean_name, content_type, data, sanitized) = if scrub {
             scrub_attachment_bytes(&att.filename, &att.content_type, &raw, idx + 1)?
         } else {
+            let clean = sanitize_filename(Some(&att.filename), idx + 1);
+            if is_active_attachment(&att.content_type, &clean, &raw) {
+                return Err(format!(
+                    "active attachment '{clean}' is disallowed (HTML/SVG/XML/script/RFC822)"
+                ));
+            }
             (
-                sanitize_filename(Some(&att.filename), idx + 1),
+                clean,
                 sanitize_attachment_content_type(&att.content_type),
                 raw,
                 false,
             )
         };
+        total_bytes = total_bytes.saturating_add(data.len());
+        if total_bytes > MAX_PURB_PAYLOAD_BYTES {
+            return Err("message and attachments exceed the 3.8 MB PURB payload limit".to_string());
+        }
         out.push(VaultAttachment {
             filename: clean_name,
             content_type,
@@ -1144,10 +1283,16 @@ fn decode_and_scrub_attachments(
 
 fn run_verify_deniability(epoch: u64) -> Result<DeniabilityProofDto, String> {
     let base_epoch = epoch.saturating_sub(1);
-    let (pending, uri) =
-        PendingContactInvite::generate(vec!["127.0.0.1:7100".into()]).map_err(|e| e.to_string())?;
-    let accepted = BilateralRatchet::accept_invite(&uri, base_epoch, DEFAULT_NUM_SLOTS)
-        .map_err(|e| e.to_string())?;
+    let (pending, uri, auth_tok) =
+        PendingContactInvite::generate(vec![], base_epoch).map_err(|e| e.to_string())?;
+    let accepted = BilateralRatchet::accept_invite_with_options(
+        &uri,
+        base_epoch,
+        DEFAULT_NUM_SLOTS,
+        "",
+        Some(&*auth_tok),
+    )
+    .map_err(|e| e.to_string())?;
     let bob = accepted.ratchet;
     let mut alice = pending
         .complete_from_intro_purb(&accepted.intro_purb, base_epoch, DEFAULT_NUM_SLOTS)

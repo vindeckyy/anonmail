@@ -1,9 +1,17 @@
+# Action pinning policy: actions currently track major version tags because this
+# hardening pass ran offline without live GitHub commit SHA resolution. Maintainers
+# should pin all `uses:` references to verified 40-char commit SHAs (e.g., via
+# Dependabot or `pinact`) before tagging a public release.
+
 name: Desktop CI
 
 on:
   push:
     branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,7 +52,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -52,20 +60,33 @@ jobs:
       - name: Install desktop frontend dependencies
         run: npm --prefix desktop ci
 
-      - name: Run desktop frontend tests
+      # Frontend unit tests and workspace fmt/clippy/test already run on Ubuntu and
+      # macOS in ci.yml; run Windows-only desktop test/lint checks here to avoid
+      # duplicating the full workspace matrix across workflows.
+      - name: Run desktop frontend tests (Windows)
+        if: matrix.os == 'windows-latest'
         run: npm --prefix desktop test
 
       - name: Build desktop frontend bundle
         run: npm --prefix desktop run build
 
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+      - name: Run Desktop Clippy lints (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy -p anonmail-desktop --all-targets --locked -- -D warnings
 
-      - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Execute workspace test suite
-        run: cargo test --workspace -- --nocapture
+      - name: Run Desktop Rust test suite (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p anonmail-desktop --locked -- --nocapture
 
       - name: Build release desktop binary
-        run: cargo build -p anonmail-desktop --release
+        run: cargo build -p anonmail-desktop --release --locked
+
+      - name: Verify release desktop binary output
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            test -f target/release/anonmail-desktop.exe
+          else
+            test -x target/release/anonmail-desktop
+          fi

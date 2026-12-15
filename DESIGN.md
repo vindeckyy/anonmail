@@ -49,17 +49,18 @@ Every pairing below was verified with `antislop-human/contrast-check.py` (minimu
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift+Tab` | Move focus forward or backward across Contacts, Inbox, Reader, and modal fields |
-| `j` / `Down`, `k` / `Up` | Move selection down or up inside the focused list or scroll body |
-| `Enter` | Open selected message (showing the `BurnReadConfirm` modal if flagged `burn_after_read`) or submit active modal |
-| `c` | Open Compose modal (`To`, `Subject`, `Burn-on-Read` `Space` toggle, `Body`) |
-| `i` | Open Create Invite modal (`nmep1:` post-quantum contact bundle) |
-| `a` | Open Accept Invite modal (`Petname` + `nmep1:` URI) |
+| `1` / `2` / `3` | Switch focus directly to Contacts (`1`), Inbox (`2`), or Reader (`3`) pane |
+| `Tab` / `Shift+Tab` | Move focus forward or backward across Contacts, Inbox, Reader, and modal fields (`BackTab` navigates backward) |
+| `j` / `Down`, `k` / `Up` | Move selection down or up inside the focused list (with stateful scrolling) or scroll body |
+| `Enter` | Open selected message (showing the unconditional `BurnReadConfirm` modal if flagged `burn_after_read`) or submit active modal |
+| `c` | Open Compose modal (`To`, `Subject`, `Burn-on-Read` `Space` toggle, multiline `Body`) |
+| `i` | Open Create Invite modal (`nmep1:` v2 authenticated post-quantum contact bundle with OOB auth token) |
+| `a` | Open Accept Invite modal (`Petname` + `nmep1:` URI + optional auth token) |
 | `b` | Open Burn Confirmation modal to shred selected message blocks on disk |
 | `r` | Refresh contacts, inbox, and epoch counters from the local daemon |
 | `t` | Toggle live between `Obsidian Slate` (Dark) and `Archival Paper` (Light) |
 | `Esc` | Dismiss active modal or status alert and restore previous pane focus |
-| `q` | Quit TUI cleanly |
+| `q` / `Ctrl+C` | Quit TUI cleanly (zeroizing modal secrets and restoring terminal state) |
 
 ## Required States (R-27)
 
@@ -174,8 +175,8 @@ Standard `Tab` and `Shift+Tab` traversal moves through all interactive controls 
 
 | State or Requirement | Desktop Behavior |
 |---|---|
-| Onboarding and partition-neutral header | Presents `Create New Vault` (primary and secondary passphrases derived strictly under production Argon2id `131_072 KiB`, `t = 3`, `p = 4`; no fast-KDF bypass) alongside `Unlock Existing Vault`, clearing React passphrase state immediately on submit and displaying partition-neutral `Unlocked Vault` and `Lock Vault` controls in the header |
-| Security warnings and CSP | Enforces strict Tauri CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'`), displays a non-dismissible warning when Peer 0 and Peer 1 are collocated, gates sanitized JPEG/PNG attachment rendering behind explicit click-to-preview, and authenticates `--headless-bridge` via a per-launch `0o600` bearer token |
+| Onboarding and partition-neutral header | Presents `Create New Vault` (primary and secondary passphrases, `>= 12` bytes, derived strictly under production Argon2id `131_072 KiB`, `t = 3`, `p = 4` with `Zeroizing` memory; no fast-KDF bypass) alongside `Unlock Existing Vault` (including optional `socks5_proxy` override before tick 0), clearing React passphrase state immediately on submit, flushing sensitive clipboard/session state on any lock transition, and displaying partition-neutral `Unlocked Vault` and `Lock Vault` controls in the header |
+| Security warnings and CSP | Enforces strict Tauri CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'`) and least-privilege Tauri capabilities, displays a non-dismissible warning when Peer 0 and Peer 1 are collocated, blocks active attachments and enforces upfront 3.8 MiB PURB caps in compose, gates sanitized JPEG/PNG attachment rendering behind explicit click-to-preview, and authenticates `--headless-bridge` via a per-launch `0o600` bearer token |
 | Empty states | Empty folders, filtered searches, message reader, and contacts display clear next-step instructions instead of blank panels |
 | Loading and waiting states | Live `Epoch Heartbeat` telemetry polls real RPC state (`epoch_now`, `last_sealed_epoch`, `real_ticks`, `chaff_ticks`, and `queued_outbound_chunks`) with zero invented counters |
 | Error states | RPC errors, form validation issues, and burn warnings display inline using alert colors (`#F07167` or `#B42318`) with actionable recovery controls |

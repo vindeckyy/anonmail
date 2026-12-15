@@ -1,5 +1,5 @@
 use anonmail_crypto::pq_ratchet::{BilateralRatchet, PendingContactInvite};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
     Tag, XChaCha20Poly1305, XNonce,
@@ -9,8 +9,8 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    fs::{File, OpenOptions, TryLockError},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use subtle::ConstantTimeEq;
@@ -27,14 +27,18 @@ pub const VAULT_BLOCK_CAPACITY: usize = VAULT_BLOCK_SIZE - VAULT_NONCE_LEN - VAU
 pub const VAULT_SALT_LEN: usize = 64;
 pub const DEFAULT_BLOCKS_PER_PARTITION: usize = 1024;
 pub const MIN_BLOCKS_PER_PARTITION: usize = 32;
+pub const MAX_BLOCKS_PER_PARTITION: usize = 262_144;
 pub const INDEX_SLOTS: usize = 16;
+pub const MAX_STORED_BEACONS: usize = 2;
+pub const MIN_PASSPHRASE_LEN: usize = 12;
 
 const VAULT_ROOT_MAGIC: [u8; 8] = *b"NMEPVLT2";
-const VAULT_FORMAT_VERSION: u32 = 2;
+const VAULT_FORMAT_VERSION: u32 = 3;
 const BLOCK_KIND_ROOT: u8 = 0x00;
 const BLOCK_KIND_INDEX: u8 = 0x01;
 const BLOCK_KIND_DATA: u8 = 0x02;
 const COVER_BLOCKS_PER_HALF: usize = 2;
+const PENDING_SHRED_RESERVE_BYTES: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -42,14 +46,26 @@ pub enum VaultError {
     Io(#[from] std::io::Error),
     #[error("passphrase must not be empty")]
     EmptyPassphrase,
+    #[error("passphrase must be at least {MIN_PASSPHRASE_LEN} bytes for Production KDF")]
+    WeakPassphrase,
     #[error("outer and inner passphrases must differ")]
     IdenticalPassphrases,
-    #[error("weak FastTest KDF preset is disallowed outside test builds")]
+    #[error("weak FastTest KDF preset is disallowed outside debug test builds")]
     WeakKdfDisallowed,
     #[error("blocks per partition {0} below minimum {MIN_BLOCKS_PER_PARTITION}")]
     PartitionTooSmall(usize),
+    #[error("blocks per partition {0} exceeds maximum {MAX_BLOCKS_PER_PARTITION}")]
+    PartitionTooLarge(usize),
     #[error("vault file size {0} is malformed or truncated")]
     InvalidVaultSize(u64),
+    #[error("vault file already exists")]
+    VaultAlreadyExists,
+    #[error("vault path is a symlink or not a regular file")]
+    UnsafePath,
+    #[error("vault file has unsafe permissions (expected mode 0600)")]
+    UnsafePermissions,
+    #[error("vault file is already locked by another handle or process")]
+    Locked,
     #[error("invalid passphrase or corrupted vault block")]
     WrongPassphrase,
     #[error("vault block or message integrity verification failed")]
@@ -60,10 +76,16 @@ pub enum VaultError {
     IndexOverflow,
     #[error("message not found in active partition")]
     MessageNotFound,
+    #[error("message with that id already exists in active partition")]
+    DuplicateMessageId,
     #[error("contact not found in active partition")]
     ContactNotFound,
     #[error("contact with that petname already exists")]
     ContactExists,
+    #[error("contact petname must not be empty")]
+    InvalidPetname,
+    #[error("too many handle beacons (maximum {MAX_STORED_BEACONS})")]
+    TooManyBeacons,
     #[error("cryptographic key derivation failure")]
     KdfFailed,
     #[error("serialization failure")]
@@ -77,7 +99,10 @@ pub enum KdfPreset {
 }
 
 impl KdfPreset {
-    pub const FAST_TEST_ALLOWED: bool = cfg!(any(test, feature = "fast-test-kdf"));
+    /// Disallows weak `FastTest` parameters in release builds (`not(debug_assertions)`),
+    /// even when built with `--all-features`.
+    pub const FAST_TEST_ALLOWED: bool =
+        cfg!(all(debug_assertions, any(test, feature = "fast-test-kdf")));
 
     /// Resolves Argon2id parameters, rejecting `FastTest` when disallowed.
     pub fn params_with_gate(self, allow_fast_test: bool) -> Result<Params, VaultError> {
@@ -155,10 +180,14 @@ impl Drop for VaultContact {
 
 impl fmt::Debug for VaultContact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state_kind = match &self.state {
+            ContactState::PendingIntro(_) => "PendingIntro([REDACTED])",
+            ContactState::Active(_) => "Active([REDACTED])",
+        };
         f.debug_struct("VaultContact")
-            .field("petname", &self.petname)
-            .field("state", &self.state)
-            .field("quorum_hints", &self.quorum_hints)
+            .field("petname", &"[REDACTED]")
+            .field("state", &state_kind)
+            .field("quorum_hints_count", &self.quorum_hints.len())
             .field("created_epoch", &self.created_epoch)
             .field("last_sync_epoch", &self.last_sync_epoch)
             .finish()
@@ -220,7 +249,7 @@ pub struct VaultAttachment {
 impl fmt::Debug for VaultAttachment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultAttachment")
-            .field("filename", &self.filename)
+            .field("filename_len", &self.filename.len())
             .field("content_type", &self.content_type)
             .field("data_len", &self.data.len())
             .finish()
@@ -275,6 +304,9 @@ pub struct VaultMessageMeta {
     pub(crate) msg_key: [u8; 32],
     #[serde(default)]
     pub(crate) data_commit_gen: u64,
+    /// Strictly monotonic per-partition IMAP UID (starts at 1, never reused after burn).
+    #[serde(default)]
+    pub imap_uid: u32,
 }
 
 impl PartialEq for VaultMessageMeta {
@@ -295,6 +327,7 @@ impl PartialEq for VaultMessageMeta {
             && self.to_target == other.to_target
             && self.has_attachments == other.has_attachments
             && self.data_commit_gen == other.data_commit_gen
+            && self.imap_uid == other.imap_uid
             && bool::from(
                 self.body_hash.ct_eq(&other.body_hash) & self.msg_key.ct_eq(&other.msg_key),
             )
@@ -307,17 +340,18 @@ impl fmt::Debug for VaultMessageMeta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultMessageMeta")
             .field("id", &self.id)
-            .field("petname", &self.petname)
+            .field("imap_uid", &self.imap_uid)
+            .field("petname", &"[REDACTED]")
             .field("direction", &self.direction)
-            .field("subject_preview", &self.subject_preview)
+            .field("subject_preview_len", &self.subject_preview.len())
             .field("epoch_utc", &self.epoch_utc)
             .field("burn_after_read", &self.burn_after_read)
             .field("read", &self.read)
             .field("ttl_expiry_epoch", &self.ttl_expiry_epoch)
-            .field("data_blocks", &self.data_blocks)
+            .field("data_blocks_len", &self.data_blocks.len())
             .field("folder", &self.folder)
             .field("starred", &self.starred)
-            .field("labels", &self.labels)
+            .field("labels_count", &self.labels.len())
             .field("has_attachments", &self.has_attachments)
             .field("msg_key", &"[REDACTED]")
             .finish()
@@ -411,25 +445,58 @@ impl fmt::Debug for HandleBeaconRecord {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+fn default_next_imap_uid() -> u32 {
+    1
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct PartitionIndex {
     contacts: Vec<VaultContact>,
     messages: Vec<VaultMessageMeta>,
+    /// Handle beacons, newest first; older entries serve in-flight introductions
+    /// (bounded by `MAX_STORED_BEACONS`).
     #[serde(default)]
-    beacon: Option<HandleBeaconRecord>,
+    beacons: Vec<HandleBeaconRecord>,
+    /// Physical block indices awaiting post-commit CSPRNG erasure (crash-safe burn & FS).
+    #[serde(default)]
+    pending_shred_blocks: Vec<u32>,
+    /// Strictly monotonic IMAP UID counter (starts at 1, never reused even after burn).
+    #[serde(default = "default_next_imap_uid")]
+    next_imap_uid: u32,
+}
+
+impl Default for PartitionIndex {
+    fn default() -> Self {
+        Self {
+            contacts: Vec::new(),
+            messages: Vec::new(),
+            beacons: Vec::new(),
+            pending_shred_blocks: Vec::new(),
+            next_imap_uid: 1,
+        }
+    }
 }
 
 impl PartitionIndex {
+    fn alloc_imap_uid(&mut self) -> Result<u32, VaultError> {
+        let uid = self.next_imap_uid.max(1);
+        self.next_imap_uid = uid.checked_add(1).ok_or(VaultError::IndexOverflow)?;
+        Ok(uid)
+    }
+
     fn wipe_secrets(&mut self) {
         self.contacts.clear();
         for msg in &mut self.messages {
             msg.zeroize();
         }
         self.messages.clear();
-        if let Some(ref mut beacon) = self.beacon {
+        for beacon in &mut self.beacons {
             beacon.zeroize();
         }
-        self.beacon = None;
+        self.beacons.clear();
+        self.pending_shred_blocks.zeroize();
+        self.pending_shred_blocks.clear();
+        self.next_imap_uid.zeroize();
     }
 }
 
@@ -452,14 +519,15 @@ struct RootSuperblock {
 }
 
 struct LoadedPartition {
-    root_a: usize,
-    root_b: usize,
-    active_root_is_b: bool,
-    commit_gen: u64,
+    root_a: Zeroizing<usize>,
+    root_b: Zeroizing<usize>,
+    active_root_is_b: Zeroizing<bool>,
+    commit_gen: Zeroizing<u64>,
     layout_seed: Zeroizing<[u8; 32]>,
-    pool_blocks: Vec<usize>,
-    active_index_blocks: Vec<usize>,
+    pool_blocks: Zeroizing<Vec<usize>>,
+    active_index_blocks: Zeroizing<Vec<usize>>,
     index: PartitionIndex,
+    stale_partner_root: Option<(usize, RootSuperblock)>,
 }
 
 struct WrittenMessageBlocks {
@@ -468,6 +536,14 @@ struct WrittenMessageBlocks {
     msg_key: Zeroizing<[u8; 32]>,
 }
 
+/// Headerless dual-passphrase encrypted vault providing **single-snapshot** plausible deniability.
+///
+/// Threat-model boundary: single-snapshot forensics (with or without a coerced outer passphrase)
+/// observes uniform CSPRNG entropy, fixed file size, and IND$-CPA indistinguishable blocks across
+/// `init` and `init_single_partition`. Multi-snapshot differential captures (e.g. comparing two
+/// snapshots after compelling the outer passphrase's `layout_seed`, or tracking root-block update
+/// frequency across repeated snapshots) and CoW/FTL storage media remain outside userspace
+/// single-snapshot deniability.
 pub struct DeniableVault {
     file: File,
     partition: ActivePartition,
@@ -479,17 +555,36 @@ pub struct DeniableVault {
     root_b: usize,
     active_root_is_b: bool,
     commit_gen: u64,
-    pool_blocks: Vec<usize>,
-    active_index_blocks: Vec<usize>,
+    pool_blocks: Zeroizing<Vec<usize>>,
+    active_index_blocks: Zeroizing<Vec<usize>>,
     index: PartitionIndex,
+    #[cfg(test)]
+    test_fail_before_root_write: bool,
+    #[cfg(test)]
+    test_fail_post_commit_shred: bool,
 }
 
-impl Drop for DeniableVault {
-    fn drop(&mut self) {
+impl DeniableVault {
+    fn zeroize_in_memory_secrets(&mut self) {
         self.index.wipe_secrets();
         self.master_key.zeroize();
         self.layout_seed.zeroize();
         self.partition_salt.zeroize();
+        self.pool_blocks.zeroize();
+        self.pool_blocks.clear();
+        self.active_index_blocks.zeroize();
+        self.active_index_blocks.clear();
+        self.root_a.zeroize();
+        self.root_b.zeroize();
+        self.active_root_is_b.zeroize();
+        self.commit_gen.zeroize();
+    }
+}
+
+impl Drop for DeniableVault {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        self.zeroize_in_memory_secrets();
     }
 }
 
@@ -527,6 +622,26 @@ pub fn verify_single_snapshot_entropy(bytes: &[u8]) -> f64 {
     entropy
 }
 
+fn validate_passphrase_for_init(passphrase: &str, kdf: KdfPreset) -> Result<(), VaultError> {
+    if passphrase.is_empty() {
+        return Err(VaultError::EmptyPassphrase);
+    }
+    if kdf == KdfPreset::Production && passphrase.len() < MIN_PASSPHRASE_LEN {
+        return Err(VaultError::WeakPassphrase);
+    }
+    Ok(())
+}
+
+fn validate_blocks_per_partition(blocks_per_partition: usize) -> Result<(), VaultError> {
+    if blocks_per_partition < MIN_BLOCKS_PER_PARTITION {
+        return Err(VaultError::PartitionTooSmall(blocks_per_partition));
+    }
+    if blocks_per_partition > MAX_BLOCKS_PER_PARTITION {
+        return Err(VaultError::PartitionTooLarge(blocks_per_partition));
+    }
+    Ok(())
+}
+
 fn derive_partition_key(
     passphrase: &str,
     salt32: &[u8; 32],
@@ -536,16 +651,24 @@ fn derive_partition_key(
     let mut full_salt = Zeroizing::new(Vec::with_capacity(salt32.len() + domain.len()));
     full_salt.extend_from_slice(salt32);
     full_salt.extend_from_slice(domain.as_bytes());
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, kdf.params()?);
+    let params = kdf.params()?;
+    let block_count = params.block_count();
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut memory_blocks = Zeroizing::new(vec![Block::default(); block_count]);
     let mut key = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), &full_salt, &mut *key)
+        .hash_password_into_with_memory(
+            passphrase.as_bytes(),
+            &full_salt,
+            &mut *key,
+            &mut *memory_blocks,
+        )
         .map_err(|_| VaultError::KdfFailed)?;
     Ok(key)
 }
 
 fn derive_subkey(master_key: &[u8; 32], domain: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new_keyed(master_key);
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(master_key));
     hasher.update(domain);
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
@@ -555,11 +678,17 @@ fn derive_msg_data_key(
     msg_key: &[u8; 32],
     msg_id: &[u8; 16],
 ) -> Zeroizing<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new_keyed(master_key);
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(master_key));
     hasher.update(b"nmep-v2-msg-data-key");
     hasher.update(msg_key);
     hasher.update(msg_id);
     Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
+fn hash_plaintext_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Zeroizing::new(blake3::Hasher::new());
+    hasher.update(data);
+    *hasher.finalize().as_bytes()
 }
 
 fn xof_uniform_below(xof: &mut blake3::OutputReader, bound: usize) -> usize {
@@ -602,11 +731,11 @@ fn derive_root_candidates(
     partition_salt: &[u8; 32],
     blocks_per_partition: usize,
 ) -> ([usize; 2], [usize; 2]) {
-    let mut hasher = blake3::Hasher::new_keyed(master_key);
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(master_key));
     hasher.update(b"nmep-v2-root-candidates");
     hasher.update(partition_salt);
     hasher.update(&(blocks_per_partition as u64).to_le_bytes());
-    let mut xof = hasher.finalize_xof();
+    let mut xof = Zeroizing::new(hasher.finalize_xof());
 
     let low0 = xof_uniform_below(&mut xof, blocks_per_partition);
     let mut low1 = xof_uniform_below(&mut xof, blocks_per_partition);
@@ -629,14 +758,14 @@ fn permute_half(
     layout_seed: &[u8; 32],
     half_tag: &[u8],
     total_blocks: usize,
-) -> Vec<usize> {
-    let mut hasher = blake3::Hasher::new_keyed(layout_seed);
+) -> Zeroizing<Vec<usize>> {
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(layout_seed));
     hasher.update(b"nmep-v2-pool-perm");
     hasher.update(half_tag);
     hasher.update(&(total_blocks as u64).to_le_bytes());
-    let mut xof = hasher.finalize_xof();
+    let mut xof = Zeroizing::new(hasher.finalize_xof());
 
-    let mut out: Vec<usize> = (start..start + len).collect();
+    let mut out = Zeroizing::new((start..start + len).collect::<Vec<usize>>());
     for i in (1..out.len()).rev() {
         let j = xof_uniform_below(&mut xof, i + 1);
         out.swap(i, j);
@@ -650,8 +779,10 @@ fn partition_pool_blocks(
     blocks_per_partition: usize,
     root_a: usize,
     root_b: usize,
-) -> Result<Vec<usize>, VaultError> {
-    let total_blocks = blocks_per_partition * 2;
+) -> Result<Zeroizing<Vec<usize>>, VaultError> {
+    let total_blocks = blocks_per_partition
+        .checked_mul(2)
+        .ok_or(VaultError::PartitionTooLarge(blocks_per_partition))?;
     let perm_low = permute_half(0, blocks_per_partition, layout_seed, b"low", total_blocks);
     let perm_high = permute_half(
         blocks_per_partition,
@@ -672,7 +803,7 @@ fn partition_pool_blocks(
         return Err(VaultError::IntegrityFailure);
     }
 
-    let mut pool = Vec::with_capacity(blocks_per_partition.saturating_sub(2));
+    let mut pool = Zeroizing::new(Vec::with_capacity(blocks_per_partition.saturating_sub(2)));
     for &b in low_slice {
         if b != root_a {
             pool.push(b);
@@ -723,7 +854,13 @@ fn sample_disjoint_layout_seed(
 }
 
 fn physical_file_offset(physical_block: usize) -> u64 {
-    (VAULT_SALT_LEN + physical_block * VAULT_BLOCK_SIZE) as u64
+    (VAULT_SALT_LEN as u64)
+        .checked_add(
+            (physical_block as u64)
+                .checked_mul(VAULT_BLOCK_SIZE as u64)
+                .expect("physical block offset overflow"),
+        )
+        .expect("vault file offset overflow")
 }
 
 fn root_block_aad(
@@ -796,7 +933,8 @@ fn encrypt_block_with_aad(
     let mut nonce = [0u8; VAULT_NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
 
-    let mut out = [0u8; VAULT_BLOCK_SIZE];
+    // Zeroize staging buffer on any error path so plaintext is never leaked.
+    let mut out = Zeroizing::new([0u8; VAULT_BLOCK_SIZE]);
     out[0..VAULT_NONCE_LEN].copy_from_slice(&nonce);
     out[VAULT_NONCE_LEN..VAULT_NONCE_LEN + VAULT_BLOCK_CAPACITY].copy_from_slice(plain4056);
 
@@ -809,7 +947,7 @@ fn encrypt_block_with_aad(
         )
         .map_err(|_| VaultError::Serialization)?;
     out[VAULT_NONCE_LEN + VAULT_BLOCK_CAPACITY..].copy_from_slice(tag.as_slice());
-    Ok(out)
+    Ok(*out)
 }
 
 fn decrypt_block_with_aad(
@@ -852,11 +990,14 @@ fn encode_root_superblock(
     buf[64..68].copy_from_slice(&root.index_byte_len.to_le_bytes());
     buf[68..100].copy_from_slice(&root.index_mac);
     for slot in 0..INDEX_SLOTS {
-        let val = root.index_blocks.get(slot).copied().unwrap_or(0) as u32;
+        let blk = root.index_blocks.get(slot).copied().unwrap_or(0);
+        let val = u32::try_from(blk).map_err(|_| VaultError::IndexOverflow)?;
         let start = 100 + slot * 4;
         buf[start..start + 4].copy_from_slice(&val.to_le_bytes());
     }
-    buf[164..168].copy_from_slice(&(root.partner_root_block as u32).to_le_bytes());
+    let partner_u32 =
+        u32::try_from(root.partner_root_block).map_err(|_| VaultError::IndexOverflow)?;
+    buf[164..168].copy_from_slice(&partner_u32.to_le_bytes());
     Ok(buf)
 }
 
@@ -885,7 +1026,7 @@ fn decode_root_superblock(
     if total_blocks != expected_total_blocks as u64 || commit_gen == 0 {
         return Err(VaultError::IntegrityFailure);
     }
-    let mut layout_seed = [0u8; 32];
+    let mut layout_seed = Zeroizing::new([0u8; 32]);
     layout_seed.copy_from_slice(&plain[32..64]);
     let index_byte_len = u32::from_le_bytes(plain[64..68].try_into().unwrap());
     let mut index_mac = [0u8; 32];
@@ -909,7 +1050,7 @@ fn decode_root_superblock(
         partition_tag,
         commit_gen,
         total_blocks,
-        layout_seed,
+        layout_seed: *layout_seed,
         index_byte_len,
         index_mac,
         index_blocks,
@@ -928,23 +1069,26 @@ fn compute_index_mac(
     index_blocks: &[usize],
     ciphertexts: &[[u8; VAULT_BLOCK_SIZE]],
     flat_padded: &[u8],
-) -> [u8; 32] {
+) -> Result<[u8; 32], VaultError> {
     let mac_key = derive_subkey(master_key, b"nmep-v2-index-mac");
-    let mut hasher = blake3::Hasher::new_keyed(&mac_key);
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(&mac_key));
     hasher.update(b"NMEPV2IM");
     hasher.update(partition_salt);
     hasher.update(&[partition.tag()]);
     hasher.update(&(total_blocks as u64).to_le_bytes());
     hasher.update(&commit_gen.to_le_bytes());
     hasher.update(&index_byte_len.to_le_bytes());
-    hasher.update(&(index_blocks.len() as u32).to_le_bytes());
+    let blocks_len_u32 =
+        u32::try_from(index_blocks.len()).map_err(|_| VaultError::IndexOverflow)?;
+    hasher.update(&blocks_len_u32.to_le_bytes());
     for (slot, &blk) in index_blocks.iter().enumerate() {
-        hasher.update(&(blk as u32).to_le_bytes());
+        let blk_u32 = u32::try_from(blk).map_err(|_| VaultError::IndexOverflow)?;
+        hasher.update(&blk_u32.to_le_bytes());
         hasher.update(&ciphertexts[slot]);
         let start = slot * VAULT_BLOCK_CAPACITY;
         hasher.update(&flat_padded[start..start + VAULT_BLOCK_CAPACITY]);
     }
-    *hasher.finalize().as_bytes()
+    Ok(*hasher.finalize().as_bytes())
 }
 
 fn max_index_slots_for_partition(blocks_per_partition: usize) -> usize {
@@ -961,11 +1105,39 @@ fn serialize_and_check_index(
         Zeroizing::new(postcard::to_stdvec(index).map_err(|_| VaultError::Serialization)?);
     let max_slots = max_index_slots_for_partition(blocks_per_partition);
     let max_bytes = max_slots * VAULT_BLOCK_CAPACITY;
-    if 4 + serialized.len() > max_bytes {
+    let total_len = serialized
+        .len()
+        .checked_add(4)
+        .ok_or(VaultError::IndexOverflow)?;
+    if total_len > max_bytes {
         return Err(VaultError::IndexOverflow);
     }
-    let needed_blocks = (4 + serialized.len()).div_ceil(VAULT_BLOCK_CAPACITY).max(1);
+    let needed_blocks = total_len.div_ceil(VAULT_BLOCK_CAPACITY).max(1);
     Ok((serialized, needed_blocks))
+}
+
+fn effective_future_index_slots(
+    serialized_len: usize,
+    needed_blocks: usize,
+    blocks_per_partition: usize,
+) -> usize {
+    let max_slots = max_index_slots_for_partition(blocks_per_partition);
+    serialized_len
+        .saturating_add(4 + PENDING_SHRED_RESERVE_BYTES)
+        .div_ceil(VAULT_BLOCK_CAPACITY)
+        .min(max_slots)
+        .max(needed_blocks)
+}
+
+fn extend_pending_shred_u32(dest: &mut Vec<u32>, blocks: &[usize]) -> Result<(), VaultError> {
+    let mut set: BTreeSet<u32> = dest.iter().copied().collect();
+    for &blk in blocks {
+        let blk_u32 = u32::try_from(blk).map_err(|_| VaultError::IndexOverflow)?;
+        set.insert(blk_u32);
+    }
+    dest.clear();
+    dest.extend(set);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -979,16 +1151,21 @@ fn write_index_and_root_atomic(
     commit_gen: u64,
     serialized: &[u8],
     index_blocks: &[usize],
+    blocks_to_shred_before_root: &[usize],
     target_root_block: usize,
     partner_root_block: usize,
+    #[cfg(test)] fail_before_root_write: bool,
 ) -> Result<(), VaultError> {
     let total_blocks = blocks_per_partition * 2;
     let block_count = index_blocks.len();
     let total_plain = block_count * VAULT_BLOCK_CAPACITY;
+    let serialized_len_u32 =
+        u32::try_from(serialized.len()).map_err(|_| VaultError::IndexOverflow)?;
+    let block_count_u32 = u32::try_from(block_count).map_err(|_| VaultError::IndexOverflow)?;
 
     let mut flat = Zeroizing::new(vec![0u8; total_plain]);
     OsRng.fill_bytes(&mut flat[4 + serialized.len()..]);
-    flat[0..4].copy_from_slice(&(serialized.len() as u32).to_le_bytes());
+    flat[0..4].copy_from_slice(&serialized_len_u32.to_le_bytes());
     flat[4..4 + serialized.len()].copy_from_slice(serialized);
 
     let index_key = derive_subkey(master_key, b"nmep-v2-index-key");
@@ -997,14 +1174,15 @@ fn write_index_and_root_atomic(
         let mut plain = Zeroizing::new([0u8; VAULT_BLOCK_CAPACITY]);
         plain
             .copy_from_slice(&flat[slot * VAULT_BLOCK_CAPACITY..(slot + 1) * VAULT_BLOCK_CAPACITY]);
+        let slot_u32 = u32::try_from(slot).map_err(|_| VaultError::IndexOverflow)?;
         let aad = index_block_aad(
             partition_salt,
             partition,
             total_blocks,
             phys_blk,
             commit_gen,
-            slot as u32,
-            block_count as u32,
+            slot_u32,
+            block_count_u32,
         );
         let enc = encrypt_block_with_aad(&index_key, &aad, &plain)?;
         file.seek(SeekFrom::Start(physical_file_offset(phys_blk)))?;
@@ -1012,8 +1190,21 @@ fn write_index_and_root_atomic(
         ciphertexts.push(enc);
     }
 
-    // Flush new data and index blocks before publishing the standby root generation.
+    // For burn/sweep operations, erase retired message data blocks before publishing the new root
+    // so burned bodies are unrecoverable even on an immediate power loss prior to root publication.
+    if !blocks_to_shred_before_root.is_empty() {
+        shred_physical_blocks(file, blocks_to_shred_before_root)?;
+    }
+
+    // Flush new data, index blocks, and pre-root burns before publishing the standby root.
     file.sync_all()?;
+
+    #[cfg(test)]
+    if fail_before_root_write {
+        return Err(VaultError::Io(std::io::Error::other(
+            "injected pre-root write I/O failure",
+        )));
+    }
 
     let index_mac = compute_index_mac(
         master_key,
@@ -1021,17 +1212,17 @@ fn write_index_and_root_atomic(
         partition,
         total_blocks,
         commit_gen,
-        serialized.len() as u32,
+        serialized_len_u32,
         index_blocks,
         &ciphertexts,
         &flat,
-    );
+    )?;
     let root = RootSuperblock {
         partition_tag: partition.tag(),
         commit_gen,
         total_blocks: total_blocks as u64,
         layout_seed: *layout_seed,
-        index_byte_len: serialized.len() as u32,
+        index_byte_len: serialized_len_u32,
         index_mac,
         index_blocks: index_blocks.to_vec(),
         partner_root_block,
@@ -1047,6 +1238,7 @@ fn write_index_and_root_atomic(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_index_for_root(
     file: &mut File,
     master_key: &[u8; 32],
@@ -1055,12 +1247,14 @@ fn load_index_for_root(
     blocks_per_partition: usize,
     root: &RootSuperblock,
     root_block_pos: usize,
+    stale_partner_root: Option<(usize, RootSuperblock)>,
 ) -> Result<LoadedPartition, VaultError> {
     let total_blocks = blocks_per_partition * 2;
     let block_count = root.index_blocks.len();
     let max_bytes = block_count * VAULT_BLOCK_CAPACITY;
     let idx_len = root.index_byte_len as usize;
-    if 4 + idx_len > max_bytes {
+    let total_len = idx_len.checked_add(4).ok_or(VaultError::IntegrityFailure)?;
+    if total_len > max_bytes {
         return Err(VaultError::IntegrityFailure);
     }
 
@@ -1093,21 +1287,24 @@ fn load_index_for_root(
     let index_key = derive_subkey(master_key, b"nmep-v2-index-key");
     let mut flat = Zeroizing::new(Vec::with_capacity(max_bytes));
     let mut ciphertexts = Vec::with_capacity(block_count);
+    let block_count_u32 = u32::try_from(block_count).map_err(|_| VaultError::IntegrityFailure)?;
 
     for (slot, &phys_blk) in root.index_blocks.iter().enumerate() {
         let mut raw = [0u8; VAULT_BLOCK_SIZE];
         file.seek(SeekFrom::Start(physical_file_offset(phys_blk)))?;
         file.read_exact(&mut raw)?;
+        let slot_u32 = u32::try_from(slot).map_err(|_| VaultError::IntegrityFailure)?;
         let aad = index_block_aad(
             partition_salt,
             partition,
             total_blocks,
             phys_blk,
             root.commit_gen,
-            slot as u32,
-            block_count as u32,
+            slot_u32,
+            block_count_u32,
         );
-        let plain = decrypt_block_with_aad(&index_key, &aad, &raw)?;
+        let plain = decrypt_block_with_aad(&index_key, &aad, &raw)
+            .map_err(|_| VaultError::IntegrityFailure)?;
         flat.extend_from_slice(&*plain);
         ciphertexts.push(raw);
     }
@@ -1122,7 +1319,7 @@ fn load_index_for_root(
         &root.index_blocks,
         &ciphertexts,
         &flat,
-    );
+    )?;
     if !bool::from(expected_mac.ct_eq(&root.index_mac)) {
         return Err(VaultError::IntegrityFailure);
     }
@@ -1134,15 +1331,29 @@ fn load_index_for_root(
     let index: PartitionIndex =
         postcard::from_bytes(&flat[4..4 + idx_len]).map_err(|_| VaultError::IntegrityFailure)?;
 
+    if index.beacons.len() > MAX_STORED_BEACONS || index.next_imap_uid == 0 {
+        return Err(VaultError::IntegrityFailure);
+    }
+    let mut seen_ids = BTreeSet::new();
+    for msg in &index.messages {
+        if !seen_ids.insert(msg.id) {
+            return Err(VaultError::IntegrityFailure);
+        }
+        if msg.imap_uid >= index.next_imap_uid {
+            return Err(VaultError::IntegrityFailure);
+        }
+    }
+
     Ok(LoadedPartition {
-        root_a,
-        root_b,
-        active_root_is_b,
-        commit_gen: root.commit_gen,
+        root_a: Zeroizing::new(root_a),
+        root_b: Zeroizing::new(root_b),
+        active_root_is_b: Zeroizing::new(active_root_is_b),
+        commit_gen: Zeroizing::new(root.commit_gen),
         layout_seed: Zeroizing::new(root.layout_seed),
         pool_blocks,
-        active_index_blocks: root.index_blocks.clone(),
+        active_index_blocks: Zeroizing::new(root.index_blocks.clone()),
         index,
+        stale_partner_root,
     })
 }
 
@@ -1180,63 +1391,276 @@ fn try_load_partition(
         }
     }
 
+    if valid_roots.is_empty() {
+        return Err(VaultError::WrongPassphrase);
+    }
+    if valid_roots.len() > 2 {
+        return Err(VaultError::IntegrityFailure);
+    }
+
     valid_roots.sort_by_key(|a| std::cmp::Reverse(a.1.commit_gen));
-    for (root_pos, root) in &valid_roots {
-        if let Ok(loaded) = load_index_for_root(
-            file,
-            master_key,
-            partition_salt,
-            partition,
-            blocks_per_partition,
-            root,
-            *root_pos,
-        ) {
-            return Ok(loaded);
+    let mut roots_iter = valid_roots.into_iter();
+    let (best_pos, best_root) = roots_iter.next().unwrap();
+    let stale_partner_root = if let Some((partner_pos, partner_root)) = roots_iter.next() {
+        if partner_pos != best_root.partner_root_block
+            || partner_root.commit_gen >= best_root.commit_gen
+        {
+            return Err(VaultError::IntegrityFailure);
+        }
+        Some((partner_pos, partner_root))
+    } else {
+        None
+    };
+
+    // Never fall back to an older generation when the highest authenticated root's index fails
+    // verification (eliminates silent generation rollback).
+    load_index_for_root(
+        file,
+        master_key,
+        partition_salt,
+        partition,
+        blocks_per_partition,
+        &best_root,
+        best_pos,
+        stale_partner_root,
+    )
+}
+
+fn resume_interrupted_shreds(
+    file: &mut File,
+    loaded: &mut LoadedPartition,
+) -> Result<(), VaultError> {
+    let Some((partner_pos, partner_root)) = loaded.stale_partner_root.take() else {
+        // Partner root is already erased, proving the previous commit's post-commit shreds synced;
+        // clear in-memory intent list without touching disk (preserves zero-write read-only open).
+        loaded.index.pending_shred_blocks.zeroize();
+        loaded.index.pending_shred_blocks.clear();
+        return Ok(());
+    };
+
+    let mut live = BTreeSet::new();
+    live.insert(*loaded.root_a);
+    live.insert(*loaded.root_b);
+    for &blk in loaded.active_index_blocks.iter() {
+        live.insert(blk);
+    }
+    for msg in &loaded.index.messages {
+        for &blk in &msg.data_blocks {
+            live.insert(blk);
         }
     }
 
-    Err(VaultError::WrongPassphrase)
+    let mut to_shred_set = BTreeSet::new();
+    for &blk_u32 in &loaded.index.pending_shred_blocks {
+        let blk = blk_u32 as usize;
+        if loaded.pool_blocks.contains(&blk) && !live.contains(&blk) {
+            to_shred_set.insert(blk);
+        }
+    }
+    for &blk in &partner_root.index_blocks {
+        if loaded.pool_blocks.contains(&blk) && !live.contains(&blk) {
+            to_shred_set.insert(blk);
+        }
+    }
+
+    let to_shred: Vec<usize> = to_shred_set.into_iter().collect();
+    if !to_shred.is_empty() {
+        shred_physical_blocks(file, &to_shred)?;
+        file.sync_all()?;
+    }
+
+    // Shred the stale partner root strictly last after pending blocks are synced, making recovery
+    // idempotent across repeated crashes.
+    shred_physical_blocks(file, &[partner_pos])?;
+    file.sync_all()?;
+
+    loaded.index.pending_shred_blocks.zeroize();
+    loaded.index.pending_shred_blocks.clear();
+    Ok(())
 }
 
 fn create_secure_parent_dirs(parent: &Path) -> Result<(), std::io::Error> {
-    if parent.as_os_str().is_empty() || parent.exists() {
+    if parent.as_os_str().is_empty() {
         return Ok(());
     }
     #[cfg(unix)]
     {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_dir() {
+                return Ok(());
+            }
+            if meta.file_type().is_symlink() && parent.is_dir() {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "parent path exists and is not a directory",
+            ));
+        }
+
         let mut missing = Vec::new();
         let mut cur = parent;
-        while !cur.exists() && !cur.as_os_str().is_empty() {
-            missing.push(cur.to_path_buf());
-            match cur.parent() {
-                Some(p) => cur = p,
-                None => break,
+        while !cur.as_os_str().is_empty() {
+            match std::fs::symlink_metadata(cur) {
+                Ok(_) => break,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    missing.push(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+                Err(e) => return Err(e),
             }
         }
         for dir in missing.into_iter().rev() {
-            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&dir)?;
+                    if !meta.file_type().is_dir() {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
     #[cfg(not(unix))]
     {
+        if parent.exists() {
+            return Ok(());
+        }
         std::fs::create_dir_all(parent)
     }
 }
 
-fn create_secure_vault_file(path: &Path) -> Result<File, std::io::Error> {
+fn sync_parent_dir(path: &Path) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir) = OpenOptions::new().read(true).open(parent) {
+            if let Err(e) = dir.sync_all() {
+                if e.raw_os_error() != Some(libc::EINVAL) {
+                    return Err(VaultError::Io(e));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn lock_vault_file(file: &File) -> Result<(), VaultError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(VaultError::Locked),
+        Err(TryLockError::Error(e)) => Err(VaultError::Io(e)),
+    }
+}
+
+struct InitFileGuard<'a> {
+    path: &'a Path,
+    committed: bool,
+}
+
+impl Drop for InitFileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
+fn create_secure_vault_file(path: &Path) -> Result<File, VaultError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(VaultError::UnsafePath);
+            }
+            return Err(VaultError::VaultAlreadyExists);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(VaultError::Io(e)),
+    }
+
     let mut opts = OpenOptions::new();
-    opts.create(true).truncate(true).read(true).write(true);
+    opts.create_new(true).read(true).write(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = opts.open(path)?;
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return Err(VaultError::VaultAlreadyExists);
+        }
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(VaultError::UnsafePath);
+        }
+        Err(e) => return Err(VaultError::Io(e)),
+    };
     #[cfg(unix)]
     {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    lock_vault_file(&file)?;
     Ok(file)
+}
+
+fn open_secure_vault_file(path: &Path) -> Result<File, VaultError> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(VaultError::UnsafePath);
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(VaultError::UnsafePath);
+        }
+        Err(e) => return Err(VaultError::Io(e)),
+    };
+
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(VaultError::UnsafePath);
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(VaultError::UnsafePermissions);
+        }
+    }
+    lock_vault_file(&file)?;
+    Ok(file)
+}
+
+fn make_subject_preview(subject: &str, burn_after_read: bool) -> String {
+    // Never persist plaintext subject excerpts in index metadata for burn-after-read messages.
+    if burn_after_read {
+        return String::new();
+    }
+    subject.chars().take(72).collect()
 }
 
 fn make_snippet(body_text: &str, burn_after_read: bool) -> String {
@@ -1305,9 +1729,8 @@ impl DeniableVault {
         blocks_per_partition: usize,
         kdf: KdfPreset,
     ) -> Result<(), VaultError> {
-        if outer_passphrase.is_empty() || inner_passphrase.is_empty() {
-            return Err(VaultError::EmptyPassphrase);
-        }
+        validate_passphrase_for_init(outer_passphrase, kdf)?;
+        validate_passphrase_for_init(inner_passphrase, kdf)?;
         if bool::from(
             outer_passphrase
                 .as_bytes()
@@ -1315,10 +1738,8 @@ impl DeniableVault {
         ) {
             return Err(VaultError::IdenticalPassphrases);
         }
-        if blocks_per_partition < MIN_BLOCKS_PER_PARTITION {
-            return Err(VaultError::PartitionTooSmall(blocks_per_partition));
-        }
-        // Validate KDF gate before creating or truncating files on disk.
+        validate_blocks_per_partition(blocks_per_partition)?;
+        // Validate KDF gate before creating files on disk.
         let _ = kdf.params()?;
 
         if let Some(parent) = path.parent() {
@@ -1326,117 +1747,135 @@ impl DeniableVault {
         }
 
         let mut file = create_secure_vault_file(path)?;
-
-        let mut salts = [0u8; VAULT_SALT_LEN];
-        OsRng.fill_bytes(&mut salts);
-        file.write_all(&salts)?;
-
-        let total_blocks = blocks_per_partition * 2;
-        let mut random_block = Zeroizing::new([0u8; VAULT_BLOCK_SIZE]);
-        for _ in 0..total_blocks {
-            OsRng.fill_bytes(&mut *random_block);
-            file.write_all(&*random_block)?;
-        }
-
-        let outer_salt: [u8; 32] = salts[0..32].try_into().unwrap();
-        let inner_salt: [u8; 32] = salts[32..64].try_into().unwrap();
-
-        let outer_key =
-            derive_partition_key(outer_passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
-        let inner_key =
-            derive_partition_key(inner_passphrase, &inner_salt, "nmep-v2-vault-inner", kdf)?;
-
-        let (outer_low, outer_high) =
-            derive_root_candidates(&outer_key, &outer_salt, blocks_per_partition);
-        let (inner_low, inner_high) =
-            derive_root_candidates(&inner_key, &inner_salt, blocks_per_partition);
-
-        let outer_root_a = outer_low[0];
-        let outer_root_b = outer_high[0];
-        let inner_root_a = if inner_low[0] != outer_root_a {
-            inner_low[0]
-        } else {
-            inner_low[1]
-        };
-        let inner_root_b = if inner_high[0] != outer_root_b {
-            inner_high[0]
-        } else {
-            inner_high[1]
+        let mut guard = InitFileGuard {
+            path,
+            committed: false,
         };
 
-        let layout_seed = sample_disjoint_layout_seed(
-            blocks_per_partition,
-            (outer_root_a, outer_root_b),
-            Some((inner_root_a, inner_root_b)),
-        );
+        let res = (|| -> Result<(), VaultError> {
+            let mut salts = [0u8; VAULT_SALT_LEN];
+            OsRng.fill_bytes(&mut salts);
+            file.write_all(&salts)?;
 
-        let mut outer_pool = partition_pool_blocks(
-            &layout_seed,
-            ActivePartition::Outer,
-            blocks_per_partition,
-            outer_root_a,
-            outer_root_b,
-        )?;
-        let mut inner_pool = partition_pool_blocks(
-            &layout_seed,
-            ActivePartition::Inner,
-            blocks_per_partition,
-            inner_root_a,
-            inner_root_b,
-        )?;
-        shuffle_with_osrng(&mut outer_pool);
-        shuffle_with_osrng(&mut inner_pool);
+            let total_blocks = blocks_per_partition * 2;
+            let mut random_block = Zeroizing::new([0u8; VAULT_BLOCK_SIZE]);
+            for _ in 0..total_blocks {
+                OsRng.fill_bytes(&mut *random_block);
+                file.write_all(&*random_block)?;
+            }
 
-        let empty = PartitionIndex::default();
-        let (serialized, needed_blocks) = serialize_and_check_index(&empty, blocks_per_partition)?;
-        if outer_pool.len() < needed_blocks || inner_pool.len() < needed_blocks {
-            return Err(VaultError::VaultFull);
+            let outer_salt: [u8; 32] = salts[0..32].try_into().unwrap();
+            let inner_salt: [u8; 32] = salts[32..64].try_into().unwrap();
+
+            let outer_key =
+                derive_partition_key(outer_passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
+            let inner_key =
+                derive_partition_key(inner_passphrase, &inner_salt, "nmep-v2-vault-inner", kdf)?;
+
+            let (outer_low, outer_high) =
+                derive_root_candidates(&outer_key, &outer_salt, blocks_per_partition);
+            let (inner_low, inner_high) =
+                derive_root_candidates(&inner_key, &inner_salt, blocks_per_partition);
+
+            let outer_root_a = outer_low[0];
+            let outer_root_b = outer_high[0];
+            let inner_root_a = if inner_low[0] != outer_root_a {
+                inner_low[0]
+            } else {
+                inner_low[1]
+            };
+            let inner_root_b = if inner_high[0] != outer_root_b {
+                inner_high[0]
+            } else {
+                inner_high[1]
+            };
+
+            let layout_seed = sample_disjoint_layout_seed(
+                blocks_per_partition,
+                (outer_root_a, outer_root_b),
+                Some((inner_root_a, inner_root_b)),
+            );
+
+            let mut outer_pool = partition_pool_blocks(
+                &layout_seed,
+                ActivePartition::Outer,
+                blocks_per_partition,
+                outer_root_a,
+                outer_root_b,
+            )?;
+            let mut inner_pool = partition_pool_blocks(
+                &layout_seed,
+                ActivePartition::Inner,
+                blocks_per_partition,
+                inner_root_a,
+                inner_root_b,
+            )?;
+            shuffle_with_osrng(&mut outer_pool);
+            shuffle_with_osrng(&mut inner_pool);
+
+            let empty = PartitionIndex::default();
+            let (serialized, needed_blocks) =
+                serialize_and_check_index(&empty, blocks_per_partition)?;
+            if outer_pool.len() < needed_blocks || inner_pool.len() < needed_blocks {
+                return Err(VaultError::VaultFull);
+            }
+
+            write_index_and_root_atomic(
+                &mut file,
+                &outer_key,
+                &outer_salt,
+                ActivePartition::Outer,
+                blocks_per_partition,
+                &layout_seed,
+                1,
+                &serialized,
+                &outer_pool[..needed_blocks],
+                &[],
+                outer_root_a,
+                outer_root_b,
+                #[cfg(test)]
+                false,
+            )?;
+            write_index_and_root_atomic(
+                &mut file,
+                &inner_key,
+                &inner_salt,
+                ActivePartition::Inner,
+                blocks_per_partition,
+                &layout_seed,
+                1,
+                &serialized,
+                &inner_pool[..needed_blocks],
+                &[],
+                inner_root_a,
+                inner_root_b,
+                #[cfg(test)]
+                false,
+            )?;
+
+            file.sync_all()?;
+            sync_parent_dir(path)?;
+            Ok(())
+        })();
+
+        let _ = file.unlock();
+        drop(file);
+        if res.is_ok() {
+            guard.committed = true;
         }
-
-        write_index_and_root_atomic(
-            &mut file,
-            &outer_key,
-            &outer_salt,
-            ActivePartition::Outer,
-            blocks_per_partition,
-            &layout_seed,
-            1,
-            &serialized,
-            &outer_pool[..needed_blocks],
-            outer_root_a,
-            outer_root_b,
-        )?;
-        write_index_and_root_atomic(
-            &mut file,
-            &inner_key,
-            &inner_salt,
-            ActivePartition::Inner,
-            blocks_per_partition,
-            &layout_seed,
-            1,
-            &serialized,
-            &inner_pool[..needed_blocks],
-            inner_root_a,
-            inner_root_b,
-        )?;
-
-        file.sync_all()?;
-        Ok(())
+        res
     }
 
-    /// Initializes a single-partition vault indistinguishable on disk from a dual-partition vault.
+    /// Initializes a single-partition vault indistinguishable on a single disk snapshot from a
+    /// dual-partition vault.
     pub fn init_single_partition(
         path: &Path,
         passphrase: &str,
         blocks_per_partition: usize,
         kdf: KdfPreset,
     ) -> Result<(), VaultError> {
-        if passphrase.is_empty() {
-            return Err(VaultError::EmptyPassphrase);
-        }
-        if blocks_per_partition < MIN_BLOCKS_PER_PARTITION {
-            return Err(VaultError::PartitionTooSmall(blocks_per_partition));
-        }
+        validate_passphrase_for_init(passphrase, kdf)?;
+        validate_blocks_per_partition(blocks_per_partition)?;
         let _ = kdf.params()?;
 
         if let Some(parent) = path.parent() {
@@ -1444,58 +1883,80 @@ impl DeniableVault {
         }
 
         let mut file = create_secure_vault_file(path)?;
+        let mut guard = InitFileGuard {
+            path,
+            committed: false,
+        };
 
-        let mut salts = [0u8; VAULT_SALT_LEN];
-        OsRng.fill_bytes(&mut salts);
-        file.write_all(&salts)?;
+        let res = (|| -> Result<(), VaultError> {
+            let mut salts = [0u8; VAULT_SALT_LEN];
+            OsRng.fill_bytes(&mut salts);
+            file.write_all(&salts)?;
 
-        let total_blocks = blocks_per_partition * 2;
-        let mut random_block = Zeroizing::new([0u8; VAULT_BLOCK_SIZE]);
-        for _ in 0..total_blocks {
-            OsRng.fill_bytes(&mut *random_block);
-            file.write_all(&*random_block)?;
+            let total_blocks = blocks_per_partition * 2;
+            let mut random_block = Zeroizing::new([0u8; VAULT_BLOCK_SIZE]);
+            for _ in 0..total_blocks {
+                OsRng.fill_bytes(&mut *random_block);
+                file.write_all(&*random_block)?;
+            }
+
+            let outer_salt: [u8; 32] = salts[0..32].try_into().unwrap();
+            let outer_key =
+                derive_partition_key(passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
+            let (outer_low, outer_high) =
+                derive_root_candidates(&outer_key, &outer_salt, blocks_per_partition);
+            let outer_root_a = outer_low[0];
+            let outer_root_b = outer_high[0];
+
+            let layout_seed = sample_disjoint_layout_seed(
+                blocks_per_partition,
+                (outer_root_a, outer_root_b),
+                None,
+            );
+            let mut outer_pool = partition_pool_blocks(
+                &layout_seed,
+                ActivePartition::Outer,
+                blocks_per_partition,
+                outer_root_a,
+                outer_root_b,
+            )?;
+            shuffle_with_osrng(&mut outer_pool);
+
+            let empty = PartitionIndex::default();
+            let (serialized, needed_blocks) =
+                serialize_and_check_index(&empty, blocks_per_partition)?;
+            if outer_pool.len() < needed_blocks {
+                return Err(VaultError::VaultFull);
+            }
+
+            write_index_and_root_atomic(
+                &mut file,
+                &outer_key,
+                &outer_salt,
+                ActivePartition::Outer,
+                blocks_per_partition,
+                &layout_seed,
+                1,
+                &serialized,
+                &outer_pool[..needed_blocks],
+                &[],
+                outer_root_a,
+                outer_root_b,
+                #[cfg(test)]
+                false,
+            )?;
+
+            file.sync_all()?;
+            sync_parent_dir(path)?;
+            Ok(())
+        })();
+
+        let _ = file.unlock();
+        drop(file);
+        if res.is_ok() {
+            guard.committed = true;
         }
-
-        let outer_salt: [u8; 32] = salts[0..32].try_into().unwrap();
-        let outer_key = derive_partition_key(passphrase, &outer_salt, "nmep-v2-vault-outer", kdf)?;
-        let (outer_low, outer_high) =
-            derive_root_candidates(&outer_key, &outer_salt, blocks_per_partition);
-        let outer_root_a = outer_low[0];
-        let outer_root_b = outer_high[0];
-
-        let layout_seed =
-            sample_disjoint_layout_seed(blocks_per_partition, (outer_root_a, outer_root_b), None);
-        let mut outer_pool = partition_pool_blocks(
-            &layout_seed,
-            ActivePartition::Outer,
-            blocks_per_partition,
-            outer_root_a,
-            outer_root_b,
-        )?;
-        shuffle_with_osrng(&mut outer_pool);
-
-        let empty = PartitionIndex::default();
-        let (serialized, needed_blocks) = serialize_and_check_index(&empty, blocks_per_partition)?;
-        if outer_pool.len() < needed_blocks {
-            return Err(VaultError::VaultFull);
-        }
-
-        write_index_and_root_atomic(
-            &mut file,
-            &outer_key,
-            &outer_salt,
-            ActivePartition::Outer,
-            blocks_per_partition,
-            &layout_seed,
-            1,
-            &serialized,
-            &outer_pool[..needed_blocks],
-            outer_root_a,
-            outer_root_b,
-        )?;
-
-        file.sync_all()?;
-        Ok(())
+        res
     }
 
     pub fn open(path: &Path, passphrase: &str, kdf: KdfPreset) -> Result<Self, VaultError> {
@@ -1504,16 +1965,22 @@ impl DeniableVault {
             return Err(VaultError::EmptyPassphrase);
         }
 
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut file = open_secure_vault_file(path)?;
         let len = file.metadata()?.len();
-        let min_len = (VAULT_SALT_LEN + 2 * MIN_BLOCKS_PER_PARTITION * VAULT_BLOCK_SIZE) as u64;
+        let min_len = (VAULT_SALT_LEN as u64)
+            + 2 * (MIN_BLOCKS_PER_PARTITION as u64) * (VAULT_BLOCK_SIZE as u64);
+        let max_len = (VAULT_SALT_LEN as u64)
+            + 2 * (MAX_BLOCKS_PER_PARTITION as u64) * (VAULT_BLOCK_SIZE as u64);
         if len < min_len
+            || len > max_len
             || !(len - VAULT_SALT_LEN as u64).is_multiple_of(2 * VAULT_BLOCK_SIZE as u64)
         {
             return Err(VaultError::InvalidVaultSize(len));
         }
-        let blocks_per_partition =
-            ((len - VAULT_SALT_LEN as u64) / (2 * VAULT_BLOCK_SIZE as u64)) as usize;
+        let blocks_per_partition_u64 =
+            (len - VAULT_SALT_LEN as u64) / (2 * VAULT_BLOCK_SIZE as u64);
+        let blocks_per_partition = usize::try_from(blocks_per_partition_u64)
+            .map_err(|_| VaultError::InvalidVaultSize(len))?;
 
         let mut salts = [0u8; VAULT_SALT_LEN];
         file.seek(SeekFrom::Start(0))?;
@@ -1542,36 +2009,54 @@ impl DeniableVault {
         );
 
         match (outer_loaded, inner_loaded) {
-            (Ok(loaded), _) => Ok(Self {
-                file,
-                partition: ActivePartition::Outer,
-                blocks_per_partition,
-                partition_salt: Zeroizing::new(outer_salt),
-                master_key: outer_key,
-                layout_seed: loaded.layout_seed,
-                root_a: loaded.root_a,
-                root_b: loaded.root_b,
-                active_root_is_b: loaded.active_root_is_b,
-                commit_gen: loaded.commit_gen,
-                pool_blocks: loaded.pool_blocks,
-                active_index_blocks: loaded.active_index_blocks,
-                index: loaded.index,
-            }),
-            (_, Ok(loaded)) => Ok(Self {
-                file,
-                partition: ActivePartition::Inner,
-                blocks_per_partition,
-                partition_salt: Zeroizing::new(inner_salt),
-                master_key: inner_key,
-                layout_seed: loaded.layout_seed,
-                root_a: loaded.root_a,
-                root_b: loaded.root_b,
-                active_root_is_b: loaded.active_root_is_b,
-                commit_gen: loaded.commit_gen,
-                pool_blocks: loaded.pool_blocks,
-                active_index_blocks: loaded.active_index_blocks,
-                index: loaded.index,
-            }),
+            (Ok(mut loaded), _) => {
+                resume_interrupted_shreds(&mut file, &mut loaded)?;
+                Ok(Self {
+                    file,
+                    partition: ActivePartition::Outer,
+                    blocks_per_partition,
+                    partition_salt: Zeroizing::new(outer_salt),
+                    master_key: outer_key,
+                    layout_seed: loaded.layout_seed,
+                    root_a: *loaded.root_a,
+                    root_b: *loaded.root_b,
+                    active_root_is_b: *loaded.active_root_is_b,
+                    commit_gen: *loaded.commit_gen,
+                    pool_blocks: loaded.pool_blocks,
+                    active_index_blocks: loaded.active_index_blocks,
+                    index: loaded.index,
+                    #[cfg(test)]
+                    test_fail_before_root_write: false,
+                    #[cfg(test)]
+                    test_fail_post_commit_shred: false,
+                })
+            }
+            (_, Ok(mut loaded)) => {
+                resume_interrupted_shreds(&mut file, &mut loaded)?;
+                Ok(Self {
+                    file,
+                    partition: ActivePartition::Inner,
+                    blocks_per_partition,
+                    partition_salt: Zeroizing::new(inner_salt),
+                    master_key: inner_key,
+                    layout_seed: loaded.layout_seed,
+                    root_a: *loaded.root_a,
+                    root_b: *loaded.root_b,
+                    active_root_is_b: *loaded.active_root_is_b,
+                    commit_gen: *loaded.commit_gen,
+                    pool_blocks: loaded.pool_blocks,
+                    active_index_blocks: loaded.active_index_blocks,
+                    index: loaded.index,
+                    #[cfg(test)]
+                    test_fail_before_root_write: false,
+                    #[cfg(test)]
+                    test_fail_post_commit_shred: false,
+                })
+            }
+            (Err(VaultError::Io(e)), _) | (_, Err(VaultError::Io(e))) => Err(VaultError::Io(e)),
+            (Err(VaultError::IntegrityFailure), _) | (_, Err(VaultError::IntegrityFailure)) => {
+                Err(VaultError::IntegrityFailure)
+            }
             (Err(_), Err(_)) => Err(VaultError::WrongPassphrase),
         }
     }
@@ -1586,6 +2071,10 @@ impl DeniableVault {
 
     pub fn commit_gen(&self) -> u64 {
         self.commit_gen
+    }
+
+    pub fn next_imap_uid(&self) -> u32 {
+        self.index.next_imap_uid
     }
 
     pub fn active_index_blocks(&self) -> &[usize] {
@@ -1616,27 +2105,81 @@ impl DeniableVault {
         self.index.contacts.iter().find(|c| c.petname == petname)
     }
 
-    pub fn contacts_mut(&mut self) -> &mut Vec<VaultContact> {
-        &mut self.index.contacts
+    /// Transactionally mutates the contact list on a cloned candidate index and commits atomically.
+    /// If the disk commit fails, in-memory contact/ratchet state stays synchronized with disk.
+    pub fn update_contacts<F, R>(&mut self, f: F) -> Result<R, VaultError>
+    where
+        F: FnOnce(&mut Vec<VaultContact>) -> R,
+    {
+        let mut next = self.index.clone();
+        let result = f(&mut next.contacts);
+        self.commit_candidate_index(next, &[], &[], &[], false)?;
+        Ok(result)
     }
 
-    pub fn handle_beacon(&self) -> Option<&HandleBeaconRecord> {
-        self.index.beacon.as_ref()
+    /// Fallible transactional contact mutation: only commits if `f` returns `Ok`.
+    pub fn try_update_contacts<F, R, E>(&mut self, f: F) -> Result<Result<R, E>, VaultError>
+    where
+        F: FnOnce(&mut Vec<VaultContact>) -> Result<R, E>,
+    {
+        let mut next = self.index.clone();
+        match f(&mut next.contacts) {
+            Ok(val) => {
+                self.commit_candidate_index(next, &[], &[], &[], false)?;
+                Ok(Ok(val))
+            }
+            Err(err) => Ok(Err(err)),
+        }
     }
 
-    /// Checks whether the current in-memory index fits inside the partition metadata ceiling.
+    pub fn handle_beacons(&self) -> &[HandleBeaconRecord] {
+        &self.index.beacons
+    }
+
+    pub fn primary_handle_beacon(&self) -> Option<&HandleBeaconRecord> {
+        self.index.beacons.first()
+    }
+
+    /// Checks whether the current in-memory index fits inside the partition metadata ceiling
+    /// and retains sufficient free pool blocks for subsequent A/B commits and burns.
     pub fn can_commit_index(&self) -> Result<(), VaultError> {
-        let _ = serialize_and_check_index(&self.index, self.blocks_per_partition)?;
+        let mut preview = self.index.clone();
+        extend_pending_shred_u32(&mut preview.pending_shred_blocks, &self.active_index_blocks)?;
+        let (serialized, needed_index_blocks) =
+            serialize_and_check_index(&preview, self.blocks_per_partition)?;
+        let effective_future_idx = effective_future_index_slots(
+            serialized.len(),
+            needed_index_blocks,
+            self.blocks_per_partition,
+        );
+        let used_data = self.used_data_blocks(&self.index);
+        if self.free_pool_blocks(&[]).len() < needed_index_blocks
+            || used_data + 2 * effective_future_idx > self.pool_blocks.len()
+        {
+            return Err(VaultError::VaultFull);
+        }
         Ok(())
     }
 
-    pub fn set_handle_beacon(&mut self, beacon: HandleBeaconRecord) -> Result<(), VaultError> {
+    pub fn set_handle_beacons(
+        &mut self,
+        beacons: Vec<HandleBeaconRecord>,
+    ) -> Result<(), VaultError> {
+        if beacons.len() > MAX_STORED_BEACONS {
+            return Err(VaultError::TooManyBeacons);
+        }
         let mut next = self.index.clone();
-        next.beacon = Some(beacon);
-        self.commit_candidate_index(next, &[], &[])
+        for old in &mut next.beacons {
+            old.zeroize();
+        }
+        next.beacons = beacons;
+        self.commit_candidate_index(next, &[], &[], &[], false)
     }
 
     pub fn upsert_contact(&mut self, contact: VaultContact) -> Result<(), VaultError> {
+        if contact.petname.trim().is_empty() {
+            return Err(VaultError::InvalidPetname);
+        }
         let mut next = self.index.clone();
         if let Some(existing) = next
             .contacts
@@ -1647,7 +2190,7 @@ impl DeniableVault {
         } else {
             next.contacts.push(contact);
         }
-        self.commit_candidate_index(next, &[], &[])
+        self.commit_candidate_index(next, &[], &[], &[], false)
     }
 
     pub fn remove_contact(&mut self, petname: &str) -> Result<(), VaultError> {
@@ -1657,27 +2200,31 @@ impl DeniableVault {
         if next.contacts.len() == before {
             return Err(VaultError::ContactNotFound);
         }
-        self.commit_candidate_index(next, &[], &[])
+        self.commit_candidate_index(next, &[], &[], &[], true)
     }
 
     pub fn rename_contact(&mut self, from: &str, to: &str) -> Result<(), VaultError> {
+        if to.trim().is_empty() {
+            return Err(VaultError::InvalidPetname);
+        }
+        let mut next = self.index.clone();
+        let Some(pos) = next.contacts.iter().position(|c| c.petname == from) else {
+            return Err(VaultError::ContactNotFound);
+        };
         if from == to {
             return Ok(());
         }
-        let mut next = self.index.clone();
         if next.contacts.iter().any(|c| c.petname == to) {
             return Err(VaultError::ContactExists);
         }
-        let Some(contact) = next.contacts.iter_mut().find(|c| c.petname == from) else {
-            return Err(VaultError::ContactNotFound);
-        };
-        contact.petname = to.to_string();
-        self.commit_candidate_index(next, &[], &[])
+        next.contacts[pos].petname.zeroize();
+        next.contacts[pos].petname = to.to_string();
+        self.commit_candidate_index(next, &[], &[], &[], false)
     }
 
     pub fn commit_index(&mut self) -> Result<(), VaultError> {
         let next = self.index.clone();
-        self.commit_candidate_index(next, &[], &[])
+        self.commit_candidate_index(next, &[], &[], &[], false)
     }
 
     pub fn list_messages(&self) -> &[VaultMessageMeta] {
@@ -1791,15 +2338,22 @@ impl DeniableVault {
         physical_file_offset(physical_block)
     }
 
+    fn used_data_blocks(&self, index: &PartitionIndex) -> usize {
+        index.messages.iter().map(|m| m.data_blocks.len()).sum()
+    }
+
     fn free_pool_blocks(&self, extra_reserved: &[usize]) -> Vec<usize> {
         let mut used = BTreeSet::new();
-        for &blk in &self.active_index_blocks {
+        for &blk in self.active_index_blocks.iter() {
             used.insert(blk);
         }
         for msg in &self.index.messages {
             for &blk in &msg.data_blocks {
                 used.insert(blk);
             }
+        }
+        for &blk_u32 in &self.index.pending_shred_blocks {
+            used.insert(blk_u32 as usize);
         }
         for &blk in extra_reserved {
             used.insert(blk);
@@ -1827,23 +2381,65 @@ impl DeniableVault {
 
     fn commit_candidate_index(
         &mut self,
-        next_index: PartitionIndex,
+        mut next_index: PartitionIndex,
         newly_allocated_data: &[usize],
+        blocks_to_shred_before_root: &[usize],
         blocks_to_shred_after_commit: &[usize],
+        allow_shrink: bool,
     ) -> Result<(), VaultError> {
-        let (serialized, needed_index_blocks) =
-            serialize_and_check_index(&next_index, self.blocks_per_partition)?;
-        let new_index_blocks =
-            self.allocate_random_blocks(needed_index_blocks, newly_allocated_data)?;
+        // Record every block requiring post-commit erasure inside the candidate index before root
+        // publication so a crash after root fsync deterministically finishes shredding on reopen.
+        extend_pending_shred_u32(
+            &mut next_index.pending_shred_blocks,
+            &self.active_index_blocks,
+        )?;
+        extend_pending_shred_u32(
+            &mut next_index.pending_shred_blocks,
+            blocks_to_shred_after_commit,
+        )?;
 
-        let next_gen = self
-            .commit_gen
-            .checked_add(1)
-            .ok_or(VaultError::IndexOverflow)?;
+        let (serialized, needed_index_blocks) =
+            match serialize_and_check_index(&next_index, self.blocks_per_partition) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback_aborted_data_blocks(newly_allocated_data);
+                    return Err(err);
+                }
+            };
+
+        if !allow_shrink {
+            let effective_future_idx = effective_future_index_slots(
+                serialized.len(),
+                needed_index_blocks,
+                self.blocks_per_partition,
+            );
+            let used_data_after = self.used_data_blocks(&next_index);
+            if used_data_after + 2 * effective_future_idx > self.pool_blocks.len() {
+                self.rollback_aborted_data_blocks(newly_allocated_data);
+                return Err(VaultError::VaultFull);
+            }
+        }
+
+        let new_index_blocks =
+            match self.allocate_random_blocks(needed_index_blocks, newly_allocated_data) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.rollback_aborted_data_blocks(newly_allocated_data);
+                    return Err(err);
+                }
+            };
+
+        let next_gen = match self.commit_gen.checked_add(1) {
+            Some(g) => g,
+            None => {
+                self.rollback_aborted_data_blocks(newly_allocated_data);
+                return Err(VaultError::IndexOverflow);
+            }
+        };
         let target_root = self.standby_root_block();
         let partner_root = self.active_root_block();
 
-        write_index_and_root_atomic(
+        if let Err(err) = write_index_and_root_atomic(
             &mut self.file,
             &self.master_key,
             &self.partition_salt,
@@ -1853,26 +2449,71 @@ impl DeniableVault {
             next_gen,
             &serialized,
             &new_index_blocks,
+            blocks_to_shred_before_root,
             target_root,
             partner_root,
-        )?;
+            #[cfg(test)]
+            self.test_fail_before_root_write,
+        ) {
+            self.rollback_aborted_data_blocks(newly_allocated_data);
+            return Err(err);
+        }
 
-        let old_index_blocks = std::mem::replace(&mut self.active_index_blocks, new_index_blocks);
+        // Durability boundary crossed: standby root (`next_gen`) is synced on disk.
+        // Update in-memory state immediately and NEVER shred `newly_allocated_data` from here on.
+        let _old_index_blocks = std::mem::replace(
+            &mut self.active_index_blocks,
+            Zeroizing::new(new_index_blocks),
+        );
         self.commit_gen = next_gen;
         self.active_root_is_b = !self.active_root_is_b;
         self.index = next_index;
 
-        let mut retired =
-            Vec::with_capacity(old_index_blocks.len() + blocks_to_shred_after_commit.len());
-        retired.extend_from_slice(&old_index_blocks);
-        retired.extend_from_slice(blocks_to_shred_after_commit);
-        shred_physical_blocks(&mut self.file, &retired)?;
+        let retired: Vec<usize> = self
+            .index
+            .pending_shred_blocks
+            .iter()
+            .map(|&b| b as usize)
+            .collect();
 
-        self.cover_reencrypt_free_blocks(&retired)?;
-        self.file.sync_all()?;
+        // Post-commit erasure: shred retired blocks + cover blocks + sync, THEN shred the prior
+        // active root (`partner_root`) last so reopening after an error/crash resumes cleanly.
+        let post_commit_res = (|| -> Result<(), VaultError> {
+            #[cfg(test)]
+            if self.test_fail_post_commit_shred {
+                return Err(VaultError::Io(std::io::Error::other(
+                    "injected post-commit shred I/O failure",
+                )));
+            }
+            if !retired.is_empty() {
+                shred_physical_blocks(&mut self.file, &retired)?;
+            }
+            self.cover_reencrypt_free_blocks(&retired)?;
+            self.file.sync_all()?;
+            shred_physical_blocks(&mut self.file, &[partner_root])?;
+            self.file.sync_all()?;
+            Ok(())
+        })();
+
+        if post_commit_res.is_ok() {
+            self.index.pending_shred_blocks.zeroize();
+            self.index.pending_shred_blocks.clear();
+        }
+        // If post-commit erasure failed, `self.index.pending_shred_blocks` remains populated and
+        // `partner_root` remains unshredded so the next commit or `open()` retries shredding
+        // without touching the committed live message blocks.
         Ok(())
     }
 
+    fn rollback_aborted_data_blocks(&mut self, allocated: &[usize]) {
+        if !allocated.is_empty() {
+            let _ = shred_physical_blocks(&mut self.file, allocated);
+            let _ = self.file.sync_all();
+        }
+    }
+
+    /// Re-encrypts up to `COVER_BLOCKS_PER_HALF` free blocks in each half of the active partition's
+    /// pool, degrading gracefully when one half has fewer than `COVER_BLOCKS_PER_HALF` free blocks.
     fn cover_reencrypt_free_blocks(&mut self, already_touched: &[usize]) -> Result<(), VaultError> {
         let free = self.free_pool_blocks(&[]);
         let mut free_low: Vec<usize> = free
@@ -1903,18 +2544,21 @@ impl DeniableVault {
     fn prepare_and_write_message_blocks(
         &mut self,
         msg_id: &[u8; 16],
-        body: &VaultMessageBody,
+        body_bytes: &[u8],
         commit_gen: u64,
-        reserve_index_slots: usize,
+        needed_index_blocks: usize,
     ) -> Result<WrittenMessageBlocks, VaultError> {
-        let body_bytes =
-            Zeroizing::new(postcard::to_stdvec(body).map_err(|_| VaultError::Serialization)?);
-        let body_hash = *blake3::hash(&body_bytes).as_bytes();
-        let total_plain_len = 4 + body_bytes.len();
+        let body_len_u32 = u32::try_from(body_bytes.len()).map_err(|_| VaultError::VaultFull)?;
+        let body_hash = hash_plaintext_bytes(body_bytes);
+        let total_plain_len = body_bytes
+            .len()
+            .checked_add(4)
+            .ok_or(VaultError::VaultFull)?;
         let needed_data_blocks = total_plain_len.div_ceil(VAULT_BLOCK_CAPACITY).max(1);
 
-        // Keep enough free pool blocks for both this A/B commit and a future burn commit.
-        let required_free = needed_data_blocks + reserve_index_slots * 2;
+        let required_free = needed_data_blocks
+            .checked_add(needed_index_blocks)
+            .ok_or(VaultError::VaultFull)?;
         if self.free_pool_blocks(&[]).len() < required_free {
             return Err(VaultError::VaultFull);
         }
@@ -1927,11 +2571,12 @@ impl DeniableVault {
 
         let mut padded = Zeroizing::new(vec![0u8; needed_data_blocks * VAULT_BLOCK_CAPACITY]);
         OsRng.fill_bytes(&mut padded[total_plain_len..]);
-        padded[0..4].copy_from_slice(&(body_bytes.len() as u32).to_le_bytes());
-        padded[4..4 + body_bytes.len()].copy_from_slice(&body_bytes);
+        padded[0..4].copy_from_slice(&body_len_u32.to_le_bytes());
+        padded[4..4 + body_bytes.len()].copy_from_slice(body_bytes);
 
         let total_blocks = self.blocks_per_partition * 2;
         for (chunk_idx, &phys_blk) in allocated.iter().enumerate() {
+            let chunk_idx_u32 = u32::try_from(chunk_idx).map_err(|_| VaultError::VaultFull)?;
             let mut plain = Zeroizing::new([0u8; VAULT_BLOCK_CAPACITY]);
             plain.copy_from_slice(
                 &padded[chunk_idx * VAULT_BLOCK_CAPACITY..(chunk_idx + 1) * VAULT_BLOCK_CAPACITY],
@@ -1943,7 +2588,7 @@ impl DeniableVault {
                 phys_blk,
                 commit_gen,
                 msg_id,
-                chunk_idx as u32,
+                chunk_idx_u32,
             );
             let enc = encrypt_block_with_aad(&data_key, &aad, &plain)?;
             self.file
@@ -1959,11 +2604,14 @@ impl DeniableVault {
     }
 
     pub fn store_message(&mut self, msg: NewVaultMessage) -> Result<[u8; 16], VaultError> {
+        if self.index.messages.iter().any(|m| m.id == msg.id) {
+            return Err(VaultError::DuplicateMessageId);
+        }
         let next_gen = self
             .commit_gen
             .checked_add(1)
             .ok_or(VaultError::IndexOverflow)?;
-        let subject_preview: String = msg.body.subject.chars().take(72).collect();
+        let subject_preview = make_subject_preview(&msg.body.subject, msg.burn_after_read);
         let folder = match msg.direction {
             MessageDirection::Inbound => MailFolder::Inbox,
             MessageDirection::Outbound => MailFolder::Sent,
@@ -1976,11 +2624,23 @@ impl DeniableVault {
         let snippet = make_snippet(&msg.body.body_text, msg.burn_after_read);
         let has_attachments = !msg.body.attachments.is_empty();
 
-        // Pre-validate index ceiling using exact expected block count before writing to disk.
+        // Pre-validate index ceiling and post-commit reserve before writing data blocks to disk.
         let body_bytes =
             Zeroizing::new(postcard::to_stdvec(&msg.body).map_err(|_| VaultError::Serialization)?);
-        let needed_data_blocks = (4 + body_bytes.len()).div_ceil(VAULT_BLOCK_CAPACITY).max(1);
+        let needed_data_blocks = body_bytes
+            .len()
+            .checked_add(4)
+            .ok_or(VaultError::VaultFull)?
+            .div_ceil(VAULT_BLOCK_CAPACITY)
+            .max(1);
         let placeholder_blocks = vec![self.blocks_per_partition * 2; needed_data_blocks];
+
+        let mut preview_index = self.index.clone();
+        let imap_uid = preview_index.alloc_imap_uid()?;
+        extend_pending_shred_u32(
+            &mut preview_index.pending_shred_blocks,
+            &self.active_index_blocks,
+        )?;
 
         let mut candidate_meta = VaultMessageMeta {
             id: msg.id,
@@ -2001,17 +2661,26 @@ impl DeniableVault {
             body_hash: [0u8; 32],
             msg_key: [0u8; 32],
             data_commit_gen: next_gen,
+            imap_uid,
         };
 
-        let mut preview_index = self.index.clone();
         preview_index.messages.push(candidate_meta.clone());
-        let (_, needed_index_blocks) =
+        let (preview_ser, needed_index_blocks) =
             serialize_and_check_index(&preview_index, self.blocks_per_partition)?;
+        let effective_future_idx = effective_future_index_slots(
+            preview_ser.len(),
+            needed_index_blocks,
+            self.blocks_per_partition,
+        );
+        let used_data_after = self.used_data_blocks(&self.index) + needed_data_blocks;
+        if used_data_after + 2 * effective_future_idx > self.pool_blocks.len() {
+            return Err(VaultError::VaultFull);
+        }
         drop(preview_index);
 
         let written = self.prepare_and_write_message_blocks(
             &msg.id,
-            &msg.body,
+            &body_bytes,
             next_gen,
             needed_index_blocks,
         )?;
@@ -2021,28 +2690,43 @@ impl DeniableVault {
         candidate_meta.msg_key = *written.msg_key;
 
         let mut next_index = self.index.clone();
+        let committed_uid = next_index.alloc_imap_uid()?;
+        debug_assert_eq!(committed_uid, imap_uid);
+        candidate_meta.imap_uid = committed_uid;
         next_index.messages.push(candidate_meta);
-        if let Err(err) = self.commit_candidate_index(next_index, &allocated, &[]) {
-            let _ = shred_physical_blocks(&mut self.file, &allocated);
-            return Err(err);
-        }
+        self.commit_candidate_index(next_index, &allocated, &[], &[], false)?;
         Ok(msg.id)
     }
 
     pub fn record_sent_message(&mut self, input: SentMessageInput) -> Result<[u8; 16], VaultError> {
+        if self.index.messages.iter().any(|m| m.id == input.id) {
+            return Err(VaultError::DuplicateMessageId);
+        }
         let next_gen = self
             .commit_gen
             .checked_add(1)
             .ok_or(VaultError::IndexOverflow)?;
-        let subject_preview: String = input.body.subject.chars().take(72).collect();
+        let subject_preview = make_subject_preview(&input.body.subject, input.burn_after_read);
         let snippet = make_snippet(&input.body.body_text, input.burn_after_read);
         let has_attachments = !input.body.attachments.is_empty();
 
         let body_bytes = Zeroizing::new(
             postcard::to_stdvec(&input.body).map_err(|_| VaultError::Serialization)?,
         );
-        let needed_data_blocks = (4 + body_bytes.len()).div_ceil(VAULT_BLOCK_CAPACITY).max(1);
+        let needed_data_blocks = body_bytes
+            .len()
+            .checked_add(4)
+            .ok_or(VaultError::VaultFull)?
+            .div_ceil(VAULT_BLOCK_CAPACITY)
+            .max(1);
         let placeholder_blocks = vec![self.blocks_per_partition * 2; needed_data_blocks];
+
+        let mut preview_index = self.index.clone();
+        let imap_uid = preview_index.alloc_imap_uid()?;
+        extend_pending_shred_u32(
+            &mut preview_index.pending_shred_blocks,
+            &self.active_index_blocks,
+        )?;
 
         let mut candidate_meta = VaultMessageMeta {
             id: input.id,
@@ -2063,17 +2747,26 @@ impl DeniableVault {
             body_hash: [0u8; 32],
             msg_key: [0u8; 32],
             data_commit_gen: next_gen,
+            imap_uid,
         };
 
-        let mut preview_index = self.index.clone();
         preview_index.messages.push(candidate_meta.clone());
-        let (_, needed_index_blocks) =
+        let (preview_ser, needed_index_blocks) =
             serialize_and_check_index(&preview_index, self.blocks_per_partition)?;
+        let effective_future_idx = effective_future_index_slots(
+            preview_ser.len(),
+            needed_index_blocks,
+            self.blocks_per_partition,
+        );
+        let used_data_after = self.used_data_blocks(&self.index) + needed_data_blocks;
+        if used_data_after + 2 * effective_future_idx > self.pool_blocks.len() {
+            return Err(VaultError::VaultFull);
+        }
         drop(preview_index);
 
         let written = self.prepare_and_write_message_blocks(
             &input.id,
-            &input.body,
+            &body_bytes,
             next_gen,
             needed_index_blocks,
         )?;
@@ -2083,11 +2776,11 @@ impl DeniableVault {
         candidate_meta.msg_key = *written.msg_key;
 
         let mut next_index = self.index.clone();
+        let committed_uid = next_index.alloc_imap_uid()?;
+        debug_assert_eq!(committed_uid, imap_uid);
+        candidate_meta.imap_uid = committed_uid;
         next_index.messages.push(candidate_meta);
-        if let Err(err) = self.commit_candidate_index(next_index, &allocated, &[]) {
-            let _ = shred_physical_blocks(&mut self.file, &allocated);
-            return Err(err);
-        }
+        self.commit_candidate_index(next_index, &allocated, &[], &[], false)?;
         Ok(input.id)
     }
 
@@ -2099,7 +2792,7 @@ impl DeniableVault {
             .commit_gen
             .checked_add(1)
             .ok_or(VaultError::IndexOverflow)?;
-        let subject_preview: String = input.body.subject.chars().take(72).collect();
+        let subject_preview = make_subject_preview(&input.body.subject, input.burn_after_read);
         let snippet = make_snippet(&input.body.body_text, input.burn_after_read);
         let has_attachments = !input.body.attachments.is_empty();
         let petname = input.to_target.trim().to_string();
@@ -2121,15 +2814,24 @@ impl DeniableVault {
             Some(id) => id,
             None => {
                 let mut generated = [0u8; 16];
-                OsRng.fill_bytes(&mut generated);
-                generated
+                loop {
+                    OsRng.fill_bytes(&mut generated);
+                    if !self.index.messages.iter().any(|m| m.id == generated) {
+                        break generated;
+                    }
+                }
             }
         };
 
         let body_bytes = Zeroizing::new(
             postcard::to_stdvec(&input.body).map_err(|_| VaultError::Serialization)?,
         );
-        let needed_data_blocks = (4 + body_bytes.len()).div_ceil(VAULT_BLOCK_CAPACITY).max(1);
+        let needed_data_blocks = body_bytes
+            .len()
+            .checked_add(4)
+            .ok_or(VaultError::VaultFull)?
+            .div_ceil(VAULT_BLOCK_CAPACITY)
+            .max(1);
         let placeholder_blocks = vec![self.blocks_per_partition * 2; needed_data_blocks];
 
         let mut preview_index = self.index.clone();
@@ -2148,6 +2850,7 @@ impl DeniableVault {
             target.data_commit_gen = next_gen;
             old
         } else {
+            let new_uid = preview_index.alloc_imap_uid()?;
             preview_index.messages.push(VaultMessageMeta {
                 id,
                 petname: petname.clone(),
@@ -2167,16 +2870,33 @@ impl DeniableVault {
                 body_hash: [0u8; 32],
                 msg_key: [0u8; 32],
                 data_commit_gen: next_gen,
+                imap_uid: new_uid,
             });
             Vec::new()
         };
 
-        let (_, needed_index_blocks) =
+        extend_pending_shred_u32(
+            &mut preview_index.pending_shred_blocks,
+            &self.active_index_blocks,
+        )?;
+        extend_pending_shred_u32(&mut preview_index.pending_shred_blocks, &old_blocks)?;
+
+        let (preview_ser, needed_index_blocks) =
             serialize_and_check_index(&preview_index, self.blocks_per_partition)?;
+        let effective_future_idx = effective_future_index_slots(
+            preview_ser.len(),
+            needed_index_blocks,
+            self.blocks_per_partition,
+        );
+        let used_data_after =
+            self.used_data_blocks(&self.index) - old_blocks.len() + needed_data_blocks;
+        if used_data_after + 2 * effective_future_idx > self.pool_blocks.len() {
+            return Err(VaultError::VaultFull);
+        }
         drop(preview_index);
 
         let written =
-            self.prepare_and_write_message_blocks(&id, &input.body, next_gen, needed_index_blocks)?;
+            self.prepare_and_write_message_blocks(&id, &body_bytes, next_gen, needed_index_blocks)?;
         let new_blocks = written.blocks;
         let body_hash = written.body_hash;
         let msg_key = written.msg_key;
@@ -2184,6 +2904,11 @@ impl DeniableVault {
         let mut next_index = self.index.clone();
         if let Some(pos) = existing_pos {
             let target = &mut next_index.messages[pos];
+            target.petname.zeroize();
+            target.to_target.zeroize();
+            target.subject_preview.zeroize();
+            target.snippet.zeroize();
+            target.body_hash.zeroize();
             target.msg_key.zeroize();
             target.data_blocks = new_blocks.clone();
             target.petname = petname;
@@ -2198,6 +2923,7 @@ impl DeniableVault {
             target.msg_key = *msg_key;
             target.data_commit_gen = next_gen;
         } else {
+            let new_uid = next_index.alloc_imap_uid()?;
             next_index.messages.push(VaultMessageMeta {
                 id,
                 petname,
@@ -2217,14 +2943,12 @@ impl DeniableVault {
                 body_hash,
                 msg_key: *msg_key,
                 data_commit_gen: next_gen,
+                imap_uid: new_uid,
             });
         }
 
         // Old draft blocks are shredded only after the new standby root commits cleanly.
-        if let Err(err) = self.commit_candidate_index(next_index, &new_blocks, &old_blocks) {
-            let _ = shred_physical_blocks(&mut self.file, &new_blocks);
-            return Err(err);
-        }
+        self.commit_candidate_index(next_index, &new_blocks, &[], &old_blocks, false)?;
         Ok(id)
     }
 
@@ -2265,12 +2989,15 @@ impl DeniableVault {
                 msg.read = read;
             }
             if let Some(ref lbls) = cleaned_labels {
+                for old in &mut msg.labels {
+                    old.zeroize();
+                }
                 msg.labels = lbls.clone();
             }
             updated += 1;
         }
         if updated > 0 {
-            self.commit_candidate_index(next_index, &[], &[])?;
+            self.commit_candidate_index(next_index, &[], &[], &[], false)?;
         }
         Ok(updated)
     }
@@ -2288,6 +3015,8 @@ impl DeniableVault {
             if phys_blk >= total_blocks {
                 return Err(VaultError::IntegrityFailure);
             }
+            let chunk_idx_u32 =
+                u32::try_from(chunk_idx).map_err(|_| VaultError::IntegrityFailure)?;
             let mut raw = [0u8; VAULT_BLOCK_SIZE];
             self.file
                 .seek(SeekFrom::Start(physical_file_offset(phys_blk)))?;
@@ -2299,7 +3028,7 @@ impl DeniableVault {
                 phys_blk,
                 meta.data_commit_gen,
                 &meta.id,
-                chunk_idx as u32,
+                chunk_idx_u32,
             );
             let plain = decrypt_block_with_aad(&data_key, &aad, &raw)
                 .map_err(|_| VaultError::IntegrityFailure)?;
@@ -2309,11 +3038,14 @@ impl DeniableVault {
             return Err(VaultError::IntegrityFailure);
         }
         let body_len = u32::from_le_bytes(flat[0..4].try_into().unwrap()) as usize;
-        if 4 + body_len > flat.len() {
+        let total_len = body_len
+            .checked_add(4)
+            .ok_or(VaultError::IntegrityFailure)?;
+        if total_len > flat.len() {
             return Err(VaultError::IntegrityFailure);
         }
-        let payload = &flat[4..4 + body_len];
-        let actual_hash = *blake3::hash(payload).as_bytes();
+        let payload = &flat[4..total_len];
+        let actual_hash = hash_plaintext_bytes(payload);
         if !bool::from(actual_hash.ct_eq(&meta.body_hash)) {
             return Err(VaultError::IntegrityFailure);
         }
@@ -2353,10 +3085,11 @@ impl DeniableVault {
         let should_burn = meta.burn_after_read && trigger_burn;
         if should_burn {
             self.burn_message(msg_id)?;
+            meta.msg_key.zeroize();
         } else if !meta.read {
             let mut next_index = self.index.clone();
             next_index.messages[pos].read = true;
-            self.commit_candidate_index(next_index, &[], &[])?;
+            self.commit_candidate_index(next_index, &[], &[], &[], false)?;
             meta.read = true;
         }
         Ok((meta, body, should_burn))
@@ -2374,25 +3107,252 @@ impl DeniableVault {
         let blocks_to_shred = removed.data_blocks.clone();
         removed.zeroize();
 
-        // Commit the index without the per-message key first, then shred data and old index blocks.
-        self.commit_candidate_index(next_index, &[], &blocks_to_shred)?;
+        // Erase message data blocks before publishing the new root (closing the crash window on
+        // burned bodies), then erase old index blocks and stale partner root post-commit.
+        self.commit_candidate_index(next_index, &[], &blocks_to_shred, &[], true)?;
         Ok(())
     }
 
     pub fn sweep_expired(&mut self, current_epoch: u64) -> Result<usize, VaultError> {
-        let expired_ids: Vec<[u8; 16]> = self
-            .index
-            .messages
-            .iter()
-            .filter_map(|m| match m.ttl_expiry_epoch {
-                Some(exp) if current_epoch >= exp => Some(m.id),
-                _ => None,
-            })
-            .collect();
-        let count = expired_ids.len();
-        for id in expired_ids {
-            self.burn_message(&id)?;
+        let mut next_index = self.index.clone();
+        let mut blocks_to_shred = Vec::new();
+        let mut expired_count = 0usize;
+        let mut kept = Vec::with_capacity(next_index.messages.len());
+        for mut msg in next_index.messages.drain(..) {
+            let is_expired = matches!(msg.ttl_expiry_epoch, Some(exp) if current_epoch >= exp);
+            if is_expired {
+                blocks_to_shred.extend_from_slice(&msg.data_blocks);
+                msg.zeroize();
+                expired_count += 1;
+            } else {
+                kept.push(msg);
+            }
         }
-        Ok(count)
+        if expired_count == 0 {
+            return Ok(0);
+        }
+        next_index.messages = kept;
+        self.commit_candidate_index(next_index, &[], &blocks_to_shred, &[], true)?;
+        Ok(expired_count)
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_unit_vault_path(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = UNIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("anonmail_unit_{name}_{nanos}_{seq}.vault"))
+    }
+
+    fn unit_msg(id: [u8; 16], body: &str) -> NewVaultMessage {
+        NewVaultMessage {
+            id,
+            petname: "alice".to_string(),
+            direction: MessageDirection::Inbound,
+            epoch_utc: 10,
+            burn_after_read: false,
+            ttl_expiry_epoch: None,
+            body: VaultMessageBody {
+                subject: "Subj".to_string(),
+                body_text: body.to_string(),
+                attachments: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn vault_01_post_commit_shred_error_preserves_live_blocks_and_recovers_on_reopen() {
+        let path = temp_unit_vault_path("vault01_post_commit");
+        DeniableVault::init(
+            &path,
+            "outer-v01-unit",
+            "inner-v01-unit",
+            MIN_BLOCKS_PER_PARTITION,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
+
+        let mut vault = DeniableVault::open(&path, "inner-v01-unit", KdfPreset::FastTest).unwrap();
+        let prev_root = vault.active_root_block();
+        let prev_idx = vault.active_index_blocks().to_vec();
+        let snap_before = std::fs::read(&path).unwrap();
+        let prev_root_bytes = snap_before[physical_file_offset(prev_root) as usize
+            ..physical_file_offset(prev_root) as usize + VAULT_BLOCK_SIZE]
+            .to_vec();
+        let prev_idx_bytes = snap_before[physical_file_offset(prev_idx[0]) as usize
+            ..physical_file_offset(prev_idx[0]) as usize + VAULT_BLOCK_SIZE]
+            .to_vec();
+
+        // Inject I/O error strictly after standby root sync: live message MUST stay readable!
+        vault.test_fail_post_commit_shred = true;
+        let msg_id = [0x51u8; 16];
+        vault
+            .store_message(unit_msg(msg_id, "LIVE_COMMITTED_PAYLOAD_MUST_SURVIVE"))
+            .unwrap();
+        let (_, body) = vault.peek_message(&msg_id).unwrap();
+        assert_eq!(body.body_text, "LIVE_COMMITTED_PAYLOAD_MUST_SURVIVE");
+        assert!(
+            !vault.index.pending_shred_blocks.is_empty(),
+            "deferred shred list must be retained after post-commit I/O error"
+        );
+        drop(vault);
+
+        // Before reopen, stale partner root and old index were still on disk due to injected error.
+        let snap_interrupted = std::fs::read(&path).unwrap();
+        assert_eq!(
+            &snap_interrupted[physical_file_offset(prev_root) as usize
+                ..physical_file_offset(prev_root) as usize + VAULT_BLOCK_SIZE],
+            prev_root_bytes.as_slice()
+        );
+
+        // Reopen detects stale partner root, finishes shredding old index + partner root, and keeps
+        // the committed live message intact.
+        let mut reopened =
+            DeniableVault::open(&path, "inner-v01-unit", KdfPreset::FastTest).unwrap();
+        let (_, recovered) = reopened.peek_message(&msg_id).unwrap();
+        assert_eq!(recovered.body_text, "LIVE_COMMITTED_PAYLOAD_MUST_SURVIVE");
+        assert!(reopened.index.pending_shred_blocks.is_empty());
+        drop(reopened);
+
+        let snap_healed = std::fs::read(&path).unwrap();
+        assert_ne!(
+            &snap_healed[physical_file_offset(prev_root) as usize
+                ..physical_file_offset(prev_root) as usize + VAULT_BLOCK_SIZE],
+            prev_root_bytes.as_slice(),
+            "reopen must shred stale partner root"
+        );
+        assert_ne!(
+            &snap_healed[physical_file_offset(prev_idx[0]) as usize
+                ..physical_file_offset(prev_idx[0]) as usize + VAULT_BLOCK_SIZE],
+            prev_idx_bytes.as_slice(),
+            "reopen must shred deferred old index block"
+        );
+
+        // Subsequent clean open must perform zero disk writes.
+        let reopened2 = DeniableVault::open(&path, "inner-v01-unit", KdfPreset::FastTest).unwrap();
+        drop(reopened2);
+        let snap_after_clean_open = std::fs::read(&path).unwrap();
+        assert_eq!(snap_healed, snap_after_clean_open);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn vault_01_pre_root_error_rolls_back_cleanly_without_mutating_state() {
+        let path = temp_unit_vault_path("vault01_pre_root");
+        DeniableVault::init(
+            &path,
+            "outer-v01-pre",
+            "inner-v01-pre",
+            MIN_BLOCKS_PER_PARTITION,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
+
+        let mut vault = DeniableVault::open(&path, "inner-v01-pre", KdfPreset::FastTest).unwrap();
+        let gen_before = vault.commit_gen();
+        vault.test_fail_before_root_write = true;
+
+        let err = vault
+            .store_message(unit_msg([0x52u8; 16], "ABORTED_MSG"))
+            .unwrap_err();
+        assert!(matches!(err, VaultError::Io(_)));
+        assert_eq!(vault.commit_gen(), gen_before);
+        assert!(vault.list_messages().is_empty());
+        drop(vault);
+
+        let reopened = DeniableVault::open(&path, "inner-v01-pre", KdfPreset::FastTest).unwrap();
+        assert_eq!(reopened.commit_gen(), gen_before);
+        assert!(reopened.list_messages().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dep_03_argon2_memory_block_implements_zeroize_and_derives_deterministic_key() {
+        let salt = [0x42u8; 32];
+        let k1 = derive_partition_key(
+            "test-passphrase-123",
+            &salt,
+            "nmep-v2-vault-outer",
+            KdfPreset::FastTest,
+        )
+        .unwrap();
+        let k2 = derive_partition_key(
+            "test-passphrase-123",
+            &salt,
+            "nmep-v2-vault-outer",
+            KdfPreset::FastTest,
+        )
+        .unwrap();
+        assert_eq!(*k1, *k2);
+
+        // Verify caller-owned Zeroizing<Vec<argon2::Block>> actually wipes block contents on drop/zeroize.
+        let mut blocks = Zeroizing::new(vec![Block::default(); 4]);
+        let params = KdfPreset::FastTest.params().unwrap();
+        let block_count = params.block_count();
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let mut out = Zeroizing::new([0u8; 32]);
+        let mut full = Zeroizing::new(vec![Block::default(); block_count]);
+        argon2
+            .hash_password_into_with_memory(b"pass", &salt, &mut *out, &mut *full)
+            .unwrap();
+        assert!(full.iter().any(|b| b.as_ref().iter().any(|&w| w != 0)));
+        full.zeroize();
+        assert!(full.iter().all(|b| b.as_ref().iter().all(|&w| w == 0)));
+        blocks.zeroize();
+        assert!(blocks.iter().all(|b| b.as_ref().iter().all(|&w| w == 0)));
+    }
+
+    #[test]
+    fn vault_11_drop_helper_zeroizes_layout_pool_roots_and_keys() {
+        let path = temp_unit_vault_path("vault11_zeroize");
+        DeniableVault::init(
+            &path,
+            "outer-v11-unit",
+            "inner-v11-unit",
+            MIN_BLOCKS_PER_PARTITION,
+            KdfPreset::FastTest,
+        )
+        .unwrap();
+
+        let mut vault = DeniableVault::open(&path, "inner-v11-unit", KdfPreset::FastTest).unwrap();
+        vault
+            .store_message(unit_msg([0x11u8; 16], "secret payload"))
+            .unwrap();
+        assert!(!vault.pool_blocks.is_empty());
+        assert!(!vault.active_index_blocks.is_empty());
+        assert!(vault.commit_gen > 0);
+        assert!(vault.master_key.iter().any(|&b| b != 0));
+
+        vault.zeroize_in_memory_secrets();
+
+        assert!(vault.master_key.iter().all(|&b| b == 0));
+        assert!(vault.layout_seed.iter().all(|&b| b == 0));
+        assert!(vault.partition_salt.iter().all(|&b| b == 0));
+        assert!(vault.pool_blocks.is_empty());
+        assert!(vault.active_index_blocks.is_empty());
+        assert_eq!(vault.root_a, 0);
+        assert_eq!(vault.root_b, 0);
+        assert!(!vault.active_root_is_b);
+        assert_eq!(vault.commit_gen, 0);
+        assert!(vault.index.contacts.is_empty());
+        assert!(vault.index.messages.is_empty());
+        assert!(vault.index.beacons.is_empty());
+        assert!(vault.index.pending_shred_blocks.is_empty());
+        assert_eq!(vault.index.next_imap_uid, 0);
+
+        drop(vault);
+        let _ = std::fs::remove_file(&path);
     }
 }

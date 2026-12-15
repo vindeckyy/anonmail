@@ -168,7 +168,7 @@ async fn finding_21_imap_examine_peek_and_select_burn_semantics() {
             sample_imap_msg(20, "bob", "Regular Mail", "NORMAL_BODY", false),
         ],
     );
-    let cfg = ImapAirlockConfig::new("f21-token").unwrap();
+    let cfg = ImapAirlockConfig::new("f21-token-0123456789").unwrap();
     let srv = ImapAirlockServer::bind("127.0.0.1:0".parse().unwrap(), cfg, backend.clone())
         .await
         .unwrap();
@@ -182,7 +182,7 @@ async fn finding_21_imap_examine_peek_and_select_burn_semantics() {
     let _ = read_available(&mut c).await;
 
     // Login and open mailbox read-only via EXAMINE.
-    c.write_all(b"A1 LOGIN op f21-token\r\nA2 EXAMINE INBOX\r\n")
+    c.write_all(b"A1 LOGIN op f21-token-0123456789\r\nA2 EXAMINE INBOX\r\n")
         .await
         .unwrap();
     let resp = read_available(&mut c).await;
@@ -259,7 +259,7 @@ async fn finding_22_smtp_and_imap_mandatory_auth_and_http_smuggling_rejection() 
     let (tx, mut rx) = mpsc::channel(8);
     let smtp = SmtpAirlockServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        SmtpAirlockConfig::new("smtp-tok-99").unwrap(),
+        SmtpAirlockConfig::new("smtp-tok-99-0123456789").unwrap(),
         tx,
         Arc::new(|| 42),
     )
@@ -311,7 +311,7 @@ async fn finding_22_smtp_and_imap_mandatory_auth_and_http_smuggling_rejection() 
         .unwrap();
     assert!(read_available(&mut login_sc).await.starts_with("334"));
     login_sc
-        .write_all(format!("{}\r\n", BASE64_STD.encode("smtp-tok-99")).as_bytes())
+        .write_all(format!("{}\r\n", BASE64_STD.encode("smtp-tok-99-0123456789")).as_bytes())
         .await
         .unwrap();
     assert!(read_available(&mut login_sc).await.starts_with("235"));
@@ -323,7 +323,7 @@ async fn finding_22_smtp_and_imap_mandatory_auth_and_http_smuggling_rejection() 
     );
     let imap = ImapAirlockServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        ImapAirlockConfig::new("imap-tok-99").unwrap(),
+        ImapAirlockConfig::new("imap-tok-99-0123456789").unwrap(),
         backend.clone(),
     )
     .await
@@ -359,7 +359,7 @@ async fn finding_22_smtp_and_imap_mandatory_auth_and_http_smuggling_rejection() 
     // AUTHENTICATE PLAIN succeeds with valid token.
     let mut auth_ic = TcpStream::connect(imap_addr).await.unwrap();
     let _ = read_available(&mut auth_ic).await;
-    let sasl = BASE64_STD.encode(b"\0op\0imap-tok-99");
+    let sasl = BASE64_STD.encode(b"\0op\0imap-tok-99-0123456789");
     auth_ic
         .write_all(format!("A1 AUTHENTICATE PLAIN {sasl}\r\nA2 LOGOUT\r\n").as_bytes())
         .await
@@ -492,7 +492,8 @@ fn finding_24_jpeg_post_sos_post_eoi_app0_png_allowlist_and_unscrubbed_flag() {
 
     // PNG strict allowlist: iCCP, tEXt, eXIf, pHYs, tIME, dSIG, and post-IEND trailer stripped.
     let mut dirty_png = b"\x89PNG\r\n\x1a\n".to_vec();
-    push_png_chunk(&mut dirty_png, b"IHDR", &[0; 13]);
+    let valid_ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
+    push_png_chunk(&mut dirty_png, b"IHDR", &valid_ihdr);
     push_png_chunk(&mut dirty_png, b"iCCP", b"DisplayP3_Apple_Fingerprint");
     push_png_chunk(&mut dirty_png, b"dSIG", b"DIGITAL_SIGNATURE_IDENTITY");
     push_png_chunk(&mut dirty_png, b"tEXt", b"Software\0SecretTool");
@@ -556,7 +557,7 @@ fn finding_24_jpeg_post_sos_post_eoi_app0_png_allowlist_and_unscrubbed_flag() {
 #[tokio::test]
 async fn finding_45_dos_line_size_concurrency_and_imap_render_limits() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut smtp_cfg = SmtpAirlockConfig::new("dos-tok").unwrap();
+    let mut smtp_cfg = SmtpAirlockConfig::new("dos-tok-0123456789abcdef").unwrap();
     smtp_cfg.max_connections = 2;
     smtp_cfg.max_message_bytes = 2048;
     let smtp =
@@ -581,7 +582,7 @@ async fn finding_45_dos_line_size_concurrency_and_imap_render_limits() {
     // Oversized SMTP DATA (> max_message_bytes) rejected with 552.
     let mut over_data = TcpStream::connect(smtp_addr).await.unwrap();
     let _ = read_available(&mut over_data).await;
-    let auth = BASE64_STD.encode(b"\0u\0dos-tok");
+    let auth = BASE64_STD.encode(b"\0u\0dos-tok-0123456789abcdef");
     over_data
         .write_all(
             format!(
@@ -619,7 +620,7 @@ async fn finding_45_dos_line_size_concurrency_and_imap_render_limits() {
     let backend = CountingImapBackend::new(30_000, msgs);
     let imap = ImapAirlockServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        ImapAirlockConfig::new("imap-dos").unwrap(),
+        ImapAirlockConfig::new("imap-dos-0123456789abcdef").unwrap(),
         backend.clone(),
     )
     .await
@@ -643,7 +644,9 @@ async fn finding_45_dos_line_size_concurrency_and_imap_render_limits() {
 
     let mut ic = TcpStream::connect(imap_addr).await.unwrap();
     let _ = read_available(&mut ic).await;
-    ic.write_all(b"A1 LOGIN u imap-dos\r\nA2 SELECT INBOX\r\nA3 STATUS INBOX (MESSAGES)\r\n")
+    ic.write_all(
+        b"A1 LOGIN u imap-dos-0123456789abcdef\r\nA2 SELECT INBOX\r\nA3 STATUS INBOX (MESSAGES)\r\n",
+    )
         .await
         .unwrap();
     let _ = read_available(&mut ic).await;
@@ -791,7 +794,7 @@ async fn finding_53_imap_protocol_smtp_bcc_and_subsecond_epoch_date() {
     let backend = CountingImapBackend::new(2500, vec![m1, m2]);
     let imap = ImapAirlockServer::bind(
         "127.0.0.1:0".parse().unwrap(),
-        ImapAirlockConfig::new("f53-tok").unwrap(),
+        ImapAirlockConfig::new("f53-tok-0123456789abcdef").unwrap(),
         backend.clone(),
     )
     .await
@@ -812,7 +815,7 @@ async fn finding_53_imap_protocol_smtp_bcc_and_subsecond_epoch_date() {
         .contains("* BAD Invalid command tag"));
 
     // SELECT with u32::MAX UID must not overflow uidnext.
-    ic.write_all(b"A1 LOGIN u f53-tok\r\nA2 SELECT INBOX\r\n")
+    ic.write_all(b"A1 LOGIN u f53-tok-0123456789abcdef\r\nA2 SELECT INBOX\r\n")
         .await
         .unwrap();
     let sel = read_available(&mut ic).await;

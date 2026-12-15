@@ -16,15 +16,16 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{watch, Semaphore},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 const BRIDGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
     img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
@@ -126,13 +127,22 @@ impl HeadlessBridgeServer {
     pub fn write_token_file(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
+                let existed = parent.exists();
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed creating token directory: {e}"))?;
+                #[cfg(unix)]
+                if !existed {
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
             }
         }
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 return Err("refusing to write bridge token to a symlink".to_string());
+            }
+            if !meta.file_type().is_file() {
+                return Err("refusing to write bridge token to a non-regular file".to_string());
             }
         }
         let mut opts = OpenOptions::new();
@@ -144,8 +154,24 @@ impl HeadlessBridgeServer {
         let mut file = opts
             .open(path)
             .map_err(|e| format!("failed opening token file {}: {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed reading token file metadata: {e}"))?;
+        if !meta.is_file() {
+            return Err("refusing to write bridge token to a non-regular file".to_string());
+        }
         #[cfg(unix)]
         {
+            if meta.nlink() > 1 {
+                return Err("refusing to write bridge token to a hardlinked file".to_string());
+            }
+            // SAFETY: libc::geteuid() is always safe to call on Unix.
+            let uid = unsafe { libc::geteuid() };
+            if meta.uid() != uid {
+                return Err(
+                    "refusing to write bridge token to file owned by another user".to_string(),
+                );
+            }
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("failed setting 0600 on token file: {e}"))?;
         }
@@ -156,15 +182,23 @@ impl HeadlessBridgeServer {
     }
 
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
+        let mut active_conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
+                Some(_) = active_conns.join_next(), if !active_conns.is_empty() => {}
                 acc = self.listener.accept() => {
-                    let (stream, peer) = acc.map_err(|e| e.to_string())?;
+                    let (stream, peer) = match acc {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     if !peer.ip().is_loopback() {
                         continue;
                     }
@@ -175,15 +209,32 @@ impl HeadlessBridgeServer {
                     let dist = self.dist_dir.clone();
                     let token = self.auth_token.clone();
                     let bound_port = self.local_addr.port();
-                    tokio::spawn(async move {
+                    active_conns.spawn(async move {
                         let _permit = permit;
                         let _ = handle_http_conn(stream, bound_port, ctrl, dist, token).await;
                     });
                 }
             }
         }
+        active_conns.abort_all();
+        while active_conns.join_next().await.is_some() {}
         Ok(())
     }
+}
+
+async fn read_with_deadline(
+    stream: &mut TcpStream,
+    tmp: &mut [u8],
+    deadline: tokio::time::Instant,
+) -> Result<Result<usize, std::io::Error>, ()> {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err(());
+    }
+    let remaining = (deadline - now).min(IO_TIMEOUT);
+    tokio::time::timeout(remaining, stream.read(tmp))
+        .await
+        .map_err(|_| ())
 }
 
 async fn handle_http_conn(
@@ -193,15 +244,15 @@ async fn handle_http_conn(
     dist_dir: Option<PathBuf>,
     expected_token: Arc<Zeroizing<String>>,
 ) -> Result<(), std::io::Error> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + TOTAL_REQUEST_TIMEOUT;
+    let mut buf = Zeroizing::new(Vec::with_capacity(4096));
+    let mut tmp = Zeroizing::new([0u8; 4096]);
     let header_end;
     loop {
-        let read_res = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp)).await;
-        let n = match read_res {
+        let n = match read_with_deadline(&mut stream, &mut *tmp, deadline).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e),
-            Err(_) => {
+            Err(()) => {
                 let _ = write_response(
                     &mut stream,
                     408,
@@ -234,7 +285,7 @@ async fn handle_http_conn(
         }
     }
 
-    let hdr_text = String::from_utf8_lossy(&buf[..header_end]);
+    let hdr_text = Zeroizing::new(String::from_utf8_lossy(&buf[..header_end]).into_owned());
     let mut lines = hdr_text.lines();
     let req_line = lines.next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
@@ -242,20 +293,52 @@ async fn handle_http_conn(
     let raw_target = parts.next().unwrap_or("/");
     let path = raw_target.split('?').next().unwrap_or("/");
 
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
     let mut content_type: Option<String> = None;
-    let mut authorization: Option<String> = None;
-    let mut custom_token: Option<String> = None;
+    let mut authorization: Option<Zeroizing<String>> = None;
+    let mut custom_token: Option<Zeroizing<String>> = None;
 
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let k = name.trim();
             let v = val.trim();
-            if k.eq_ignore_ascii_case("Content-Length") {
-                content_len = v.parse::<usize>().unwrap_or(usize::MAX);
+            if k.eq_ignore_ascii_case("Transfer-Encoding") {
+                write_response(
+                    &mut stream,
+                    400,
+                    "text/plain; charset=utf-8",
+                    b"Transfer-Encoding not accepted",
+                    None,
+                )
+                .await?;
+                return Ok(());
+            } else if k.eq_ignore_ascii_case("Content-Length") {
+                if content_len.is_some() {
+                    write_response(
+                        &mut stream,
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"Duplicate Content-Length header",
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let Ok(parsed_len) = v.parse::<usize>() else {
+                    write_response(
+                        &mut stream,
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"Invalid Content-Length header",
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                content_len = Some(parsed_len);
             } else if k.eq_ignore_ascii_case("Host") {
                 if host_header.is_some() {
                     write_response(
@@ -276,12 +359,13 @@ async fn handle_http_conn(
             } else if k.eq_ignore_ascii_case("Content-Type") {
                 content_type = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("Authorization") {
-                authorization = Some(v.to_string());
+                authorization = Some(Zeroizing::new(v.to_string()));
             } else if k.eq_ignore_ascii_case("X-AnonMail-Token") {
-                custom_token = Some(v.to_string());
+                custom_token = Some(Zeroizing::new(v.to_string()));
             }
         }
     }
+    let content_len = content_len.unwrap_or(0);
 
     // Strict Host validation defeats DNS rebinding to 127.0.0.1 / [::1].
     match host_header.as_deref() {
@@ -311,14 +395,23 @@ async fn handle_http_conn(
         return Ok(());
     }
 
-    let mut body = buf[header_end + 4..].to_vec();
+    let mut body = Zeroizing::new(buf[header_end + 4..].to_vec());
     while body.len() < content_len {
-        let read_res = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp)).await;
-        let n = match read_res {
-            Ok(Ok(0)) => break,
+        let n = match read_with_deadline(&mut stream, &mut *tmp, deadline).await {
+            Ok(Ok(0)) => {
+                write_response(
+                    &mut stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    br#"{"kind":"error","data":{"message":"truncated request body"}}"#,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e),
-            Err(_) => {
+            Err(()) => {
                 let _ = write_response(
                     &mut stream,
                     408,
@@ -382,6 +475,7 @@ async fn handle_http_conn(
 
             let supplied_token = authorization
                 .as_deref()
+                .map(String::as_str)
                 .and_then(|v| {
                     let (scheme, tok) = v.split_once(' ')?;
                     if scheme.eq_ignore_ascii_case("Bearer") {
@@ -390,7 +484,7 @@ async fn handle_http_conn(
                         None
                     }
                 })
-                .or(custom_token.as_deref());
+                .or_else(|| custom_token.as_deref().map(String::as_str));
 
             let authed = supplied_token
                 .map(|tok| ct_eq_token(tok, expected_token.as_str()))
@@ -408,9 +502,9 @@ async fn handle_http_conn(
             }
 
             let (status, resp) = dispatch_rpc_json(&controller, &body).await;
-            let json = serde_json::to_vec(&resp).unwrap_or_else(|_| {
+            let json = Zeroizing::new(serde_json::to_vec(&resp).unwrap_or_else(|_| {
                 br#"{"kind":"error","data":{"message":"failed encoding RPC response"}}"#.to_vec()
-            });
+            }));
             write_response(
                 &mut stream,
                 status,
@@ -437,10 +531,33 @@ async fn handle_http_conn(
     Ok(())
 }
 
+fn zeroize_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn dispatch_rpc_json(
     controller: &DesktopController,
     body: &[u8],
 ) -> (u16, DesktopRpcResponse) {
+    // Fast path: deserialize directly into DesktopRpcRequest without building an intermediate
+    // serde_json::Value tree so passphrases/secrets live only in zeroized DTO structs.
+    if let Ok(req) = serde_json::from_slice::<DesktopRpcRequest>(body) {
+        return (200, controller.handle(req).await);
+    }
+
     let mut value: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -466,7 +583,10 @@ async fn dispatch_rpc_json(
         }
     }
 
-    let req: DesktopRpcRequest = match serde_json::from_value(value) {
+    let req_res: Result<DesktopRpcRequest, _> =
+        <DesktopRpcRequest as serde::Deserialize>::deserialize(&value);
+    zeroize_json_value(&mut value);
+    let req = match req_res {
         Ok(r) => r,
         Err(e) => {
             return (

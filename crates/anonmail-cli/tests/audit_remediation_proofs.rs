@@ -1,20 +1,20 @@
 use anonmail_cli::{
-    build_accept_control_request, has_collocated_quorum, prepare_cli_attachment,
-    read_passphrase_file, read_passphrase_line, resolve_single_passphrase,
+    build_accept_control_request, execute_cli, has_collocated_quorum, prepare_cli_attachment,
+    read_passphrase_file, read_passphrase_line, resolve_single_passphrase, save_read_attachments,
     tui::{format_epoch_utc, ActiveModal, FocusPane, TerminalGuard, TuiApp, TuiBackend},
     Cli, Commands,
 };
 use anonmail_daemon::{
     engine::{
-        send_control_request, ClearnetConfig, ControlRequest, ControlResponse, DaemonConfig,
-        DaemonEngine, DaemonStatus, InboxSummary, QuorumPairConfig, ReadMessageOutput,
-        DEFAULT_CLEARNET_HTTP_BIND, DEFAULT_EPOCH_MS,
+        send_control_request, AttachmentDto, ClearnetConfig, ControlRequest, ControlResponse,
+        DaemonConfig, DaemonEngine, DaemonStatus, InboxSummary, QuorumPairConfig,
+        ReadMessageOutput, DEFAULT_CLEARNET_HTTP_BIND, DEFAULT_EPOCH_MS,
     },
     quorum_server::QuorumPeerServer,
 };
 use anonmail_vault::{DeniableVault, KdfPreset, VaultError};
 use clap::Parser;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 use std::{
     io::Cursor,
@@ -518,4 +518,336 @@ fn finding_55_tui_burn_confirm_modal_raii_guard_and_exact_epoch_utc() {
         format_epoch_utc(target_unix_ms / 1_000, 1_000).as_deref(),
         Some("2025-01-01 00:00 UTC")
     );
+}
+
+#[test]
+fn engcli_11_m05_cli_non_argv_secret_inputs_and_default_authenticated_invite() {
+    // Default `anonmail invite` is authenticated + TTL (M-05).
+    let inv_default = Cli::try_parse_from(["anonmail", "invite", "--petname", "bob"])
+        .expect("default invite must parse");
+    match inv_default.cmd {
+        Commands::Invite {
+            petname,
+            unauthenticated,
+            expires_epochs,
+            ..
+        } => {
+            assert_eq!(petname, "bob");
+            assert!(!unauthenticated);
+            assert_eq!(expires_epochs, None);
+        }
+        other => panic!("expected Invite, got {other:?}"),
+    }
+
+    // Explicit --unauthenticated opt-out and custom TTL work; conflicting flags fail.
+    let inv_unauth = Cli::try_parse_from([
+        "anonmail",
+        "invite",
+        "--petname",
+        "bob",
+        "--unauthenticated",
+        "--expires-epochs",
+        "120",
+    ])
+    .expect("unauthenticated opt-out must parse");
+    match inv_unauth.cmd {
+        Commands::Invite {
+            unauthenticated,
+            expires_epochs,
+            ..
+        } => {
+            assert!(unauthenticated);
+            assert_eq!(expires_epochs, Some(120));
+        }
+        other => panic!("expected Invite, got {other:?}"),
+    }
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "invite",
+        "--petname",
+        "bob",
+        "--authenticated",
+        "--unauthenticated",
+    ])
+    .is_err());
+
+    // Non-argv secret inputs for accept and send parse cleanly and exclude argv duplicates.
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "accept",
+        "--petname",
+        "bob",
+        "--uri-file",
+        "/tmp/u",
+        "--auth-token-file",
+        "/tmp/t",
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "accept",
+        "--petname",
+        "bob",
+        "--uri-stdin",
+        "--auth-token-stdin",
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "accept",
+        "--petname",
+        "bob",
+        "--uri",
+        "nmep1:x",
+        "--uri-file",
+        "/tmp/u",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "send",
+        "--to",
+        "bob",
+        "--subject-stdin",
+        "--body-file",
+        "/tmp/body.txt",
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "send",
+        "--to",
+        "bob",
+        "--subject",
+        "hi",
+        "--body-stdin",
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "send",
+        "--to",
+        "bob",
+        "--subject",
+        "hi",
+        "--body",
+        "inline",
+        "--body-file",
+        "/tmp/body.txt",
+    ])
+    .is_err());
+}
+
+#[test]
+fn engcli_12_20_tui_press_only_read_burn_confirm_ctrl_c_backtab_and_list_scroll() {
+    let mut inbox = Vec::new();
+    for i in 0..30usize {
+        inbox.push(InboxSummary {
+            id_hex: format!("{i:032x}"),
+            petname: "alice".into(),
+            direction: "IN".into(),
+            subject: format!("item-{i:02}"),
+            epoch_utc: 59_000_000 + i as u64,
+            burn_after_read: i == 0,
+            read: true,
+        });
+    }
+    let mut backend = MockTuiBackend {
+        inbox,
+        read_calls: 0,
+        status_override: DaemonStatus {
+            epoch_now: 59_000_030,
+            epoch_ms: 30_000,
+            last_sealed_epoch: 59_000_029,
+            active_partition: "Unlocked Vault".into(),
+            real_ticks: 1,
+            chaff_ticks: 2,
+            queued_outbound_chunks: 0,
+            quorum_pair_count: 1,
+            contact_count: 1,
+            quarantined_intro_count: 0,
+            inbox_count: 30,
+            smtp_addr: None,
+            imap_addr: None,
+            clearnet_url: None,
+            pending_vault_stores: 0,
+        },
+    };
+    let mut app = TuiApp::new();
+    app.refresh(&mut backend);
+    app.focus = FocusPane::Inbox;
+
+    // 1. Burn-after-read message with `read: true` MUST still require BurnReadConfirm.
+    app.handle_key(key(KeyCode::Enter), &mut backend);
+    assert!(matches!(app.modal, ActiveModal::BurnReadConfirm { .. }));
+    assert_eq!(backend.read_calls, 0);
+
+    // 2. Kitty/Windows KeyEventKind::Release on Enter must NEVER confirm burn!
+    let mut release_enter = key(KeyCode::Enter);
+    release_enter.kind = KeyEventKind::Release;
+    app.handle_key(release_enter, &mut backend);
+    assert!(matches!(app.modal, ActiveModal::BurnReadConfirm { .. }));
+    assert_eq!(backend.read_calls, 0);
+    app.handle_key(key(KeyCode::Esc), &mut backend);
+
+    // 3. Scroll down to item-29 in a short 12-row terminal and confirm ListState scrolls to it!
+    for _ in 0..29 {
+        app.handle_key(key(KeyCode::Char('j')), &mut backend);
+    }
+    assert_eq!(app.selected_msg, 29);
+    let mut short_term = Terminal::new(TestBackend::new(120, 12)).unwrap();
+    short_term.draw(|f| app.draw(f)).unwrap();
+    assert!(
+        buffer_text(&short_term).contains("item-29"),
+        "stateful ListState scrolling must reveal item-29 in viewport"
+    );
+
+    // 4. Number keys 1/2/3 switch focus panes directly.
+    app.handle_key(key(KeyCode::Char('1')), &mut backend);
+    assert_eq!(app.focus, FocusPane::Contacts);
+    app.handle_key(key(KeyCode::Char('3')), &mut backend);
+    assert_eq!(app.focus, FocusPane::Reader);
+    app.handle_key(key(KeyCode::Char('2')), &mut backend);
+    assert_eq!(app.focus, FocusPane::Inbox);
+
+    // 5. BackTab in AcceptInvite moves backward (0 -> 3 -> 2).
+    app.handle_key(key(KeyCode::Char('a')), &mut backend);
+    app.handle_key(key(KeyCode::BackTab), &mut backend);
+    assert!(matches!(
+        app.modal,
+        ActiveModal::AcceptInvite { field: 3, .. }
+    ));
+    app.handle_key(key(KeyCode::BackTab), &mut backend);
+    assert!(matches!(
+        app.modal,
+        ActiveModal::AcceptInvite { field: 2, .. }
+    ));
+
+    // 6. Ctrl+C quits cleanly from inside a modal.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &mut backend,
+    );
+    assert!(app.should_quit);
+}
+
+#[test]
+fn engcli_17_passphrase_cap_active_attachment_reject_and_init_flag_conflict() {
+    // 1. Conflicting --passphrase-stdin + --outer-pass-file rejected by CLI parser.
+    assert!(Cli::try_parse_from([
+        "anonmail",
+        "init",
+        "--vault",
+        "x.vault",
+        "--passphrase-stdin",
+        "--outer-pass-file",
+        "/tmp/p",
+    ])
+    .is_err());
+
+    // 2. Oversized passphrase file (>4096 bytes) rejected before reading.
+    let big_pass = temp_file("big_pass", "txt");
+    std::fs::write(&big_pass, "A".repeat(8192)).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&big_pass, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(read_passphrase_file(&big_pass).is_err());
+    let _ = std::fs::remove_file(&big_pass);
+
+    // 3. Active SVG/HTML attachments are rejected explicitly (not silently dropped).
+    let svg_path = temp_file("xss", "svg");
+    std::fs::write(&svg_path, b"<svg onload=alert(1)></svg>").unwrap();
+    let svg_err = prepare_cli_attachment(&svg_path, 1).unwrap_err();
+    assert!(
+        svg_err.to_string().contains("active"),
+        "expected explicit active attachment rejection, got: {svg_err}"
+    );
+    let _ = std::fs::remove_file(&svg_path);
+
+    let html_path = temp_file("page", "html");
+    std::fs::write(&html_path, b"<html><script>alert(1)</script></html>").unwrap();
+    assert!(prepare_cli_attachment(&html_path, 1).is_err());
+    let _ = std::fs::remove_file(&html_path);
+
+    // 4. Symlink attachment refused via O_NOFOLLOW.
+    #[cfg(unix)]
+    {
+        let real_bin = temp_file("real_bin", "bin");
+        let sym_bin = temp_file("sym_bin", "bin");
+        std::fs::write(&real_bin, b"benign-bytes").unwrap();
+        std::os::unix::fs::symlink(&real_bin, &sym_bin).unwrap();
+        assert!(prepare_cli_attachment(&sym_bin, 1).is_err());
+        let _ = std::fs::remove_file(&sym_bin);
+        let _ = std::fs::remove_file(&real_bin);
+    }
+}
+
+#[tokio::test]
+async fn engcli_19_ipv4_mapped_loopback_half_clearnet_reject_and_safe_attachment_export() {
+    // 1. IPv4-mapped IPv6 loopback [::ffff:127.0.0.1] counts as collocated with 127.0.0.1.
+    let pk = [0x22u8; 32];
+    let mapped_pair = QuorumPairConfig {
+        pair_id: "mapped".into(),
+        peer0_addr: "[::ffff:127.0.0.1]:9000".into(),
+        peer0_pubkey: pk,
+        peer1_addr: "127.0.0.1:9001".into(),
+        peer1_pubkey: pk,
+    };
+    assert!(has_collocated_quorum(&[mapped_pair], false));
+
+    // 2. `anonmail daemon` rejects half-configured --handle without --http-bind.
+    let cli = Cli::try_parse_from([
+        "anonmail",
+        "daemon",
+        "--vault",
+        "/tmp/nonexistent.vault",
+        "--quorum-pair",
+        "p1,127.0.0.1:7000#pk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,127.0.0.1:7001#pk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "--handle",
+        "alice",
+    ])
+    .expect("daemon args should parse before runtime validation");
+    let err = execute_cli(cli).await.unwrap_err();
+    assert!(
+        err.to_string().contains("--handle") && err.to_string().contains("--http-bind"),
+        "expected half-configured clearnet error, got: {err}"
+    );
+
+    // 3. `save_read_attachments` exports with 0600, prevents path traversal, and avoids overwrites.
+    let export_dir = temp_file("export", "dir");
+    let atts = vec![
+        AttachmentDto {
+            filename: "../../etc/passwd".into(),
+            content_type: "application/octet-stream".into(),
+            data: b"first".to_vec(),
+        },
+        AttachmentDto {
+            filename: "../../etc/passwd".into(),
+            content_type: "application/octet-stream".into(),
+            data: b"second".to_vec(),
+        },
+    ];
+    let saved = save_read_attachments(&export_dir, &atts).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_ne!(saved[0], saved[1]);
+    let canon = std::fs::canonicalize(&export_dir).unwrap();
+    for p in &saved {
+        assert_eq!(p.parent(), Some(canon.as_path()));
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+    assert_eq!(std::fs::read(&saved[0]).unwrap(), b"first");
+    assert_eq!(std::fs::read(&saved[1]).unwrap(), b"second");
+
+    // Refuses symlink export directory.
+    #[cfg(unix)]
+    {
+        let sym_dir = temp_file("export_sym", "dir");
+        std::os::unix::fs::symlink(&export_dir, &sym_dir).unwrap();
+        assert!(save_read_attachments(&sym_dir, &atts).is_err());
+        let _ = std::fs::remove_file(&sym_dir);
+    }
+    let _ = std::fs::remove_dir_all(&export_dir);
 }

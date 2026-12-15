@@ -3,6 +3,7 @@ name = "anonmail-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 anonmail-crypto = { path = "../anonmail-crypto" }

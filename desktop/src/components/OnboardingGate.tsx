@@ -23,6 +23,7 @@ interface OnboardingGateProps {
     public_url?: string;
     smtp_bind?: string;
     imap_bind?: string;
+    socks5_proxy?: string | null;
     epoch_ms?: number;
     quorum_pairs?: string[];
   }) => Promise<void>;
@@ -56,6 +57,7 @@ export function OnboardingGate({
   const [optPublicUrl, setOptPublicUrl] = useState("");
   const [optSmtpBind, setOptSmtpBind] = useState("");
   const [optImapBind, setOptImapBind] = useState("");
+  const [optSocks5Proxy, setOptSocks5Proxy] = useState("");
   const [optEpochMs, setOptEpochMs] = useState("");
   const [optQuorumPairs, setOptQuorumPairs] = useState("");
 
@@ -138,8 +140,8 @@ export function OnboardingGate({
       return;
     }
     const parsedEpoch = optEpochMs.trim() ? Number(optEpochMs.trim()) : undefined;
-    if (parsedEpoch !== undefined && (!Number.isFinite(parsedEpoch) || parsedEpoch < 50)) {
-      setValidationError("Epoch interval must be a number of at least 50 milliseconds.");
+    if (parsedEpoch !== undefined && (!Number.isInteger(parsedEpoch) || parsedEpoch < 50)) {
+      setValidationError("Epoch interval must be a whole number of at least 50 milliseconds.");
       return;
     }
     const quorumList = optQuorumPairs
@@ -159,6 +161,7 @@ export function OnboardingGate({
       public_url: optPublicUrl.trim() || undefined,
       smtp_bind: optSmtpBind.trim() || undefined,
       imap_bind: optImapBind.trim() || undefined,
+      socks5_proxy: optSocks5Proxy.trim() || null,
       epoch_ms: parsedEpoch,
       quorum_pairs: quorumList.length > 0 ? quorumList : undefined
     });
@@ -421,6 +424,7 @@ export function OnboardingGate({
                       id="unlock-epoch-ms"
                       type="number"
                       min={50}
+                      step={1}
                       className="text-input"
                       value={optEpochMs}
                       onChange={(e) => setOptEpochMs(e.target.value)}
@@ -481,6 +485,20 @@ export function OnboardingGate({
                       value={optImapBind}
                       onChange={(e) => setOptImapBind(e.target.value)}
                       placeholder="127.0.0.1:1143"
+                      disabled={busy}
+                    />
+                  </div>
+                  <div className="field-group field-span-full">
+                    <label htmlFor="unlock-socks5-proxy" className="field-label">
+                      SOCKS5 proxy (optional, e.g. Tor 127.0.0.1:9050)
+                    </label>
+                    <input
+                      id="unlock-socks5-proxy"
+                      type="text"
+                      className="text-input mono-input"
+                      value={optSocks5Proxy}
+                      onChange={(e) => setOptSocks5Proxy(e.target.value)}
+                      placeholder="127.0.0.1:9050"
                       disabled={busy}
                     />
                   </div>

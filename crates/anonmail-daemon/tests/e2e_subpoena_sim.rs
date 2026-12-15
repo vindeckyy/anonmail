@@ -138,20 +138,24 @@ async fn e2e_constant_rate_wire_tap_and_subpoena_simulation() {
     alice.spawn_airlock_and_control(shut_rx.clone());
     bob.spawn_airlock_and_control(shut_rx.clone());
 
-    let invite_uri = match alice
-        .execute_control(ControlRequest::CreateInvite {
+    let (invite_uri, auth_token_hex) = match alice
+        .execute_control(ControlRequest::CreateAuthenticatedInvite {
             petname: "bob".to_string(),
         })
         .await
     {
-        ControlResponse::OkInvite { uri } => uri,
+        ControlResponse::OkAuthenticatedInvite {
+            uri,
+            auth_token_hex,
+        } => (uri, auth_token_hex),
         other => panic!("unexpected create invite response: {other:?}"),
     };
 
     assert!(matches!(
-        bob.execute_control(ControlRequest::AcceptInvite {
+        bob.execute_control(ControlRequest::AcceptInviteWithToken {
             petname: "alice".to_string(),
             uri: invite_uri,
+            auth_token_hex: Some(auth_token_hex),
         })
         .await,
         ControlResponse::OkUnit
@@ -358,7 +362,8 @@ async fn e2e_constant_rate_wire_tap_and_subpoena_simulation() {
         other => panic!("unexpected bob inbox: {other:?}"),
     };
     assert_eq!(bob_inbox.len(), 1);
-    assert_eq!(bob_inbox[0].subject, "Subpoena Test Multi-Chunk");
+    // Burn-after-read messages suppress plaintext subject_preview in index listings (L-08).
+    assert_eq!(bob_inbox[0].subject, "");
     assert!(bob_inbox[0].burn_after_read);
     assert!(!bob_inbox[0].read);
 
@@ -415,6 +420,7 @@ async fn e2e_constant_rate_wire_tap_and_subpoena_simulation() {
         other => panic!("unexpected read output: {other:?}"),
     };
     assert!(read_out.burned_now);
+    assert_eq!(read_out.subject, "Subpoena Test Multi-Chunk");
     assert_eq!(read_out.attachments.len(), 1);
     assert_eq!(read_out.attachments[0].filename, "evidence.jpg");
     assert!(

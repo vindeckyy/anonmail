@@ -686,7 +686,8 @@ fn bench_pq_ratchet() {
     let hints_local = vec!["127.0.0.1:7100".to_string()];
 
     let (sample_pending_empty, sample_uri_empty) =
-        PendingContactInvite::generate(hints_empty.clone()).expect("invite empty");
+        PendingContactInvite::generate_public_beacon(hints_empty.clone(), None)
+            .expect("invite empty");
     let bundle_empty =
         PendingContactInvite::parse_invite_uri(&sample_uri_empty).expect("parse empty");
     let bundle_empty_bytes = PostcardLenCounter::measure(&bundle_empty).expect("bundle empty len");
@@ -696,7 +697,8 @@ fn bench_pq_ratchet() {
     );
 
     let (sample_pending, sample_uri) =
-        PendingContactInvite::generate(hints_local.clone()).expect("invite local");
+        PendingContactInvite::generate_public_beacon(hints_local.clone(), None)
+            .expect("invite local");
     let bundle_local = PendingContactInvite::parse_invite_uri(&sample_uri).expect("parse local");
     let bundle_local_bytes = PostcardLenCounter::measure(&bundle_local).expect("bundle local len");
     assert_eq!(
@@ -707,10 +709,12 @@ fn bench_pq_ratchet() {
 
     // Measure both 0-hint and 1-hint invite generation separately so size and latency rows pair consistently.
     let gen_empty_stats = measure(20, 200, || {
-        PendingContactInvite::generate(hints_empty.clone()).expect("invite gen empty")
+        PendingContactInvite::generate_public_beacon(hints_empty.clone(), None)
+            .expect("invite gen empty")
     });
     let gen_local_stats = measure(20, 200, || {
-        PendingContactInvite::generate(hints_local.clone()).expect("invite gen local")
+        PendingContactInvite::generate_public_beacon(hints_local.clone(), None)
+            .expect("invite gen local")
     });
 
     let intro_epoch = 100u64;
@@ -727,7 +731,8 @@ fn bench_pq_ratchet() {
     let total_decaps = 220usize;
     let mut decaps_inputs = Vec::with_capacity(total_decaps);
     for _ in 0..total_decaps {
-        let (p, u) = PendingContactInvite::generate(hints_empty.clone()).expect("invite pair");
+        let (p, u) = PendingContactInvite::generate_public_beacon(hints_empty.clone(), None)
+            .expect("invite pair");
         let a = BilateralRatchet::accept_invite(&u, intro_epoch, DEFAULT_NUM_SLOTS)
             .expect("accept pair");
         decaps_inputs.push((p, a.intro_purb));
@@ -782,14 +787,27 @@ fn bench_pq_ratchet() {
     let mut pq_b = accepted_sample.ratchet.clone();
     let mut pq_ep = intro_epoch + PQ_REKEY_EPOCH_INTERVAL;
     let pq_rekey_stats = measure(10, 100, || {
-        let offer = pq_a.initiate_pq_rekey().expect("initiate_pq_rekey");
+        let offer = pq_a.initiate_pq_rekey(pq_ep).expect("initiate_pq_rekey");
         let (accept, commit) = pq_b.respond_pq_rekey(&offer).expect("respond_pq_rekey");
         pq_b.commit_pq_rekey(commit, pq_ep)
             .expect("commit_pq_rekey");
         pq_a.complete_pq_rekey(&accept, pq_ep)
             .expect("complete_pq_rekey");
+        // Promote responder staged PQ send by authenticating a gen-(g+1) epoch material.
+        let mat_a = pq_a
+            .derive_send_for_epoch(pq_ep + 1, DEFAULT_NUM_SLOTS)
+            .expect("derive post-pq send");
+        let cands_b = pq_b
+            .peek_recv_for_epoch(pq_ep + 1, pq_ep + 1, DEFAULT_NUM_SLOTS)
+            .expect("peek post-pq recv");
+        let matched = cands_b
+            .iter()
+            .find(|c| c.purb_key == mat_a.purb_key)
+            .expect("matched staged PQ candidate");
+        pq_b.mark_recv_material_consumed(matched, None)
+            .expect("consume post-pq");
         pq_ep += PQ_REKEY_EPOCH_INTERVAL;
-        pq_a.pq_generation
+        pq_a.pq_generation()
     });
 
     let bob_forge = accepted_sample.ratchet;
@@ -938,6 +956,7 @@ fn bench_vault() {
     let path = guard.path.clone();
 
     let init_stats = measure(1, 5, || {
+        let _ = std::fs::remove_file(&path);
         DeniableVault::init(
             &path,
             outer_pass,

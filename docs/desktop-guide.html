@@ -299,7 +299,7 @@ open "http://127.0.0.1:4173/#token=$(cat ~/.anonmail/bridge.token)"</code></pre>
           <ul>
             <li>The <strong>Epoch Heartbeat</strong> panel polls live local RPC values (<code>epoch_now</code>, <code>last_sealed_epoch</code>, <code>real_ticks</code>, <code>chaff_ticks</code>, and <code>queued_outbound_chunks</code>) at the default <code>30,000 ms</code> epoch cadence so you can watch steady chaff ticks moving even when idle.</li>
             <li>When Peer 0 and Peer 1 are collocated on the same host (such as the embedded local quorum), AnonMail displays a persistent, non-dismissible collocated-quorum warning reminding you to configure separate remote pinned quorum peers for subpoena separation.</li>
-            <li>Click <strong>Send Loopback NMEP/1 Test Drop</strong> to run a real end-to-end VDPF blind write, 2-phase <code>verify_cs</code> seal, and 2-server XOR-PIR delivery locally and confirm your inbox receives it cleanly.</li>
+            <li>Click <strong>Send Loopback NMEP/1 Test Drop</strong> to run a real end-to-end salted VDPF blind write, hardened 2-round <code>verify_cs</code> seal, and 2-server XOR-PIR delivery locally and confirm your inbox receives it cleanly.</li>
             <li>Inspect active pinned Quorum Pairs, Clearnet Gateway configuration, and the opt-in authenticated <code>127.0.0.1</code> SMTP and IMAP airlock ports for external mail clients. When SMTP or IMAP loopback binds are enabled, the <strong>Localhost 127.0.0.1 SMTP / IMAP Airlock Guide</strong> card displays the live <code>SMTP session auth token</code> and <code>IMAP session auth token</code> directly below each endpoint.</li>
           </ul>
 

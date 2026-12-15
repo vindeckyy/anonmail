@@ -129,7 +129,7 @@
                   <td><code>CLIENT_WRITE_REQ_FRAME</code></td>
                   <td class="num-col">4608 B</td>
                   <td>Daemon -&gt; Peer</td>
-                  <td><code>SubmitWrite</code> carrying 512-bit <code>verify_cs</code> <code>VdpfKey</code> (<code>4361 B</code> at <code>d=10</code>, <code>4382 B</code> serialized RPC) + Noise padding</td>
+                  <td><code>SubmitWrite</code> carrying salted 512-bit <code>verify_cs</code> <code>VdpfKey</code> (<code>4377 B</code> at <code>d=10</code>, <code>4398 B</code> serialized RPC) + Noise padding</td>
                 </tr>
                 <tr>
                   <td><code>CLIENT_WRITE_RESP_FRAME</code></td>
@@ -258,12 +258,12 @@
               </tbody>
             </table>
           </div>
-          <p><code>ChunkAssembler</code> bounds pending messages (<code>DEFAULT_MAX_PENDING_MESSAGES = 64</code>, <code>16 MiB</code> cap, <code>64</code>-epoch TTL), verifies that every chunk belonging to <code>msg_id</code> shares identical <code>total_chunks</code>, <code>flags</code>, and <code>merkle_root</code>, and recomputes the length-framed per-chunk commitment in constant time before delivering the assembled envelope to the vault.</p>
+          <p><code>ChunkAssembler</code> bounds global and per-contact pending state (<code>DEFAULT_MAX_PENDING_MESSAGES = 64</code>, <code>16 MiB</code> global / <code>8</code> msgs and <code>4 MiB</code> per contact scope, <code>64</code>-epoch non-sliding <code>first_seen_epoch</code> TTL, <code>64 B</code> per-chunk entry overhead), rejects reserved/conflicting flags and 0-byte multi-chunk slices before eviction, verifies matching <code>total_chunks</code>, <code>flags</code>, and <code>merkle_root</code>, and recomputes the length-framed per-chunk commitment in constant time before delivering the assembled envelope to the vault.</p>
         </section>
 
         <section id="vault-geometry" class="doc-section">
-          <h2>Headerless 8 MiB + 64 B Permuted Shared-Pool Vault Geometry</h2>
-          <p>A default v2 <code>DeniableVault</code> (<code>DEFAULT_BLOCKS_PER_PARTITION = 1024</code>, defined in <code>crates/anonmail-vault/src/lib.rs</code>) occupies exactly <code>64 + 2 * 1024 * 4096 = 8,388,672 B</code> on disk (<code>0o600</code> permissions), with measured whole-file Shannon entropy of <code>7.999976 bits/byte</code> when populated with 4 messages in both partitions.</p>
+          <h2>Headerless 8 MiB + 64 B Permuted Shared-Pool Vault Geometry (v3)</h2>
+          <p>A default v3 <code>DeniableVault</code> (<code>VAULT_FORMAT_VERSION = 3</code>, <code>DEFAULT_BLOCKS_PER_PARTITION = 1024</code>, capped at <code>262,144</code>, defined in <code>crates/anonmail-vault/src/lib.rs</code>) occupies exactly <code>64 + 2 * 1024 * 4096 = 8,388,672 B</code> on disk (<code>0o600</code> permissions, <code>O_NOFOLLOW</code>, exclusive <code>File::try_lock()</code>), with measured single-snapshot whole-file Shannon entropy of <code>7.999976 bits/byte</code> when populated with 4 messages in both partitions.</p>
 
           <div class="byte-map">
             <div class="byte-seg">
@@ -278,12 +278,12 @@
             </div>
             <div class="byte-seg byte-seg-accent">
               <span class="byte-offset">Blocks 0..2048</span>
-              <span class="byte-name">Unified <code>2N</code>-block shared pool indexed by secret per-partition keyed Feistel permutations (A/B double-buffered roots + full block-index/generation AAD + cover-block re-encryption)</span>
+              <span class="byte-name">Unified <code>2N</code>-block shared pool indexed by secret Fisher-Yates BLAKE3 XOF permutations (A/B double-buffered roots + crash-safe <code>pending_shred_blocks</code> + full block-index/generation AAD)</span>
               <span class="byte-size">8,388,608 B (8 MiB)</span>
             </div>
           </div>
 
-          <p>Each <code>4096 B</code> vault block uses the same headerless layout (<code>24 B</code> XNonce + <code>4056 B</code> encrypted capacity + <code>16 B</code> Poly1305 tag bound with block index and generation AAD), and each stored message encrypts its body under a per-message ephemeral <code>msg_key</code> (suppressing <code>burn_after_read</code> preview snippets in index records). Production KDF runs <code>Argon2id</code> at <code>131072 KiB</code> (<code>128 MiB</code>), <code>t = 3</code>, <code>p = 4</code> under labels <code>"nmep-v2-vault-outer"</code> and <code>"nmep-v2-vault-inner"</code>; <code>open()</code> executes both Outer and Inner Argon2id derivations unconditionally to equalize unlock timing (<code>328.457 ms</code> vs <code>331.873 ms</code> on Apple M4).</p>
+          <p>Each <code>4096 B</code> vault block uses the same headerless layout (<code>24 B</code> XNonce + <code>4056 B</code> encrypted capacity + <code>16 B</code> Poly1305 tag bound with block index and generation AAD), and each stored message encrypts its body under a per-message ephemeral <code>msg_key</code> (suppressing both <code>snippet</code> and <code>subject_preview</code> when <code>burn_after_read</code> is set, rejecting duplicate <code>msg_id</code>s, and assigning strictly monotonic <code>imap_uid</code>s). Production KDF runs <code>Argon2id</code> at <code>131072 KiB</code> (<code>128 MiB</code>), <code>t = 3</code>, <code>p = 4</code> with <code>MIN_PASSPHRASE_LEN = 12</code> and caller-owned <code>Zeroizing</code> working memory under labels <code>"nmep-v2-vault-outer"</code> and <code>"nmep-v2-vault-inner"</code>; <code>open()</code> executes both Outer and Inner Argon2id derivations unconditionally to equalize unlock timing (<code>328.457 ms</code> vs <code>331.873 ms</code> on Apple M4) and resumes any interrupted burn shreds before returning. Deniability is explicitly scoped to single-snapshot forensics.</p>
         </section>
 
         <section id="codebase-map" class="doc-section">
@@ -300,22 +300,22 @@
               <tbody>
                 <tr>
                   <td><code>anonmail-crypto</code></td>
-                  <td>Page-aligned <code>LockedEpochSlab</code> (<code>mmap</code>/<code>mlock</code>/<code>VirtualLock</code>), BLAKE3 BGI16 VDPF + 512-bit <code>verify_cs</code>, dynamic branchless 2-server XOR-PIR, <code>4096 B</code> PURBs, length-framed chunk commitments, <code>X25519 + ML-KEM-768</code> 64-level GGM ratchets, periodic PQ rekeying, and non-mutating <code>dv_mac</code> forgery</td>
+                  <td>Page-aligned <code>LockedEpochSlab</code> (<code>mmap</code>/<code>mlock</code>/<code>MADV_WIPEONFORK</code>), salted BLAKE3 BGI16 VDPF + 512-bit <code>verify_cs</code>, constant-time 2-server XOR-PIR (<code>PirMask</code>), <code>4096 B</code> PURBs, length-framed chunk commitments, Elligator2 v2 invites + <code>X25519 + ML-KEM-768</code> 64-level GGM ratchets, orthogonal periodic PQ rekeying, and non-mutating <code>dv_mac</code> forgery</td>
                   <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-crypto"><code>crates/anonmail-crypto</code></a></td>
                 </tr>
                 <tr>
                   <td><code>anonmail-vault</code></td>
-                  <td>Headerless v2 <code>DeniableVault</code> (<code>64 B</code> salts, equalized <code>128 MiB</code> dual <code>Argon2id</code>, permuted shared pool, A/B index roots with full AAD, cover-block re-encryption, per-message <code>msg_key</code>, and CSPRNG burn shredding)</td>
+                  <td>Headerless v3 <code>DeniableVault</code> (<code>64 B</code> salts, equalized <code>128 MiB</code> dual <code>Argon2id</code> with <code>Zeroizing</code> working memory, exclusive <code>File::try_lock()</code>, permuted shared pool, A/B index roots with full AAD and crash-safe <code>pending_shred_blocks</code>, monotonic <code>imap_uid</code>, per-message <code>msg_key</code>, and CSPRNG burn shredding)</td>
                   <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-vault"><code>crates/anonmail-vault</code></a></td>
                 </tr>
                 <tr>
                   <td><code>anonmail-airlock</code></td>
-                  <td>Opt-in authenticated loopback-only SMTP (<code>127.0.0.1:2525</code>) and IMAP (<code>127.0.0.1:1143</code>) bridges with HTTP smuggling rejection, strict JPEG/PNG allowlists, HTML/header scrubbing, and inbound re-sanitization</td>
+                  <td>Opt-in authenticated loopback-only SMTP (<code>127.0.0.1:2525</code>) and Inbox-only IMAP (<code>127.0.0.1:1143</code>) bridges with HTTP smuggling rejection, strict JPEG/PNG/active-attachment allowlists, HTML/header scrubbing, and inbound re-sanitization</td>
                   <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-airlock"><code>crates/anonmail-airlock</code></a></td>
                 </tr>
                 <tr>
                   <td><code>anonmail-daemon</code></td>
-                  <td>Pinned Noise-NK/KK TCP transport, TLS 1.3 authenticated <code>POST /nmep/v1/quorum</code>, IPv6 + <code>IsolateSOCKSAuth</code> SOCKS5 Tor client, 2-phase commit-then-reveal <code>QuorumPeerServer</code>, rotating strict-CSP <code>ClearnetGatewayServer</code>, and constant-rate N-of-N XOR <code>DaemonEngine</code></td>
+                  <td>Pinned Noise-NK/KK TCP transport, TLS 1.3 authenticated <code>POST /nmep/v1/quorum</code>, IPv6 + fail-closed <code>.onion</code> + <code>IsolateSOCKSAuth</code> SOCKS5 Tor client, hardened 2-round padded <code>QuorumPeerServer</code>, authenticated constant-rate chaff <code>ClearnetGatewayServer</code>, and keyed N-of-N XOR <code>DaemonEngine</code></td>
                   <td><a href="https://github.com/vindeckyy/anonmail/tree/main/crates/anonmail-daemon"><code>crates/anonmail-daemon</code></a></td>
                 </tr>
                 <tr>
@@ -358,7 +358,7 @@
                 <tr>
                   <td>VDPF Write</td>
                   <td><code>VdpfKey::generate_write</code> (<code>d=8, M=256</code>)</td>
-                  <td><code>4325 B</code> <code>k0</code> (<code>4346 B</code> RPC)</td>
+                  <td><code>4341 B</code> <code>k0</code> (<code>4362 B</code> RPC)</td>
                   <td class="num-col">100</td>
                   <td class="num-col">14.58 us</td>
                   <td class="num-col">14.67 us</td>
@@ -374,7 +374,7 @@
                 <tr>
                   <td>VDPF Write</td>
                   <td><code>VdpfKey::generate_write</code> (<code>d=10, M=1024</code>)</td>
-                  <td><code>4361 B</code> <code>k0</code> (<code>4382 B</code> RPC)</td>
+                  <td><code>4377 B</code> <code>k0</code> (<code>4398 B</code> RPC)</td>
                   <td class="num-col">100</td>
                   <td class="num-col">14.42 us</td>
                   <td class="num-col">16.17 us</td>
@@ -382,7 +382,7 @@
                 <tr>
                   <td>VDPF Chaff</td>
                   <td><code>VdpfKey::generate_chaff</code> (<code>d=10, M=1024</code>)</td>
-                  <td><code>4361 B</code> <code>k0</code> (<code>4608 B</code> frame)</td>
+                  <td><code>4377 B</code> <code>k0</code> (<code>4608 B</code> frame)</td>
                   <td class="num-col">100</td>
                   <td class="num-col">15.00 us</td>
                   <td class="num-col">15.17 us</td>
@@ -406,7 +406,7 @@
                 <tr>
                   <td>VDPF Write</td>
                   <td><code>VdpfKey::generate_write</code> (<code>d=12, M=4096</code>)</td>
-                  <td><code>4397 B</code> <code>k0</code> (<code>4418 B</code> RPC)</td>
+                  <td><code>4413 B</code> <code>k0</code> (<code>4434 B</code> RPC)</td>
                   <td class="num-col">100</td>
                   <td class="num-col">18.17 us</td>
                   <td class="num-col">18.29 us</td>
@@ -422,7 +422,7 @@
                 <tr>
                   <td>VDPF Write</td>
                   <td><code>VdpfKey::generate_write</code> (<code>d=14, M=16384</code>)</td>
-                  <td><code>4433 B</code> <code>k0</code> (<code>4454 B</code> RPC)</td>
+                  <td><code>4449 B</code> <code>k0</code> (<code>4470 B</code> RPC)</td>
                   <td class="num-col">100</td>
                   <td class="num-col">14.96 us</td>
                   <td class="num-col">16.42 us</td>

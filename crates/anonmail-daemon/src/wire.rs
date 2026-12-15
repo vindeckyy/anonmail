@@ -1,4 +1,6 @@
-use anonmail_crypto::{checked_x25519, pir::pir_req_frame_bytes, MAX_DOMAIN_BITS, PURB_LEN};
+use anonmail_crypto::{
+    checked_x25519, pir::pir_req_frame_bytes, MAX_DOMAIN_BITS, MIN_DOMAIN_BITS, PURB_LEN,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -84,7 +86,7 @@ pub fn quorum_client_max_req_frame(domain_bits: u8) -> Result<usize, WireError> 
 }
 
 pub fn quorum_seal_max_frame(domain_bits: u8) -> Result<usize, WireError> {
-    if !(3..=MAX_DOMAIN_BITS).contains(&domain_bits) {
+    if !(MIN_DOMAIN_BITS..=MAX_DOMAIN_BITS).contains(&domain_bits) {
         return Err(WireError::Serialization);
     }
     let slab_bytes = (1usize << domain_bits)
@@ -93,6 +95,23 @@ pub fn quorum_seal_max_frame(domain_bits: u8) -> Result<usize, WireError> {
     slab_bytes
         .checked_add(256 * 1024)
         .ok_or(WireError::Serialization)
+}
+
+// Scales inter-peer seal I/O timeouts so 32-64 MiB slabs (d=13..14) do not time out over Tor.
+pub fn quorum_seal_io_timeout(domain_bits: u8) -> Duration {
+    let clamped = domain_bits.clamp(MIN_DOMAIN_BITS, MAX_DOMAIN_BITS);
+    let slab_bytes = (1u64 << clamped).saturating_mul(PURB_LEN as u64);
+    // Allow 15s baseline + 1s per 256 KiB of slab data (~31s at d=10, ~143s at d=13, ~271s at d=14).
+    let extra_secs = slab_bytes / (256 * 1024);
+    DEFAULT_WIRE_TIMEOUT.saturating_add(Duration::from_secs(extra_secs))
+}
+
+pub fn is_onion_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("onion")
+        || trimmed
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("onion"))
 }
 
 pub fn validate_static_pubkey(pk: &[u8; 32]) -> Result<(), WireError> {
@@ -132,10 +151,22 @@ pub fn format_pinned_endpoint(endpoint: &str, pubkey: &[u8; 32]) -> String {
 pub fn parse_pinned_endpoint(raw: &str) -> Result<(String, Option<[u8; 32]>), WireError> {
     let trimmed = raw.trim();
     if let Some((base, frag)) = trimmed.split_once("#pk=") {
+        if base.contains('#') || frag.contains('#') {
+            return Err(WireError::InvalidKey);
+        }
+        // Reject conflicting ?pk= alongside #pk= so callers cannot hide a second pin.
+        if let Some((_, query)) = base.split_once('?') {
+            if query.split('&').any(|part| part.starts_with("pk=")) {
+                return Err(WireError::InvalidKey);
+            }
+        }
         let pk = decode_x25519_pubkey(frag)?;
         return Ok((base.to_string(), Some(pk)));
     }
     if let Some((base, query)) = trimmed.split_once('?') {
+        if base.contains('#') || query.contains('#') {
+            return Err(WireError::InvalidKey);
+        }
         let mut kept = Vec::new();
         let mut found_pk = None;
         for part in query.split('&') {
@@ -192,13 +223,14 @@ fn derive_nk_client_tag(
     client_salt: &[u8; 16],
     es: &[u8; 32],
 ) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("nmep-v1-nk-client-tag");
+    let mut h = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-nk-client-tag"));
     h.update(NOISE_NK_PROLOGUE);
     h.update(server_static_pub);
     h.update(client_eph_pub);
     h.update(client_salt);
     h.update(es);
-    *h.finalize().as_bytes()
+    let out = Zeroizing::new(h.finalize());
+    *out.as_bytes()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,7 +243,7 @@ fn derive_nk_session(
     server_salt: &[u8; 16],
     es: &[u8; 32],
     ee: &[u8; 32],
-) -> ([u8; 32], [u8; 32], [u8; 32]) {
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, [u8; 32]) {
     let feed = |h: &mut blake3::Hasher| {
         h.update(NOISE_NK_PROLOGUE);
         h.update(es);
@@ -223,17 +255,20 @@ fn derive_nk_session(
         h.update(server_salt);
     };
 
-    let mut h_i2r = blake3::Hasher::new_derive_key("nmep-v1-wire-i2r");
+    let mut h_i2r = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-wire-i2r"));
     feed(&mut h_i2r);
-    let k_i2r = *h_i2r.finalize().as_bytes();
+    let out_i2r = Zeroizing::new(h_i2r.finalize());
+    let k_i2r = Zeroizing::new(*out_i2r.as_bytes());
 
-    let mut h_r2i = blake3::Hasher::new_derive_key("nmep-v1-wire-r2i");
+    let mut h_r2i = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-wire-r2i"));
     feed(&mut h_r2i);
-    let k_r2i = *h_r2i.finalize().as_bytes();
+    let out_r2i = Zeroizing::new(h_r2i.finalize());
+    let k_r2i = Zeroizing::new(*out_r2i.as_bytes());
 
-    let mut h_conf = blake3::Hasher::new_derive_key("nmep-v1-nk-server-confirm");
+    let mut h_conf = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-nk-server-confirm"));
     feed(&mut h_conf);
-    let server_confirm = *h_conf.finalize().as_bytes();
+    let out_conf = Zeroizing::new(h_conf.finalize());
+    let server_confirm = *out_conf.as_bytes();
 
     if is_initiator {
         (k_i2r, k_r2i, server_confirm)
@@ -251,7 +286,7 @@ fn derive_kk_init_tag(
     ss: &[u8; 32],
     es: &[u8; 32],
 ) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("nmep-v1-kk-init-tag");
+    let mut h = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-kk-init-tag"));
     h.update(NOISE_KK_PROLOGUE);
     h.update(init_static_pub);
     h.update(resp_static_pub);
@@ -259,7 +294,8 @@ fn derive_kk_init_tag(
     h.update(init_salt);
     h.update(ss);
     h.update(es);
-    *h.finalize().as_bytes()
+    let out = Zeroizing::new(h.finalize());
+    *out.as_bytes()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -275,7 +311,7 @@ fn derive_kk_session(
     es: &[u8; 32],
     se: &[u8; 32],
     ee: &[u8; 32],
-) -> ([u8; 32], [u8; 32], [u8; 32]) {
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, [u8; 32]) {
     let feed = |h: &mut blake3::Hasher| {
         h.update(NOISE_KK_PROLOGUE);
         h.update(ss);
@@ -290,17 +326,20 @@ fn derive_kk_session(
         h.update(resp_salt);
     };
 
-    let mut h_i2r = blake3::Hasher::new_derive_key("nmep-v1-wire-i2r");
+    let mut h_i2r = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-wire-i2r"));
     feed(&mut h_i2r);
-    let k_i2r = *h_i2r.finalize().as_bytes();
+    let out_i2r = Zeroizing::new(h_i2r.finalize());
+    let k_i2r = Zeroizing::new(*out_i2r.as_bytes());
 
-    let mut h_r2i = blake3::Hasher::new_derive_key("nmep-v1-wire-r2i");
+    let mut h_r2i = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-wire-r2i"));
     feed(&mut h_r2i);
-    let k_r2i = *h_r2i.finalize().as_bytes();
+    let out_r2i = Zeroizing::new(h_r2i.finalize());
+    let k_r2i = Zeroizing::new(*out_r2i.as_bytes());
 
-    let mut h_conf = blake3::Hasher::new_derive_key("nmep-v1-kk-resp-confirm");
+    let mut h_conf = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-kk-resp-confirm"));
     feed(&mut h_conf);
-    let resp_confirm = *h_conf.finalize().as_bytes();
+    let out_conf = Zeroizing::new(h_conf.finalize());
+    let resp_confirm = *out_conf.as_bytes();
 
     if is_initiator {
         (k_i2r, k_r2i, resp_confirm)
@@ -358,20 +397,21 @@ pub async fn connect_raw_or_socks5_isolated(
     isolation: Option<&Socks5Isolation>,
 ) -> Result<TcpStream, WireError> {
     let (host, port) = parse_host_port(target)?;
+    let deadline = tokio::time::Instant::now() + DEFAULT_WIRE_TIMEOUT;
 
     if let Some(proxy_addr) = socks5_proxy {
-        let mut stream = tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, TcpStream::connect(proxy_addr))
+        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(proxy_addr))
             .await
             .map_err(|_| WireError::Timeout)??;
         stream.set_nodelay(true)?;
 
         // Request RFC 1929 username/password auth when isolation is requested so Tor separates circuits.
         if let Some(iso) = isolation {
-            tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&[0x05, 0x01, 0x02]))
+            tokio::time::timeout_at(deadline, stream.write_all(&[0x05, 0x01, 0x02]))
                 .await
                 .map_err(|_| WireError::Timeout)??;
             let mut method_resp = [0u8; 2];
-            tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut method_resp))
+            tokio::time::timeout_at(deadline, stream.read_exact(&mut method_resp))
                 .await
                 .map_err(|_| WireError::Timeout)??;
             if method_resp != [0x05, 0x02] {
@@ -401,11 +441,11 @@ pub async fn connect_raw_or_socks5_isolated(
             auth_req.extend_from_slice(ubytes);
             auth_req.push(pbytes.len() as u8);
             auth_req.extend_from_slice(pbytes);
-            tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&auth_req))
+            tokio::time::timeout_at(deadline, stream.write_all(&auth_req))
                 .await
                 .map_err(|_| WireError::Timeout)??;
             let mut auth_resp = [0u8; 2];
-            tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut auth_resp))
+            tokio::time::timeout_at(deadline, stream.read_exact(&mut auth_resp))
                 .await
                 .map_err(|_| WireError::Timeout)??;
             if auth_resp != [0x01, 0x00] {
@@ -414,11 +454,11 @@ pub async fn connect_raw_or_socks5_isolated(
                 ));
             }
         } else {
-            tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&[0x05, 0x01, 0x00]))
+            tokio::time::timeout_at(deadline, stream.write_all(&[0x05, 0x01, 0x00]))
                 .await
                 .map_err(|_| WireError::Timeout)??;
             let mut method_resp = [0u8; 2];
-            tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut method_resp))
+            tokio::time::timeout_at(deadline, stream.read_exact(&mut method_resp))
                 .await
                 .map_err(|_| WireError::Timeout)??;
             if method_resp != [0x05, 0x00] {
@@ -446,12 +486,12 @@ pub async fn connect_raw_or_socks5_isolated(
             req.extend_from_slice(hbytes);
         }
         req.extend_from_slice(&port.to_be_bytes());
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&req))
+        tokio::time::timeout_at(deadline, stream.write_all(&req))
             .await
             .map_err(|_| WireError::Timeout)??;
 
         let mut hdr = [0u8; 4];
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut hdr))
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut hdr))
             .await
             .map_err(|_| WireError::Timeout)??;
         if hdr[0] != 0x05 || hdr[1] != 0x00 {
@@ -460,23 +500,23 @@ pub async fn connect_raw_or_socks5_isolated(
         match hdr[3] {
             0x01 => {
                 let mut rest = [0u8; 6];
-                tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut rest))
+                tokio::time::timeout_at(deadline, stream.read_exact(&mut rest))
                     .await
                     .map_err(|_| WireError::Timeout)??;
             }
             0x04 => {
                 let mut rest = [0u8; 18];
-                tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut rest))
+                tokio::time::timeout_at(deadline, stream.read_exact(&mut rest))
                     .await
                     .map_err(|_| WireError::Timeout)??;
             }
             0x03 => {
                 let mut len = [0u8; 1];
-                tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut len))
+                tokio::time::timeout_at(deadline, stream.read_exact(&mut len))
                     .await
                     .map_err(|_| WireError::Timeout)??;
                 let mut rest = vec![0u8; len[0] as usize + 2];
-                tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut rest))
+                tokio::time::timeout_at(deadline, stream.read_exact(&mut rest))
                     .await
                     .map_err(|_| WireError::Timeout)??;
             }
@@ -484,24 +524,43 @@ pub async fn connect_raw_or_socks5_isolated(
         }
         Ok(stream)
     } else {
-        let connect_target = if host.parse::<Ipv6Addr>().is_ok() {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let stream = tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, TcpStream::connect(connect_target))
-            .await
-            .map_err(|_| WireError::Timeout)??;
-        stream.set_nodelay(true)?;
-        Ok(stream)
+        // RFC 7686: never leak .onion hostnames to clearnet system DNS.
+        if is_onion_host(&host) {
+            return Err(WireError::Socks5(
+                "refusing direct connection to .onion address without SOCKS5 proxy".into(),
+            ));
+        }
+        let addrs: Vec<SocketAddr> =
+            tokio::time::timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port)))
+                .await
+                .map_err(|_| WireError::Timeout)??
+                .collect();
+        if addrs.is_empty() {
+            return Err(WireError::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "DNS returned no addresses",
+            )));
+        }
+        let mut last_err = None;
+        for addr in addrs {
+            match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    stream.set_nodelay(true)?;
+                    return Ok(stream);
+                }
+                Ok(Err(e)) => last_err = Some(WireError::Io(e)),
+                Err(_) => return Err(WireError::Timeout),
+            }
+        }
+        Err(last_err.unwrap_or(WireError::Timeout))
     }
 }
 
 pub struct NoiseStream {
     stream: TcpStream,
     is_initiator: bool,
-    send_key: [u8; 32],
-    recv_key: [u8; 32],
+    send_key: Zeroizing<[u8; 32]>,
+    recv_key: Zeroizing<[u8; 32]>,
     send_seq: u64,
     recv_seq: u64,
     max_recv_frame_len: usize,
@@ -553,16 +612,17 @@ impl NoiseStream {
             .map_err(|_| WireError::AuthenticationFailed)?;
         let client_tag = derive_nk_client_tag(expected_server_pub, &ce_pub, &client_salt, &es);
 
+        let deadline = tokio::time::Instant::now() + DEFAULT_WIRE_TIMEOUT;
         let mut hello = [0u8; HANDSHAKE_MSG_LEN];
         hello[0..32].copy_from_slice(&ce_pub);
         hello[32..48].copy_from_slice(&client_salt);
         hello[48..80].copy_from_slice(&client_tag);
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&hello))
+        tokio::time::timeout_at(deadline, stream.write_all(&hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
         let mut server_hello = [0u8; HANDSHAKE_MSG_LEN];
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut server_hello))
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut server_hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
@@ -613,8 +673,9 @@ impl NoiseStream {
         let s_sec = X25519Secret::from(*server_static_sec);
         let s_pub = X25519Public::from(&s_sec).to_bytes();
 
+        let deadline = tokio::time::Instant::now() + DEFAULT_WIRE_TIMEOUT;
         let mut client_hello = [0u8; HANDSHAKE_MSG_LEN];
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut client_hello))
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut client_hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
@@ -654,7 +715,7 @@ impl NoiseStream {
         server_hello[0..32].copy_from_slice(&se_pub);
         server_hello[32..48].copy_from_slice(&server_salt);
         server_hello[48..80].copy_from_slice(&server_confirm);
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&server_hello))
+        tokio::time::timeout_at(deadline, stream.write_all(&server_hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
@@ -712,16 +773,17 @@ impl NoiseStream {
             &es,
         );
 
+        let deadline = tokio::time::Instant::now() + DEFAULT_WIRE_TIMEOUT;
         let mut hello = [0u8; HANDSHAKE_MSG_LEN];
         hello[0..32].copy_from_slice(&ie_pub);
         hello[32..48].copy_from_slice(&init_salt);
         hello[48..80].copy_from_slice(&init_tag);
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&hello))
+        tokio::time::timeout_at(deadline, stream.write_all(&hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
         let mut resp_hello = [0u8; HANDSHAKE_MSG_LEN];
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut resp_hello))
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut resp_hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
@@ -781,8 +843,9 @@ impl NoiseStream {
         let ss = checked_x25519(&local_sec, expected_remote_pub)
             .map_err(|_| WireError::AuthenticationFailed)?;
 
+        let deadline = tokio::time::Instant::now() + DEFAULT_WIRE_TIMEOUT;
         let mut init_hello = [0u8; HANDSHAKE_MSG_LEN];
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.read_exact(&mut init_hello))
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut init_hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
@@ -834,7 +897,7 @@ impl NoiseStream {
         resp_hello[0..32].copy_from_slice(&re_pub);
         resp_hello[32..48].copy_from_slice(&resp_salt);
         resp_hello[48..80].copy_from_slice(&resp_confirm);
-        tokio::time::timeout(DEFAULT_WIRE_TIMEOUT, stream.write_all(&resp_hello))
+        tokio::time::timeout_at(deadline, stream.write_all(&resp_hello))
             .await
             .map_err(|_| WireError::Timeout)??;
 
@@ -887,8 +950,10 @@ impl NoiseStream {
     }
 
     pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<T, WireError> {
+        // Enforce a single wall-clock deadline across length prefix + all incremental reads to defeat Slowloris.
+        let deadline = tokio::time::Instant::now() + self.io_timeout;
         let mut len_buf = [0u8; 4];
-        tokio::time::timeout(self.io_timeout, self.stream.read_exact(&mut len_buf))
+        tokio::time::timeout_at(deadline, self.stream.read_exact(&mut len_buf))
             .await
             .map_err(|_| WireError::Timeout)??;
         let ct_len_u32 = u32::from_le_bytes(len_buf);
@@ -902,7 +967,7 @@ impl NoiseStream {
         let mut chunk = [0u8; READ_CHUNK_CAP];
         while ct.len() < ct_len {
             let to_read = (ct_len - ct.len()).min(chunk.len());
-            let n = tokio::time::timeout(self.io_timeout, self.stream.read(&mut chunk[..to_read]))
+            let n = tokio::time::timeout_at(deadline, self.stream.read(&mut chunk[..to_read]))
                 .await
                 .map_err(|_| WireError::Timeout)??;
             if n == 0 {
@@ -924,7 +989,7 @@ impl NoiseStream {
         let recv_dir = if self.is_initiator { DIR_R2I } else { DIR_I2R };
         let aad = frame_aead_aad(recv_dir, seq, ct_len_u32);
 
-        let cipher = XChaCha20Poly1305::new((&self.recv_key).into());
+        let cipher = XChaCha20Poly1305::new((&*self.recv_key).into());
         let plain = Zeroizing::new(
             cipher
                 .decrypt(
@@ -964,7 +1029,7 @@ impl NoiseStream {
         let send_dir = if self.is_initiator { DIR_I2R } else { DIR_R2I };
         let aad = frame_aead_aad(send_dir, seq, frame_len_u32);
 
-        let cipher = XChaCha20Poly1305::new((&self.send_key).into());
+        let cipher = XChaCha20Poly1305::new((&*self.send_key).into());
         let ct = cipher
             .encrypt(
                 &nonce,
@@ -976,17 +1041,16 @@ impl NoiseStream {
             .map_err(|_| WireError::AeadFailed)?;
         self.send_seq = next_seq;
 
-        tokio::time::timeout(
-            self.io_timeout,
-            self.stream.write_all(&frame_len_u32.to_le_bytes()),
-        )
-        .await
-        .map_err(|_| WireError::Timeout)??;
-        tokio::time::timeout(self.io_timeout, self.stream.write_all(&ct))
+        let mut framed = Vec::with_capacity(4 + ct.len());
+        framed.extend_from_slice(&frame_len_u32.to_le_bytes());
+        framed.extend_from_slice(&ct);
+
+        let deadline = tokio::time::Instant::now() + self.io_timeout;
+        tokio::time::timeout_at(deadline, self.stream.write_all(&framed))
             .await
             .map_err(|_| WireError::Timeout)??;
         if let Some(tap) = &self.tap {
-            tap(WireDirection::Send, 4 + ct.len());
+            tap(WireDirection::Send, framed.len());
         }
         Ok(())
     }
@@ -1049,5 +1113,62 @@ mod tests {
         let (host, port) = parse_host_port("[::1]:9443").unwrap();
         assert_eq!(host, "::1");
         assert_eq!(port, 9443);
+
+        // Mixed ?pk= and #pk= must be rejected.
+        let conflicting = format!(
+            "https://quorum.example/nmep/v1/quorum?pk={}#pk={}",
+            encode_x25519_pubkey(&pk),
+            encode_x25519_pubkey(&pk)
+        );
+        assert!(matches!(
+            parse_pinned_endpoint(&conflicting),
+            Err(WireError::InvalidKey)
+        ));
+    }
+
+    #[tokio::test]
+    async fn onion_target_blocked_without_socks5() {
+        let err = connect_raw_or_socks5("exampleonionaddr.onion:9000", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WireError::Socks5(_)));
+        assert!(is_onion_host("abcd.onion"));
+        assert!(is_onion_host("ABCD.ONION."));
+        assert!(!is_onion_host("onion.example.com"));
+    }
+
+    #[tokio::test]
+    async fn slowloris_frame_drip_hits_wall_clock_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut s_sec = [0u8; 32];
+        OsRng.fill_bytes(&mut s_sec);
+        let s_pub = X25519Public::from(&X25519Secret::from(s_sec)).to_bytes();
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ns = NoiseStream::accept_authenticated(sock, &s_sec, 4096)
+                .await
+                .unwrap();
+            ns.set_io_timeout(Duration::from_millis(120));
+            ns.recv::<u32>().await
+        });
+
+        let mut cli_ns =
+            NoiseStream::connect_authenticated(&addr.to_string(), &s_pub, None, None, None)
+                .await
+                .unwrap();
+        // Borrow underlying stream and drip 1 byte every 25ms claiming a 200-byte frame.
+        let raw_stream = &mut cli_ns.stream;
+        let _ = raw_stream.write_all(&200u32.to_le_bytes()).await;
+        for _ in 0..20 {
+            if raw_stream.write_all(&[0xAA]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let srv_res = srv.await.unwrap();
+        assert!(matches!(srv_res, Err(WireError::Timeout)));
     }
 }

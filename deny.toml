@@ -1,7 +1,8 @@
 [advisories]
 version = 2
-yanked = "warn"
-# See .cargo/audit.toml: x-only X25519 is unaffected by the AVX-512 advisory.
+yanked = "deny"
+# See .cargo/audit.toml: x25519-dalek calls EdwardsPoint::mul_base_clamped,
+# mitigated by enabled precomputed-tables and non-nightly rustc gating of the AVX-512 IFMA backend.
 ignore = ["RUSTSEC-2026-0620"]
 
 [licenses]
@@ -10,7 +11,8 @@ allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.
 
 [bans]
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

@@ -1,7 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { rpc, type ContactDto, type OverviewDto, type QuarantinedIntroDto } from "../types/rpc";
-import { formatEpoch, initialsForName } from "../lib/format";
-import { CopyIcon, EditPenIcon, RefreshIcon, UsersIcon } from "./Icons";
+import { useState } from "react";
+import {
+  rpc,
+  type ContactDto,
+  type InviteCreatedDto,
+  type OverviewDto,
+  type QuarantinedIntroDto
+} from "../types/rpc";
+import { copySensitiveText, formatEpoch, initialsForName } from "../lib/format";
+import { CopyIcon, EditPenIcon, RefreshIcon, TrashIcon, UsersIcon } from "./Icons";
 
 interface ContactsViewProps {
   overview: OverviewDto;
@@ -14,8 +20,6 @@ interface ContactsViewProps {
   onNotify: (kind: "info" | "success" | "error", message: string) => void;
 }
 
-const CLIPBOARD_CLEAR_MS = 45_000;
-
 export function ContactsView({
   overview,
   contacts,
@@ -27,39 +31,28 @@ export function ContactsView({
   onNotify
 }: ContactsViewProps) {
   const [invitePetname, setInvitePetname] = useState("");
+  const [inviteAuthenticated, setInviteAuthenticated] = useState(true);
+  const [inviteExpiresEpochs, setInviteExpiresEpochs] = useState("");
   const [creatingInvite, setCreatingInvite] = useState(false);
-  const [generatedInvite, setGeneratedInvite] = useState<{ petname: string; uri: string } | null>(
-    null
-  );
+  const [generatedInvite, setGeneratedInvite] = useState<InviteCreatedDto | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
   const [acceptPetname, setAcceptPetname] = useState("");
   const [acceptUri, setAcceptUri] = useState("");
+  const [acceptAuthToken, setAcceptAuthToken] = useState("");
   const [accepting, setAccepting] = useState(false);
   const [acceptError, setAcceptError] = useState<string | null>(null);
   const [introActionId, setIntroActionId] = useState<string | null>(null);
-  const clipboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (clipboardTimerRef.current !== null) {
-        clearTimeout(clipboardTimerRef.current);
-      }
-    };
-  }, []);
+  const [renamingPetname, setRenamingPetname] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [contactActionBusy, setContactActionBusy] = useState<string | null>(null);
 
   async function copyText(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      if (clipboardTimerRef.current !== null) {
-        clearTimeout(clipboardTimerRef.current);
-      }
-      clipboardTimerRef.current = setTimeout(() => {
-        void navigator.clipboard.writeText("").catch(() => {});
-        clipboardTimerRef.current = null;
-      }, CLIPBOARD_CLEAR_MS);
+    const ok = await copySensitiveText(value);
+    if (ok) {
       onNotify("success", `Copied ${label} (clipboard clears automatically in 45s).`);
-    } catch {
+    } else {
       onNotify("info", `Select and copy ${label} directly from the field.`);
     }
   }
@@ -98,11 +91,22 @@ export function ContactsView({
       setInviteError("Enter a contact petname for this invite.");
       return;
     }
+    const rawExpiry = inviteExpiresEpochs.trim();
+    let parsedExpiry: number | null = null;
+    if (rawExpiry) {
+      const n = Number(rawExpiry);
+      if (!Number.isInteger(n) || n < 1) {
+        setInviteError("Invite expiry must be a positive whole number of epochs.");
+        return;
+      }
+      parsedExpiry = n;
+    }
     setCreatingInvite(true);
     try {
-      const res = await rpc.createInvite(cleaned);
+      const res = await rpc.createInvite(cleaned, inviteAuthenticated, parsedExpiry);
       setGeneratedInvite(res);
       setInvitePetname("");
+      setInviteExpiresEpochs("");
       onNotify("success", `Created nmep1 invite for ${res.petname}.`);
       onRefresh();
     } catch (err) {
@@ -117,6 +121,7 @@ export function ContactsView({
     setAcceptError(null);
     const cleanedName = acceptPetname.trim();
     const cleanedUri = acceptUri.trim();
+    const cleanedToken = acceptAuthToken.trim() || null;
     if (!cleanedName) {
       setAcceptError("Enter a local petname for the contact.");
       return;
@@ -125,9 +130,10 @@ export function ContactsView({
       setAcceptError("Paste an nmep1: invite URI, alias, or Clearnet URL.");
       return;
     }
+    setAcceptAuthToken("");
     setAccepting(true);
     try {
-      await rpc.acceptInvite(cleanedName, cleanedUri);
+      await rpc.acceptInvite(cleanedName, cleanedUri, cleanedToken);
       setAcceptPetname("");
       setAcceptUri("");
       onNotify("success", `Added contact ${cleanedName}.`);
@@ -136,6 +142,45 @@ export function ContactsView({
       setAcceptError(err instanceof Error ? err.message : "Could not accept invite.");
     } finally {
       setAccepting(false);
+    }
+  }
+
+  async function handleRenameContact(event: React.FormEvent, fromPetname: string) {
+    event.preventDefault();
+    const cleanedTo = renameValue.trim();
+    if (!cleanedTo || cleanedTo === fromPetname) {
+      setRenamingPetname(null);
+      setRenameValue("");
+      return;
+    }
+    setContactActionBusy(fromPetname);
+    try {
+      await rpc.renameContact(fromPetname, cleanedTo);
+      setRenamingPetname(null);
+      setRenameValue("");
+      onNotify("success", `Renamed contact ${fromPetname} to ${cleanedTo}.`);
+      onRefresh();
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : "Could not rename contact.");
+    } finally {
+      setContactActionBusy(null);
+    }
+  }
+
+  async function handleRemoveContact(petname: string) {
+    setContactActionBusy(petname);
+    try {
+      await rpc.removeContact(petname);
+      if (renamingPetname === petname) {
+        setRenamingPetname(null);
+        setRenameValue("");
+      }
+      onNotify("info", `Removed contact ${petname}.`);
+      onRefresh();
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : "Could not remove contact.");
+    } finally {
+      setContactActionBusy(null);
     }
   }
 
@@ -266,6 +311,34 @@ export function ContactsView({
                 />
               </div>
 
+              <label htmlFor="invite-authenticated" className="checkbox-row">
+                <input
+                  id="invite-authenticated"
+                  type="checkbox"
+                  checked={inviteAuthenticated}
+                  onChange={(e) => setInviteAuthenticated(e.target.checked)}
+                  disabled={creatingInvite}
+                />
+                <span>Require out-of-band auth token (authenticated invite)</span>
+              </label>
+
+              <div className="field-group">
+                <label htmlFor="invite-expires-epochs" className="field-label">
+                  Invite expiry in epochs (optional)
+                </label>
+                <input
+                  id="invite-expires-epochs"
+                  type="number"
+                  min={1}
+                  step={1}
+                  className="text-input"
+                  value={inviteExpiresEpochs}
+                  onChange={(e) => setInviteExpiresEpochs(e.target.value)}
+                  placeholder="e.g. 240"
+                  disabled={creatingInvite}
+                />
+              </div>
+
               <button type="submit" className="btn btn-primary" disabled={creatingInvite}>
                 {creatingInvite ? "Generating invite..." : "Create Invite"}
               </button>
@@ -294,6 +367,34 @@ export function ContactsView({
                   className="text-input mono-input"
                   value={generatedInvite.uri}
                 />
+
+                {generatedInvite.auth_token_hex && (
+                  <>
+                    <div className="invite-output-header">
+                      <strong>Out-of-band Auth Token</strong>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-compact"
+                        onClick={() =>
+                          void copyText("invite auth token", generatedInvite.auth_token_hex!)
+                        }
+                      >
+                        <CopyIcon size={14} />
+                        <span>Copy Token</span>
+                      </button>
+                    </div>
+                    <label htmlFor="generated-invite-auth-token" className="sr-only">
+                      Generated invite auth token
+                    </label>
+                    <input
+                      id="generated-invite-auth-token"
+                      type="text"
+                      readOnly
+                      className="text-input mono-input"
+                      value={generatedInvite.auth_token_hex}
+                    />
+                  </>
+                )}
               </div>
             )}
           </section>
@@ -340,6 +441,21 @@ export function ContactsView({
                   value={acceptUri}
                   onChange={(e) => setAcceptUri(e.target.value)}
                   placeholder="nmep1:... or https://host/u/handle"
+                  disabled={accepting}
+                />
+              </div>
+
+              <div className="field-group">
+                <label htmlFor="accept-auth-token" className="field-label">
+                  Out-of-band auth token (optional hex)
+                </label>
+                <input
+                  id="accept-auth-token"
+                  type="text"
+                  className="text-input mono-input"
+                  value={acceptAuthToken}
+                  onChange={(e) => setAcceptAuthToken(e.target.value)}
+                  placeholder="64-char hex token if invite requires authentication"
                   disabled={accepting}
                 />
               </div>
@@ -467,14 +583,79 @@ export function ContactsView({
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => onComposeTo(contact.petname)}
-                  >
-                    <EditPenIcon size={15} />
-                    <span>Message</span>
-                  </button>
+                  <div className="attachment-card-actions">
+                    {renamingPetname === contact.petname ? (
+                      <form
+                        className="label-popover-form"
+                        onSubmit={(e) => void handleRenameContact(e, contact.petname)}
+                      >
+                        <label htmlFor={`rename-contact-${contact.petname}`} className="sr-only">
+                          New petname for {contact.petname}
+                        </label>
+                        <input
+                          id={`rename-contact-${contact.petname}`}
+                          type="text"
+                          className="text-input text-input-compact"
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          placeholder="New petname"
+                          disabled={contactActionBusy === contact.petname}
+                        />
+                        <button
+                          type="submit"
+                          className="btn btn-primary btn-compact"
+                          disabled={contactActionBusy === contact.petname}
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-compact"
+                          onClick={() => {
+                            setRenamingPetname(null);
+                            setRenameValue("");
+                          }}
+                          disabled={contactActionBusy === contact.petname}
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-compact"
+                          onClick={() => onComposeTo(contact.petname)}
+                          disabled={contactActionBusy === contact.petname}
+                        >
+                          <EditPenIcon size={15} />
+                          <span>Message</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-compact"
+                          aria-label={`Rename contact ${contact.petname}`}
+                          onClick={() => {
+                            setRenamingPetname(contact.petname);
+                            setRenameValue(contact.petname);
+                          }}
+                          disabled={contactActionBusy === contact.petname}
+                        >
+                          <span>Rename</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-compact"
+                          aria-label={`Remove contact ${contact.petname}`}
+                          onClick={() => void handleRemoveContact(contact.petname)}
+                          disabled={contactActionBusy === contact.petname}
+                        >
+                          <TrashIcon size={14} />
+                          <span>Remove</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>

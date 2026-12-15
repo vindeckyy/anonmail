@@ -3,13 +3,15 @@ use core::fmt;
 use core::ptr::NonNull;
 use zeroize::Zeroize;
 
-// Dedicated anonymous page-aligned slab memory excluded from core dumps and locked in RAM where permitted.
+// Dedicated anonymous page-aligned slab memory excluded from core dumps, wiped on fork,
+// and locked in RAM where permitted.
 pub struct LockedEpochSlab {
     ptr: NonNull<u8>,
     num_slots: usize,
     alloc_len: usize,
     mlocked: bool,
     core_dump_excluded: bool,
+    wipe_on_fork: bool,
 }
 
 // Safety: LockedEpochSlab exclusively owns its anonymous mapping with no shared interior aliasing.
@@ -23,6 +25,7 @@ impl fmt::Debug for LockedEpochSlab {
             .field("alloc_len", &self.alloc_len)
             .field("mlocked", &self.mlocked)
             .field("core_dump_excluded", &self.core_dump_excluded)
+            .field("wipe_on_fork", &self.wipe_on_fork)
             .finish()
     }
 }
@@ -40,7 +43,8 @@ impl LockedEpochSlab {
         Self::allocate(num_slots, false)
     }
 
-    // Fails closed if the OS refuses to pin the slab in physical RAM.
+    // Fails closed if the OS refuses to pin the slab in physical RAM (or exclude it from core
+    // dumps on platforms supporting per-mapping dump exclusion).
     pub fn new_strict(num_slots: usize) -> Result<Self, CryptoError> {
         Self::allocate(num_slots, true)
     }
@@ -53,6 +57,7 @@ impl LockedEpochSlab {
                 alloc_len: 0,
                 mlocked: false,
                 core_dump_excluded: false,
+                wipe_on_fork: false,
             });
         }
 
@@ -63,29 +68,40 @@ impl LockedEpochSlab {
         let alloc_len = byte_len
             .checked_next_multiple_of(page)
             .ok_or(CryptoError::MemoryAllocation)?;
+        if alloc_len > isize::MAX as usize {
+            return Err(CryptoError::MemoryAllocation);
+        }
 
-        // Safety: alloc_len is non-zero and page-aligned.
+        // Safety: alloc_len is non-zero, <= isize::MAX, and page-aligned.
         let raw_ptr = unsafe { os_mem::alloc_anonymous(alloc_len) }?;
         let ptr = NonNull::new(raw_ptr).ok_or(CryptoError::MemoryAllocation)?;
 
-        // Apply core-dump exclusion unconditionally even if RLIMIT_MEMLOCK denies mlock.
+        // Apply core-dump exclusion and fork-wipe unconditionally even if RLIMIT_MEMLOCK denies mlock.
         let core_dump_excluded = unsafe { os_mem::exclude_core_dump(ptr.as_ptr(), alloc_len) };
+        let wipe_on_fork = unsafe { os_mem::wipe_on_fork(ptr.as_ptr(), alloc_len) };
         let mlocked = unsafe { os_mem::lock(ptr.as_ptr(), alloc_len) };
 
-        let slab = Self {
+        let strict_failed = strict_mlock
+            && (!mlocked || (os_mem::SUPPORTS_CORE_DUMP_EXCLUSION && !core_dump_excluded));
+        if strict_failed {
+            // Unmap the virgin zero-filled mapping directly without faulting physical pages via zeroize.
+            unsafe {
+                if mlocked {
+                    os_mem::unlock(ptr.as_ptr(), alloc_len);
+                }
+                os_mem::free_anonymous(ptr.as_ptr(), alloc_len);
+            }
+            return Err(CryptoError::MemoryLockFailed);
+        }
+
+        Ok(Self {
             ptr,
             num_slots,
             alloc_len,
             mlocked,
             core_dump_excluded,
-        };
-
-        if strict_mlock && !slab.mlocked {
-            drop(slab);
-            return Err(CryptoError::MemoryLockFailed);
-        }
-
-        Ok(slab)
+            wipe_on_fork,
+        })
     }
 
     pub fn is_mlocked(&self) -> bool {
@@ -94,6 +110,10 @@ impl LockedEpochSlab {
 
     pub fn is_core_dump_excluded(&self) -> bool {
         self.core_dump_excluded
+    }
+
+    pub fn is_wipe_on_fork(&self) -> bool {
+        self.wipe_on_fork
     }
 
     pub fn as_ptr(&self) -> *const u8 {
@@ -111,7 +131,7 @@ impl LockedEpochSlab {
         if self.num_slots == 0 {
             return &[];
         }
-        // Safety: ptr is valid, initialized, and page-aligned for num_slots * PURB_LEN bytes.
+        // Safety: ptr is valid, initialized, page-aligned, and alloc_len <= isize::MAX.
         unsafe {
             core::slice::from_raw_parts(self.ptr.as_ptr().cast::<[u8; PURB_LEN]>(), self.num_slots)
         }
@@ -174,7 +194,7 @@ impl Drop for LockedEpochSlab {
         if self.alloc_len == 0 {
             return;
         }
-        // Safety: ptr exclusively owns alloc_len writable bytes until unmapped below.
+        // Safety: ptr exclusively owns alloc_len <= isize::MAX writable bytes until unmapped below.
         unsafe {
             let bytes = core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.alloc_len);
             bytes.zeroize();
@@ -190,6 +210,24 @@ impl Drop for LockedEpochSlab {
 mod os_mem {
     use crate::CryptoError;
     use core::ffi::c_void;
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    pub const SUPPORTS_CORE_DUMP_EXCLUSION: bool = true;
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    pub const SUPPORTS_CORE_DUMP_EXCLUSION: bool = false;
 
     pub fn page_size() -> usize {
         // Safety: sysconf(_SC_PAGESIZE) is thread-safe and has no preconditions.
@@ -245,6 +283,31 @@ mod os_mem {
         }
     }
 
+    pub unsafe fn wipe_on_fork(ptr: *mut u8, len: usize) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe { libc::madvise(ptr.cast::<c_void>(), len, libc::MADV_WIPEONFORK) == 0 }
+        }
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+        {
+            unsafe { libc::minherit(ptr.cast::<c_void>(), len, libc::MAP_INHERIT_ZERO) == 0 }
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            unsafe { libc::minherit(ptr.cast::<c_void>(), len, libc::INHERIT_ZERO) == 0 }
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "freebsd"
+        )))]
+        {
+            let _ = (ptr, len);
+            false
+        }
+    }
+
     pub unsafe fn lock(ptr: *mut u8, len: usize) -> bool {
         unsafe { libc::mlock(ptr.cast::<c_void>(), len) == 0 }
     }
@@ -266,6 +329,8 @@ mod os_mem {
 mod os_mem {
     use crate::CryptoError;
     use core::ffi::c_void;
+
+    pub const SUPPORTS_CORE_DUMP_EXCLUSION: bool = false;
 
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
@@ -289,6 +354,13 @@ mod os_mem {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessWorkingSetSize(
+            process: *mut c_void,
+            min_ws: *mut usize,
+            max_ws: *mut usize,
+        ) -> i32;
+        fn SetProcessWorkingSetSize(process: *mut c_void, min_ws: usize, max_ws: usize) -> i32;
         fn GetSystemInfo(info: *mut SystemInfo);
         fn VirtualAlloc(
             addr: *mut c_void,
@@ -333,8 +405,29 @@ mod os_mem {
         false
     }
 
+    pub unsafe fn wipe_on_fork(_ptr: *mut u8, _len: usize) -> bool {
+        false
+    }
+
     pub unsafe fn lock(ptr: *mut u8, len: usize) -> bool {
-        unsafe { VirtualLock(ptr.cast::<c_void>(), len) != 0 }
+        if unsafe { VirtualLock(ptr.cast::<c_void>(), len) != 0 } {
+            return true;
+        }
+        // Default Windows working-set quota (~200 KiB) is smaller than a 4 MiB epoch slab;
+        // raise the process working-set quota and retry once.
+        unsafe {
+            let proc = GetCurrentProcess();
+            let mut min_ws: usize = 0;
+            let mut max_ws: usize = 0;
+            if GetProcessWorkingSetSize(proc, &mut min_ws, &mut max_ws) != 0 {
+                let target_min = min_ws.saturating_add(len);
+                let target_max = max_ws.max(target_min.saturating_add(len));
+                if SetProcessWorkingSetSize(proc, target_min, target_max) != 0 {
+                    return VirtualLock(ptr.cast::<c_void>(), len) != 0;
+                }
+            }
+        }
+        false
     }
 
     pub unsafe fn unlock(ptr: *mut u8, len: usize) {
@@ -355,6 +448,8 @@ mod os_mem {
     use crate::CryptoError;
     use std::alloc::{alloc_zeroed, dealloc, Layout};
 
+    pub const SUPPORTS_CORE_DUMP_EXCLUSION: bool = false;
+
     pub fn page_size() -> usize {
         4096
     }
@@ -370,6 +465,10 @@ mod os_mem {
     }
 
     pub unsafe fn exclude_core_dump(_ptr: *mut u8, _len: usize) -> bool {
+        false
+    }
+
+    pub unsafe fn wipe_on_fork(_ptr: *mut u8, _len: usize) -> bool {
         false
     }
 

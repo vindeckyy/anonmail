@@ -131,17 +131,17 @@
                 <tr>
                   <td><code>GET /.well-known/nmep/&lt;handle&gt;</code></td>
                   <td>Serves the JSON <code>ClearnetBeacon</code></td>
-                  <td>Exposes <code>version</code>, <code>handle</code>, <code>public_url</code>, <code>email_alias</code>, rotating <code>invite_uri</code> (<code>nmep1:</code>), <code>expires_epoch</code>, <code>pq_fingerprint</code>, pinned <code>quorum_urls</code> (with <code>?pk=</code> static keys), <code>epoch_ms</code>, and <code>domain_bits</code>.</td>
+                  <td>Exposes <code>version</code>, <code>handle</code>, <code>public_url</code>, <code>email_alias</code>, rotating <code>invite_uri</code> (<code>nmep1:</code> v2), <code>expires_epoch</code>, 128-bit <code>pq_fingerprint</code>, <code>beacon_binding</code> (<code>"nmep-v1-clearnet-beacon-v2"</code>), pinned <code>quorum_urls</code> (with <code>?pk=</code> static keys), <code>epoch_ms</code>, and <code>domain_bits</code>; clients enforce HTTPS and verify all fields via <code>fetch_clearnet_beacon_verified</code> over Tor <code>IsolateSOCKSAuth</code>.</td>
                 </tr>
                 <tr>
                   <td><code>GET /u/&lt;handle&gt;</code> and <code>POST /u/&lt;handle&gt;/drop</code></td>
                   <td>Browser Clearnet Drop page</td>
-                  <td>Enforces strict CSP (<code>default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'</code>) with external local static assets, per-page CSRF tokens, sliding-window rate limits, constant-rate RAM queue pacing, zero third-party assets, and zero disk logging.</td>
+                  <td>Enforces strict CSP (<code>default-src 'none'; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'</code>) with external local static assets, rate-limit-first sliding-window throttling, single-use CSRF tokens, constant-rate RAM queue pacing with idle chaff, zero third-party assets, and zero disk logging.</td>
                 </tr>
                 <tr>
                   <td><code>POST /nmep/v1/quorum</code></td>
                   <td>Pinned authenticated HTTP/HTTPS quorum tunnel</td>
-                  <td>Requires the relay's pinned static X25519 public key (<code>?pk=&lt;base64url&gt;</code>; unauthenticated key discovery via <code>GET</code> and <code>401</code> key swaps are removed). Enforces TLS 1.3-only <code>rustls</code> + <code>webpki-roots</code> on HTTPS, carries <code>X25519 + XChaCha20-Poly1305</code> fixed frames (<code>4608 B</code> write, dynamic <code>pir_req_frame_bytes(d)</code> PIR request, <code>16896 B</code> PIR response) with timestamp + nonce replay-cache protection, and supports <code>--socks5</code> with IPv6 (<code>ATYP=0x04</code>) and Tor <code>IsolateSOCKSAuth</code>.</td>
+                  <td>Requires the relay's pinned static X25519 public key (<code>?pk=&lt;base64url&gt;</code>; unauthenticated key discovery via <code>GET</code> and <code>401</code> key swaps are removed). Enforces TLS 1.3-only <code>rustls</code> + <code>webpki-roots</code> on HTTPS, carries <code>X25519 + XChaCha20-Poly1305</code> fixed frames (<code>4608 B</code> write, dynamic <code>pir_req_frame_bytes(d)</code> PIR request, <code>16896 B</code> PIR response) with path-only AAD and server-FIFO replay-cache protection, and supports <code>--socks5</code> with IPv6 (<code>ATYP=0x04</code>), fail-closed <code>.onion</code>, and Tor <code>IsolateSOCKSAuth</code> (note: classical TLS 1.3 + static server key lacks Noise-NK server-ephemeral forward secrecy).</td>
                 </tr>
               </tbody>
             </table>

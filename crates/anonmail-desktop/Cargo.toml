@@ -3,6 +3,7 @@ name = "anonmail-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "anonmail-desktop"
@@ -26,9 +27,11 @@ blake3.workspace = true
 rand_core.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
-libc.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 anonmail-vault = { path = "../anonmail-vault", features = ["fast-test-kdf"] }

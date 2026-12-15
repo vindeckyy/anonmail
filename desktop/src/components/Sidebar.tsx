@@ -64,6 +64,8 @@ export function Sidebar({
   const [newLabelValue, setNewLabelValue] = useState("");
   const drawerRef = useRef<HTMLElement>(null);
   const wasMobileOpen = useRef(false);
+  const onCloseMobileRef = useRef(onCloseMobile);
+  onCloseMobileRef.current = onCloseMobile;
 
   useEffect(() => {
     if (mobileOpen) {
@@ -74,7 +76,7 @@ export function Sidebar({
       const onKeyDown = (event: KeyboardEvent) => {
         if (event.key === "Escape") {
           event.preventDefault();
-          onCloseMobile();
+          onCloseMobileRef.current();
         }
       };
       document.addEventListener("keydown", onKeyDown);
@@ -83,7 +85,7 @@ export function Sidebar({
       wasMobileOpen.current = false;
       mobileTriggerRef.current?.focus();
     }
-  }, [mobileOpen, onCloseMobile, mobileTriggerRef]);
+  }, [mobileOpen, mobileTriggerRef]);
 
   function selectFolderOrVirtual(filter: MailboxFilter) {
     onSelectMailboxFilter(filter);
@@ -368,6 +370,14 @@ export function Sidebar({
                     <>
                       <span className="nav-label">Contacts &amp; Beacons</span>
                       <span className="nav-badge">{overview.contact_count}</span>
+                      {overview.quarantined_intro_count > 0 && (
+                        <span
+                          className="nav-badge"
+                          title={`${overview.quarantined_intro_count} quarantined introduction(s) awaiting review`}
+                        >
+                          +{overview.quarantined_intro_count}
+                        </span>
+                      )}
                     </>
                   )}
                 </button>

@@ -52,8 +52,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Core Concepts",
     href: "concepts.html#verify-cs-anti-poisoning",
     title: "Zero-Leakage Anti-Poisoning (verify_cs)",
-    snippet: "How Peer 0 and Peer 1 run a Noise-KK 2-phase commit-then-reveal seal with 512-bit verify_cs proofs at 60% of each epoch to discard multi-slot tampering.",
-    keywords: "verify_cs 512-bit noise-kk two-phase byzantine poison seal csprng entropy 60%"
+    snippet: "How Peer 0 and Peer 1 run a Noise-KK hardened 2-round padded commit-then-reveal seal with salted 512-bit verify_cs proofs at 60% of each epoch under the Riposte model.",
+    keywords: "verify_cs 512-bit noise-kk two-round padded riposte byzantine poison seal csprng entropy 60%"
   },
   {
     page: "Core Concepts",
@@ -290,8 +290,8 @@ window.ANONMAIL_SEARCH_INDEX = [
     page: "Protocol & Architecture",
     href: "protocol-architecture.html#vault-geometry",
     title: "Headerless 8 MiB + 64 B Vault Geometry",
-    snippet: "Exact 8,388,672-byte v2 layout: 64 B salts, unified 2048-block permuted shared pool, A/B roots with full AAD, 7.999976 bits/byte entropy.",
-    keywords: "vault geometry 8 mib 64 b 8388672 blocks permuted pool entropy"
+    snippet: "Exact 8,388,672-byte v3 layout: 64 B salts, exclusive File::try_lock(), unified 2048-block permuted shared pool, A/B roots with crash-safe pending_shred_blocks and full AAD, 7.999976 bits/byte single-snapshot entropy.",
+    keywords: "vault geometry v3 8 mib 64 b 8388672 blocks permuted pool pending_shred_blocks single-snapshot entropy"
   },
   {
     page: "Protocol & Architecture",

@@ -5,7 +5,7 @@ use anonmail_daemon::engine::{
 };
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -14,13 +14,15 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
-use std::{io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, sync::mpsc as std_mpsc, thread, time::Duration};
+use zeroize::Zeroize;
 
 const MIN_REALISTIC_UNIX_MS: u64 = 1_577_836_800_000; // 2020-01-01T00:00:00Z
 const MAX_REALISTIC_UNIX_MS: u64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+const TUI_RPC_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -110,12 +112,14 @@ pub enum ActiveModal {
     CreateInvite {
         petname: String,
         generated_uri: Option<String>,
+        generated_auth_token: Option<String>,
         error: Option<String>,
     },
     AcceptInvite {
         field: usize,
         petname: String,
         uri: String,
+        auth_token: String,
         error: Option<String>,
     },
     BurnReadConfirm {
@@ -127,6 +131,39 @@ pub enum ActiveModal {
         id_hex: String,
         subject: String,
     },
+}
+
+impl ActiveModal {
+    fn zeroize_secrets(&mut self) {
+        match self {
+            Self::Compose { subject, body, .. } => {
+                subject.zeroize();
+                body.zeroize();
+            }
+            Self::CreateInvite {
+                generated_uri,
+                generated_auth_token,
+                ..
+            } => {
+                if let Some(u) = generated_uri {
+                    u.zeroize();
+                }
+                if let Some(t) = generated_auth_token {
+                    t.zeroize();
+                }
+            }
+            Self::AcceptInvite {
+                uri, auth_token, ..
+            } => {
+                uri.zeroize();
+                auth_token.zeroize();
+            }
+            Self::BurnReadConfirm { subject, .. } | Self::BurnConfirm { subject, .. } => {
+                subject.zeroize();
+            }
+            Self::None => {}
+        }
+    }
 }
 
 /// Converts an epoch index and exact epoch_ms cadence into a coarse UTC timestamp string.
@@ -217,16 +254,65 @@ pub trait TuiBackend {
 }
 
 pub struct DaemonRpcBackend {
-    control_file: PathBuf,
-    rt: tokio::runtime::Handle,
+    tx: Option<std_mpsc::Sender<(ControlRequest, std_mpsc::SyncSender<ControlResponse>)>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl DaemonRpcBackend {
+    pub fn spawn(control_file: PathBuf) -> anyhow::Result<Self> {
+        let (tx, rx) =
+            std_mpsc::channel::<(ControlRequest, std_mpsc::SyncSender<ControlResponse>)>();
+        let worker = thread::Builder::new()
+            .name("anonmail-tui-rpc".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok((req, reply_tx)) = rx.recv() {
+                    let resp = match rt.block_on(send_control_request(&control_file, req)) {
+                        Ok(r) => r,
+                        Err(e) => ControlResponse::Err { message: e },
+                    };
+                    let _ = reply_tx.send(resp);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for DaemonRpcBackend {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl TuiBackend for DaemonRpcBackend {
     fn request(&mut self, req: ControlRequest) -> ControlResponse {
-        let path = self.control_file.clone();
-        match tokio::task::block_in_place(|| self.rt.block_on(send_control_request(&path, req))) {
+        let Some(ref tx) = self.tx else {
+            return ControlResponse::Err {
+                message: "TUI RPC worker shut down".into(),
+            };
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if tx.send((req, reply_tx)).is_err() {
+            return ControlResponse::Err {
+                message: "TUI RPC worker disconnected".into(),
+            };
+        }
+        match reply_rx.recv_timeout(TUI_RPC_WAIT_TIMEOUT) {
             Ok(resp) => resp,
-            Err(e) => ControlResponse::Err { message: e },
+            Err(_) => ControlResponse::Err {
+                message: "daemon control request timed out".into(),
+            },
         }
     }
 }
@@ -245,6 +331,13 @@ pub struct TuiApp {
     pub banner: Option<(bool, String)>,
     pub collocated_warning: Option<String>,
     pub should_quit: bool,
+}
+
+impl Drop for TuiApp {
+    fn drop(&mut self) {
+        self.modal.zeroize_secrets();
+        self.opened_msg = None;
+    }
 }
 
 impl Default for TuiApp {
@@ -270,6 +363,11 @@ impl TuiApp {
             collocated_warning: None,
             should_quit: false,
         }
+    }
+
+    fn close_modal(&mut self) {
+        self.modal.zeroize_secrets();
+        self.modal = ActiveModal::None;
     }
 
     pub fn set_collocated_warning(&mut self, collocated: bool) {
@@ -330,6 +428,15 @@ impl TuiApp {
     }
 
     pub fn handle_key<B: TuiBackend>(&mut self, key: KeyEvent, backend: &mut B) {
+        // Ignore Release/Repeat events so Kitty/Windows keyboard protocols never fire double-Enter.
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.close_modal();
+            self.should_quit = true;
+            return;
+        }
         match &mut self.modal {
             ActiveModal::None => self.handle_main_key(key, backend),
             ActiveModal::Compose { .. } => self.handle_compose_key(key, backend),
@@ -371,22 +478,26 @@ impl TuiApp {
     }
 
     fn handle_main_key<B: TuiBackend>(&mut self, key: KeyEvent, backend: &mut B) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('t') => self.theme = self.theme.toggle(),
-            KeyCode::Char('r') => {
+            KeyCode::Char('q') if !ctrl => self.should_quit = true,
+            KeyCode::Char('t') if !ctrl => self.theme = self.theme.toggle(),
+            KeyCode::Char('r') if !ctrl => {
                 self.refresh(backend);
                 if self.status.is_some() {
                     self.banner = Some((false, "Synced with local daemon.".into()));
                 }
             }
+            KeyCode::Char('1') if !ctrl => self.focus = FocusPane::Contacts,
+            KeyCode::Char('2') if !ctrl => self.focus = FocusPane::Inbox,
+            KeyCode::Char('3') if !ctrl => self.focus = FocusPane::Reader,
             KeyCode::Esc => {
                 // Only dismiss transient status notices; never dismiss collocated quorum warning.
                 self.banner = None;
             }
             KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::BackTab => self.focus = self.focus.prev(),
-            KeyCode::Char('j') | KeyCode::Down => match self.focus {
+            KeyCode::Char('j') if !ctrl => match self.focus {
                 FocusPane::Contacts if !self.contacts.is_empty() => {
                     self.selected_contact =
                         (self.selected_contact + 1).min(self.contacts.len() - 1);
@@ -399,7 +510,31 @@ impl TuiApp {
                 }
                 _ => {}
             },
-            KeyCode::Char('k') | KeyCode::Up => match self.focus {
+            KeyCode::Down => match self.focus {
+                FocusPane::Contacts if !self.contacts.is_empty() => {
+                    self.selected_contact =
+                        (self.selected_contact + 1).min(self.contacts.len() - 1);
+                }
+                FocusPane::Inbox if !self.inbox.is_empty() => {
+                    self.selected_msg = (self.selected_msg + 1).min(self.inbox.len() - 1);
+                }
+                FocusPane::Reader => {
+                    self.reader_scroll = self.reader_scroll.saturating_add(1);
+                }
+                _ => {}
+            },
+            KeyCode::Char('k') if !ctrl => match self.focus {
+                FocusPane::Contacts => {
+                    self.selected_contact = self.selected_contact.saturating_sub(1);
+                }
+                FocusPane::Inbox => {
+                    self.selected_msg = self.selected_msg.saturating_sub(1);
+                }
+                FocusPane::Reader => {
+                    self.reader_scroll = self.reader_scroll.saturating_sub(1);
+                }
+            },
+            KeyCode::Up => match self.focus {
                 FocusPane::Contacts => {
                     self.selected_contact = self.selected_contact.saturating_sub(1);
                 }
@@ -413,19 +548,21 @@ impl TuiApp {
             KeyCode::Enter => {
                 if self.focus == FocusPane::Inbox {
                     if let Some(meta) = self.inbox.get(self.selected_msg).cloned() {
-                        if meta.burn_after_read && !meta.read {
+                        // ALWAYS require explicit confirmation for burn-after-read messages,
+                        // regardless of whether `meta.read` was previously flipped.
+                        if meta.burn_after_read {
                             self.modal = ActiveModal::BurnReadConfirm {
                                 id_hex: meta.id_hex,
                                 petname: meta.petname,
                                 subject: meta.subject,
                             };
                         } else {
-                            self.execute_read_message(meta.id_hex, meta.burn_after_read, backend);
+                            self.execute_read_message(meta.id_hex, false, backend);
                         }
                     }
                 }
             }
-            KeyCode::Char('c') => {
+            KeyCode::Char('c') if !ctrl => {
                 let default_to = self
                     .contacts
                     .get(self.selected_contact)
@@ -440,22 +577,24 @@ impl TuiApp {
                     error: None,
                 };
             }
-            KeyCode::Char('i') => {
+            KeyCode::Char('i') if !ctrl => {
                 self.modal = ActiveModal::CreateInvite {
                     petname: String::new(),
                     generated_uri: None,
+                    generated_auth_token: None,
                     error: None,
                 };
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('a') if !ctrl => {
                 self.modal = ActiveModal::AcceptInvite {
                     field: 0,
                     petname: String::new(),
                     uri: String::new(),
+                    auth_token: String::new(),
                     error: None,
                 };
             }
-            KeyCode::Char('b') => {
+            KeyCode::Char('b') if !ctrl => {
                 if let Some(meta) = self.inbox.get(self.selected_msg) {
                     self.modal = ActiveModal::BurnConfirm {
                         id_hex: meta.id_hex.clone(),
@@ -475,11 +614,11 @@ impl TuiApp {
         };
         match key.code {
             KeyCode::Esc => {
-                self.modal = ActiveModal::None;
+                self.close_modal();
             }
             KeyCode::Enter => {
                 let id = id_hex.clone();
-                self.modal = ActiveModal::None;
+                self.close_modal();
                 self.execute_read_message(id, true, backend);
             }
             _ => {}
@@ -500,7 +639,7 @@ impl TuiApp {
         };
 
         if key.code == KeyCode::Esc {
-            self.modal = ActiveModal::None;
+            self.close_modal();
             return;
         }
         if key.code == KeyCode::Tab {
@@ -530,7 +669,7 @@ impl TuiApp {
             };
             match backend.request(req) {
                 ControlResponse::OkQueued { msg_id_hex, chunks } => {
-                    self.modal = ActiveModal::None;
+                    self.close_modal();
                     self.banner = Some((
                         false,
                         format!(
@@ -570,6 +709,7 @@ impl TuiApp {
         let ActiveModal::CreateInvite {
             petname,
             generated_uri,
+            generated_auth_token,
             error,
         } = &mut self.modal
         else {
@@ -577,7 +717,7 @@ impl TuiApp {
         };
 
         if key.code == KeyCode::Esc {
-            self.modal = ActiveModal::None;
+            self.close_modal();
             return;
         }
         if generated_uri.is_none() {
@@ -586,11 +726,23 @@ impl TuiApp {
                     *error = Some("Enter a contact petname first.".into());
                     return;
                 }
-                match backend.request(ControlRequest::CreateInvite {
+                match backend.request(ControlRequest::CreateInviteWithOptions {
                     petname: petname.trim().to_string(),
+                    authenticated: true,
+                    expires_epochs: None,
                 }) {
+                    ControlResponse::OkAuthenticatedInvite {
+                        uri,
+                        auth_token_hex,
+                    } => {
+                        *generated_uri = Some(uri);
+                        *generated_auth_token = Some(auth_token_hex);
+                        *error = None;
+                        self.refresh(backend);
+                    }
                     ControlResponse::OkInvite { uri } => {
                         *generated_uri = Some(uri);
+                        *generated_auth_token = None;
                         *error = None;
                         self.refresh(backend);
                     }
@@ -608,6 +760,7 @@ impl TuiApp {
             field,
             petname,
             uri,
+            auth_token,
             error,
         } = &mut self.modal
         else {
@@ -615,11 +768,15 @@ impl TuiApp {
         };
 
         if key.code == KeyCode::Esc {
-            self.modal = ActiveModal::None;
+            self.close_modal();
             return;
         }
-        if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
-            *field = (*field + 1) % 3;
+        if key.code == KeyCode::Tab {
+            *field = (*field + 1) % 4;
+            return;
+        }
+        if key.code == KeyCode::BackTab {
+            *field = if *field == 0 { 3 } else { *field - 1 };
             return;
         }
         if key.code == KeyCode::Enter {
@@ -627,12 +784,21 @@ impl TuiApp {
                 *error = Some("Petname and nmep1 URI (or clearnet URL) are required.".into());
                 return;
             }
-            match backend.request(ControlRequest::AcceptInvite {
-                petname: petname.trim().to_string(),
-                uri: uri.trim().to_string(),
-            }) {
+            let req = if auth_token.trim().is_empty() {
+                ControlRequest::AcceptInvite {
+                    petname: petname.trim().to_string(),
+                    uri: uri.trim().to_string(),
+                }
+            } else {
+                ControlRequest::AcceptInviteWithToken {
+                    petname: petname.trim().to_string(),
+                    uri: uri.trim().to_string(),
+                    auth_token_hex: Some(auth_token.trim().to_string()),
+                }
+            };
+            match backend.request(req) {
                 ControlResponse::OkUnit => {
-                    self.modal = ActiveModal::None;
+                    self.close_modal();
                     self.banner = Some((false, "Intro PURB queued for next epoch write.".into()));
                     self.refresh(backend);
                 }
@@ -644,6 +810,7 @@ impl TuiApp {
         match *field {
             0 => edit_text_input(petname, key),
             1 => edit_text_input(uri, key),
+            2 => edit_text_input(auth_token, key),
             _ => {}
         }
     }
@@ -653,7 +820,7 @@ impl TuiApp {
             return;
         };
         match key.code {
-            KeyCode::Esc => self.modal = ActiveModal::None,
+            KeyCode::Esc => self.close_modal(),
             KeyCode::Enter => {
                 let id = id_hex.clone();
                 match backend.request(ControlRequest::BurnMessage { id_hex: id.clone() }) {
@@ -661,13 +828,13 @@ impl TuiApp {
                         if self.opened_msg.as_ref().map(|m| &m.id_hex) == Some(&id) {
                             self.opened_msg = None;
                         }
-                        self.modal = ActiveModal::None;
+                        self.close_modal();
                         self.banner =
                             Some((false, "Message blocks shredded with CSPRNG noise.".into()));
                         self.refresh(backend);
                     }
                     ControlResponse::Err { message } => {
-                        self.modal = ActiveModal::None;
+                        self.close_modal();
                         self.banner = Some((true, message));
                     }
                     _ => {}
@@ -911,7 +1078,12 @@ impl TuiApp {
                 ListItem::new(Line::from(spans))
             })
             .collect();
-        f.render_widget(List::new(items).block(block), area);
+        let mut state = ListState::default();
+        state.select(Some(
+            self.selected_contact
+                .min(self.contacts.len().saturating_sub(1)),
+        ));
+        f.render_stateful_widget(List::new(items).block(block), area, &mut state);
     }
 
     fn draw_inbox(&self, f: &mut Frame, area: Rect, pal: ThemePalette) {
@@ -934,13 +1106,18 @@ impl TuiApp {
                 let prefix = if idx == self.selected_msg { "> " } else { "  " };
                 let burn_tag = if m.burn_after_read { " [BURN]" } else { "" };
                 let read_tag = if m.read { "[READ]" } else { "[NEW]" };
+                let subj_display = if m.subject.is_empty() && m.burn_after_read {
+                    "(burn-after-read)"
+                } else {
+                    m.subject.as_str()
+                };
                 let subj_style = if idx == self.selected_msg {
                     Style::default().fg(pal.accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(pal.fg)
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{prefix}{} ", m.subject), subj_style),
+                    Span::styled(format!("{prefix}{subj_display} "), subj_style),
                     Span::styled(
                         format!("{} {read_tag}", m.petname),
                         Style::default().fg(pal.muted),
@@ -949,7 +1126,11 @@ impl TuiApp {
                 ]))
             })
             .collect();
-        f.render_widget(List::new(items).block(block), area);
+        let mut state = ListState::default();
+        state.select(Some(
+            self.selected_msg.min(self.inbox.len().saturating_sub(1)),
+        ));
+        f.render_stateful_widget(List::new(items).block(block), area, &mut state);
     }
 
     fn draw_reader(&self, f: &mut Frame, area: Rect, pal: ThemePalette) {
@@ -1076,6 +1257,7 @@ impl TuiApp {
                 error,
             } => {
                 let marker = |idx: usize| if *field == idx { "> " } else { "  " };
+                let body_style = Style::default().fg(if *field == 3 { pal.accent } else { pal.fg });
                 let mut lines = vec![
                     Line::styled(
                         format!("{}To (petname or clearnet URL): {to}", marker(0)),
@@ -1093,15 +1275,20 @@ impl TuiApp {
                         ),
                         Style::default().fg(if *field == 2 { pal.accent } else { pal.fg }),
                     ),
-                    Line::styled(
-                        format!("{}Body: {body}", marker(3)),
-                        Style::default().fg(if *field == 3 { pal.accent } else { pal.fg }),
-                    ),
-                    Line::styled(
-                        format!("{}[Enter] Queue Encrypted Mail   [Esc] Cancel", marker(4)),
-                        Style::default().fg(pal.muted),
-                    ),
                 ];
+                let mut body_lines = body.split('\n');
+                let first_body = body_lines.next().unwrap_or("");
+                lines.push(Line::styled(
+                    format!("{}Body: {first_body}", marker(3)),
+                    body_style,
+                ));
+                for cont in body_lines {
+                    lines.push(Line::styled(format!("        {cont}"), body_style));
+                }
+                lines.push(Line::styled(
+                    format!("{}[Enter] Queue Encrypted Mail   [Esc] Cancel", marker(4)),
+                    Style::default().fg(pal.muted),
+                ));
                 if let Some(e) = error {
                     lines.insert(
                         0,
@@ -1122,6 +1309,7 @@ impl TuiApp {
             ActiveModal::CreateInvite {
                 petname,
                 generated_uri,
+                generated_auth_token,
                 error,
             } => {
                 let mut lines = vec![Line::styled(
@@ -1131,13 +1319,21 @@ impl TuiApp {
                 if let Some(uri) = generated_uri {
                     lines.push(Line::raw(""));
                     lines.push(Line::styled(
-                        "Share this out-of-band invite token:",
+                        "Share this out-of-band invite URI:",
                         Style::default().fg(pal.accent),
                     ));
                     lines.push(Line::styled(uri.clone(), Style::default().fg(pal.fg)));
+                    if let Some(tok) = generated_auth_token {
+                        lines.push(Line::raw(""));
+                        lines.push(Line::styled(
+                            "Out-of-band Auth Token:",
+                            Style::default().fg(pal.accent),
+                        ));
+                        lines.push(Line::styled(tok.clone(), Style::default().fg(pal.fg)));
+                    }
                 } else {
                     lines.push(Line::styled(
-                        "[Enter] Generate PQ Invite   [Esc] Cancel",
+                        "[Enter] Generate Authenticated PQ Invite   [Esc] Cancel",
                         Style::default().fg(pal.muted),
                     ));
                 }
@@ -1162,6 +1358,7 @@ impl TuiApp {
                 field,
                 petname,
                 uri,
+                auth_token,
                 error,
             } => {
                 let marker = |idx: usize| if *field == idx { "> " } else { "  " };
@@ -1175,7 +1372,14 @@ impl TuiApp {
                         Style::default().fg(if *field == 1 { pal.accent } else { pal.fg }),
                     ),
                     Line::styled(
-                        format!("{}[Enter] Accept and Queue Intro   [Esc] Cancel", marker(2)),
+                        format!(
+                            "{}Auth Token (optional for beacons): {auth_token}",
+                            marker(2)
+                        ),
+                        Style::default().fg(if *field == 2 { pal.accent } else { pal.fg }),
+                    ),
+                    Line::styled(
+                        format!("{}[Enter] Accept and Queue Intro   [Esc] Cancel", marker(3)),
                         Style::default().fg(pal.muted),
                     ),
                 ];
@@ -1199,9 +1403,14 @@ impl TuiApp {
             ActiveModal::BurnReadConfirm {
                 petname, subject, ..
             } => {
+                let display_subj = if subject.is_empty() {
+                    "(burn-after-read)"
+                } else {
+                    subject.as_str()
+                };
                 let lines = vec![
                     Line::styled(
-                        format!("Burn-on-read message from {petname}: \"{subject}\""),
+                        format!("Burn-on-read message from {petname}: \"{display_subj}\""),
                         Style::default().fg(pal.alert).add_modifier(Modifier::BOLD),
                     ),
                     Line::raw(""),
@@ -1227,9 +1436,14 @@ impl TuiApp {
                 f.render_widget(p, area);
             }
             ActiveModal::BurnConfirm { subject, .. } => {
+                let display_subj = if subject.is_empty() {
+                    "(burn-after-read)"
+                } else {
+                    subject.as_str()
+                };
                 let lines = vec![
                     Line::styled(
-                        format!("Shred all 4096-byte vault blocks for \"{subject}\"?"),
+                        format!("Shred all 4096-byte vault blocks for \"{display_subj}\"?"),
                         Style::default().fg(pal.alert).add_modifier(Modifier::BOLD),
                     ),
                     Line::raw(""),
@@ -1267,9 +1481,8 @@ fn edit_text_input(dst: &mut String, key: KeyEvent) {
 }
 
 pub fn run_tui(control_file: PathBuf) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Handle::current();
     let collocated = collocated_marker_path(&control_file).exists();
-    let mut backend = DaemonRpcBackend { control_file, rt };
+    let mut backend = DaemonRpcBackend::spawn(control_file)?;
     let mut app = TuiApp::new();
     app.set_collocated_warning(collocated);
     app.refresh(&mut backend);
@@ -1294,11 +1507,13 @@ where
         }
         if event::poll(Duration::from_millis(250))? {
             if let Event::Key(key) = event::read()? {
-                app.handle_key(key, backend);
+                if key.kind == KeyEventKind::Press {
+                    app.handle_key(key, backend);
+                }
             }
         } else {
             tick_counter += 1;
-            if tick_counter.is_multiple_of(8) {
+            if tick_counter.is_multiple_of(8) && matches!(app.modal, ActiveModal::None) {
                 app.refresh(backend);
             }
         }
@@ -1354,7 +1569,24 @@ mod tests {
                 ControlRequest::CreateInvite { petname } => ControlResponse::OkInvite {
                     uri: format!("nmep1:mock-invite-for-{petname}"),
                 },
-                ControlRequest::AcceptInvite { petname, .. } => {
+                ControlRequest::CreateInviteWithOptions {
+                    petname,
+                    authenticated,
+                    ..
+                } => {
+                    if authenticated {
+                        ControlResponse::OkAuthenticatedInvite {
+                            uri: format!("nmep1:mock-invite-for-{petname}"),
+                            auth_token_hex: "aa".repeat(32),
+                        }
+                    } else {
+                        ControlResponse::OkInvite {
+                            uri: format!("nmep1:mock-invite-for-{petname}"),
+                        }
+                    }
+                }
+                ControlRequest::AcceptInvite { petname, .. }
+                | ControlRequest::AcceptInviteWithToken { petname, .. } => {
                     self.contacts.push(ContactSummary {
                         petname,
                         status: "PENDING-INTRO".into(),
@@ -1382,7 +1614,11 @@ mod tests {
                                 message: ReadMessageOutput {
                                     id_hex,
                                     petname: m.petname,
-                                    subject: m.subject,
+                                    subject: if m.subject.is_empty() {
+                                        "Decrypted Burn Subject".into()
+                                    } else {
+                                        m.subject
+                                    },
                                     body_text: "Decrypted body text".into(),
                                     attachments: vec![],
                                     epoch_utc: m.epoch_utc,
@@ -1449,21 +1685,39 @@ mod tests {
         assert!(empty_screen.contains("No messages in this vault."));
         assert!(empty_screen.contains("https://mail.example.org/u/alice"));
 
+        // Number keys 1/2/3 switch focus panes directly.
+        app.handle_key(key(KeyCode::Char('1')), &mut backend);
+        assert_eq!(app.focus, FocusPane::Contacts);
+        app.handle_key(key(KeyCode::Char('3')), &mut backend);
+        assert_eq!(app.focus, FocusPane::Reader);
+        app.handle_key(key(KeyCode::Char('2')), &mut backend);
+        assert_eq!(app.focus, FocusPane::Inbox);
+
         app.handle_key(key(KeyCode::Char('i')), &mut backend);
         for ch in "bob".chars() {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
         }
         app.handle_key(key(KeyCode::Enter), &mut backend);
         term.draw(|f| app.draw(f)).unwrap();
-        assert!(buffer_text(&term).contains("nmep1:mock-invite-for-bob"));
+        let invite_screen = buffer_text(&term);
+        assert!(invite_screen.contains("nmep1:mock-invite-for-bob"));
+        assert!(invite_screen.contains("Out-of-band Auth Token:"));
         app.handle_key(key(KeyCode::Esc), &mut backend);
         assert!(matches!(app.modal, ActiveModal::None));
 
+        // Accept invite tests Tab and BackTab backward navigation cleanly.
         app.handle_key(key(KeyCode::Char('a')), &mut backend);
         for ch in "alice".chars() {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
         }
         app.handle_key(key(KeyCode::Tab), &mut backend);
+        app.handle_key(key(KeyCode::Tab), &mut backend);
+        app.handle_key(key(KeyCode::BackTab), &mut backend);
+        if let ActiveModal::AcceptInvite { field, .. } = app.modal {
+            assert_eq!(field, 1, "BackTab must move backward to field 1");
+        } else {
+            panic!("expected AcceptInvite modal");
+        }
         for ch in "https://mail.example.org/u/alice".chars() {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
         }
@@ -1476,6 +1730,7 @@ mod tests {
         assert!(buffer_text(&term).contains("[ERR]"));
         app.handle_key(key(KeyCode::Esc), &mut backend);
 
+        // Multiline compose renders separate lines properly.
         app.handle_key(key(KeyCode::Char('c')), &mut backend);
         app.handle_key(key(KeyCode::Tab), &mut backend);
         for ch in "Briefing".chars() {
@@ -1484,9 +1739,16 @@ mod tests {
         app.handle_key(key(KeyCode::Tab), &mut backend);
         app.handle_key(key(KeyCode::Char(' ')), &mut backend);
         app.handle_key(key(KeyCode::Tab), &mut backend);
-        for ch in "Body".chars() {
+        for ch in "Line1".chars() {
             app.handle_key(key(KeyCode::Char(ch)), &mut backend);
         }
+        app.handle_key(key(KeyCode::Enter), &mut backend);
+        for ch in "Line2".chars() {
+            app.handle_key(key(KeyCode::Char(ch)), &mut backend);
+        }
+        term.draw(|f| app.draw(f)).unwrap();
+        let compose_txt = buffer_text(&term);
+        assert!(compose_txt.contains("Line1") && compose_txt.contains("Line2"));
         app.handle_key(key(KeyCode::Tab), &mut backend);
         app.handle_key(key(KeyCode::Enter), &mut backend);
         assert_eq!(backend.queued, 1);
@@ -1511,19 +1773,27 @@ mod tests {
         app.handle_key(key(KeyCode::Enter), &mut backend);
         assert!(backend.inbox.is_empty());
 
+        // Burn-after-read message marked `read: true` (e.g., via --no-burn) MUST still require
+        // BurnReadConfirm AND ignore KeyEventKind::Release events!
         backend.inbox.push(InboxSummary {
             id_hex: "aa11".into(),
             petname: "alice".into(),
             direction: "IN".into(),
-            subject: "Secret Drop".into(),
+            subject: String::new(),
             epoch_utc: 58_999_995,
             burn_after_read: true,
-            read: false,
+            read: true,
         });
         app.refresh(&mut backend);
         app.focus = FocusPane::Inbox;
-        // First Enter opens BurnReadConfirm modal without shredding.
+        // First Enter Press opens BurnReadConfirm modal without shredding.
         app.handle_key(key(KeyCode::Enter), &mut backend);
+        assert!(matches!(app.modal, ActiveModal::BurnReadConfirm { .. }));
+        assert_eq!(backend.inbox.len(), 1);
+        // Immediate Enter Release (Kitty/Windows) must be ignored and NOT confirm burn!
+        let mut release_enter = key(KeyCode::Enter);
+        release_enter.kind = KeyEventKind::Release;
+        app.handle_key(release_enter, &mut backend);
         assert!(matches!(app.modal, ActiveModal::BurnReadConfirm { .. }));
         assert_eq!(backend.inbox.len(), 1);
         term.draw(|f| app.draw(f)).unwrap();
@@ -1534,7 +1804,7 @@ mod tests {
         assert!(matches!(app.modal, ActiveModal::None));
         assert_eq!(backend.inbox.len(), 1);
 
-        // Confirming with Enter reads and shreds.
+        // Confirming with two Press Enters reads and shreds.
         app.handle_key(key(KeyCode::Enter), &mut backend);
         app.handle_key(key(KeyCode::Enter), &mut backend);
         assert!(backend.inbox.is_empty());
@@ -1558,7 +1828,13 @@ mod tests {
             Color::Rgb(0xF7, 0xF5, 0xF0)
         );
 
-        app.handle_key(key(KeyCode::Char('q')), &mut backend);
+        // Ctrl+C quits cleanly even from inside an active modal.
+        app.handle_key(key(KeyCode::Char('c')), &mut backend);
+        assert!(matches!(app.modal, ActiveModal::Compose { .. }));
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut backend,
+        );
         assert!(app.should_quit);
     }
 }

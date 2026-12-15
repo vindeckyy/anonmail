@@ -1,9 +1,17 @@
+# Action pinning policy: actions currently track major version tags because this
+# hardening pass ran offline without live GitHub commit SHA resolution. Maintainers
+# should pin all `uses:` references to verified 40-char commit SHAs (e.g., via
+# Dependabot or `pinact`) before tagging a public release.
+
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -56,50 +64,107 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Execute workspace test suite
-        run: cargo test --workspace -- --nocapture
+        run: cargo test --workspace --locked -- --nocapture
+
+      - name: Verify Production Argon2id KDF without fast-test-kdf
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p anonmail-vault --release --no-default-features --locked
+          out_file="$(mktemp)"
+          trap 'rm -f "${out_file}"' EXIT
+          cargo test -p anonmail-vault --release --no-default-features --locked \
+            --test audit_remediation_proofs production_kdf_smoke_test -- --exact --nocapture | tee "${out_file}"
+          grep -q '1 passed; 0 failed' "${out_file}"
 
   audit:
     name: Dependency advisories and bans
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Audit desktop npm dependencies
+        run: npm --prefix desktop audit --audit-level=moderate
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install cargo-audit and cargo-deny
         run: cargo install cargo-audit cargo-deny --locked
-      - name: Audit dependencies for advisories
+
+      - name: Audit Rust dependencies for advisories
         run: cargo audit
-      - name: Check licenses and duplicate/blocked crates
-        run: cargo deny --all-features check licenses bans sources || cargo deny check licenses bans sources
+
+      - name: Check Rust advisories, bans, licenses, and sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo deny --locked check advisories bans licenses sources
+          cargo deny --all-features --locked check advisories bans licenses sources
 
   miri:
     name: Miri on unsafe memory code
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install nightly Rust toolchain with Miri
+        uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
+
       - name: Run Miri over locked_mem tests
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation"
-        run: cargo miri test -p anonmail-crypto --test audit_remediation_proofs finding_30
+        run: cargo miri test --locked -p anonmail-crypto --test audit_remediation_proofs finding_30
 
   fuzz:
     name: Fuzz decoders and sanitizers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
-      - name: Fuzz invite URI parser
+
+      - name: Fuzz anonmail-crypto targets
+        shell: bash
         run: |
+          set -euo pipefail
           cd crates/anonmail-crypto
-          cargo fuzz run invite_uri -- -max_total_time=60 || true
-      - name: Fuzz HTML sanitizer
+          targets="$(cargo fuzz list)"
+          test -n "${targets}"
+          for target in ${targets}; do
+            echo "::group::Fuzz anonmail-crypto::${target}"
+            cargo fuzz run "${target}" -- -max_total_time=30
+            echo "::endgroup::"
+          done
+
+      - name: Fuzz anonmail-airlock targets
+        shell: bash
         run: |
+          set -euo pipefail
           cd crates/anonmail-airlock
-          cargo fuzz run html_sanitizer -- -max_total_time=60 || true
+          targets="$(cargo fuzz list)"
+          test -n "${targets}"
+          for target in ${targets}; do
+            echo "::group::Fuzz anonmail-airlock::${target}"
+            cargo fuzz run "${target}" -- -max_total_time=30
+            echo "::endgroup::"
+          done

@@ -204,9 +204,11 @@ export function MessageReader({
 
   const { detail } = state;
   const { meta } = detail;
+  const isBurned = detail.burned_now;
   const coarseUtcLabel = formatCoarseEpochUtc(meta.epoch_utc, epochMs);
 
   function toggleLabel(label: string) {
+    if (isBurned) return;
     const exists = meta.labels.includes(label);
     const next = exists ? meta.labels.filter((l) => l !== label) : [...meta.labels, label];
     onUpdateLabels(meta.id_hex, next);
@@ -214,6 +216,7 @@ export function MessageReader({
 
   function addCustomLabel(event: React.FormEvent) {
     event.preventDefault();
+    if (isBurned) return;
     const cleaned = customLabel.trim();
     if (!cleaned) return;
     if (!meta.labels.includes(cleaned)) {
@@ -262,14 +265,15 @@ export function MessageReader({
           <button
             type="button"
             className="btn btn-secondary btn-compact"
-            aria-expanded={labelMenuOpen}
+            aria-expanded={!isBurned && labelMenuOpen}
+            disabled={isBurned}
             onClick={() => setLabelMenuOpen((v) => !v)}
           >
             <TagIcon size={15} />
             <span>Label</span>
           </button>
 
-          {labelMenuOpen && (
+          {!isBurned && labelMenuOpen && (
             <div className="label-popover" role="region" aria-label="Manage message labels">
               <div className="label-popover-list">
                 {labelCandidates.length === 0 ? (
@@ -312,6 +316,7 @@ export function MessageReader({
           className="btn btn-secondary btn-compact"
           onClick={() => onToggleStar(meta)}
           aria-pressed={meta.starred}
+          disabled={isBurned}
         >
           <StarIcon size={15} filled={meta.starred} />
           <span>{meta.starred ? "Starred" : "Star"}</span>
@@ -321,6 +326,7 @@ export function MessageReader({
           type="button"
           className="btn btn-secondary btn-compact"
           onClick={() => onMarkUnread(meta.id_hex)}
+          disabled={isBurned}
         >
           <span>Mark unread</span>
         </button>
@@ -330,6 +336,7 @@ export function MessageReader({
             type="button"
             className="btn btn-secondary btn-compact"
             onClick={() => onMoveFolder(meta.id_hex, "archive")}
+            disabled={isBurned}
           >
             <ArchiveIcon size={15} />
             <span>Archive</span>
@@ -339,6 +346,7 @@ export function MessageReader({
             type="button"
             className="btn btn-secondary btn-compact"
             onClick={() => onMoveFolder(meta.id_hex, "inbox")}
+            disabled={isBurned}
           >
             <InboxIcon size={15} />
             <span>Move to Inbox</span>
@@ -350,6 +358,7 @@ export function MessageReader({
             type="button"
             className="btn btn-secondary btn-compact"
             onClick={() => onMoveFolder(meta.id_hex, "trash")}
+            disabled={isBurned}
           >
             <TrashIcon size={15} />
             <span>Trash</span>
@@ -359,6 +368,7 @@ export function MessageReader({
             type="button"
             className="btn btn-secondary btn-compact"
             onClick={() => onMoveFolder(meta.id_hex, "inbox")}
+            disabled={isBurned}
           >
             <InboxIcon size={15} />
             <span>Restore to Inbox</span>
@@ -369,6 +379,7 @@ export function MessageReader({
           type="button"
           className="btn btn-danger btn-compact"
           onClick={() => onRequestShred(meta)}
+          disabled={isBurned}
         >
           <FlameShredIcon size={15} />
           <span>Shred</span>
@@ -426,19 +437,21 @@ export function MessageReader({
               {meta.labels.map((label) => (
                 <span key={label} className="inline-label-pill">
                   <span>{label}</span>
-                  <button
-                    type="button"
-                    className="label-remove-btn"
-                    aria-label={`Remove label ${label}`}
-                    onClick={() =>
-                      onUpdateLabels(
-                        meta.id_hex,
-                        meta.labels.filter((item) => item !== label)
-                      )
-                    }
-                  >
-                    x
-                  </button>
+                  {!isBurned && (
+                    <button
+                      type="button"
+                      className="label-remove-btn"
+                      aria-label={`Remove label ${label}`}
+                      onClick={() =>
+                        onUpdateLabels(
+                          meta.id_hex,
+                          meta.labels.filter((item) => item !== label)
+                        )
+                      }
+                    >
+                      x
+                    </button>
+                  )}
                 </span>
               ))}
             </div>

@@ -95,22 +95,27 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             assert!(ov.imap_addr.is_some());
             assert!(ov.imap_auth_token.is_some());
             assert!(ov.clearnet_url.is_some());
-            ov.email_alias.expect("email_alias must be active")
+            ov.email_alias.clone().expect("email_alias must be active")
         }
         other => panic!("unexpected configure_network response: {other:?}"),
     };
 
-    // 3. Create invite + verify contacts list.
-    let invite_uri = match ctrl
+    // 3. Create invite (defaults to authenticated + bounded TTL) + verify contacts list.
+    let (invite_uri, invite_auth_token) = match ctrl
         .handle(DesktopRpcRequest::CreateInvite(CreateInviteParams {
             petname: "source-alpha".to_string(),
             authenticated: None,
+            expires_epochs: None,
         }))
         .await
     {
         DesktopRpcResponse::InviteCreated(inv) => {
             assert!(inv.uri.starts_with("nmep1:"));
-            inv.uri
+            assert!(
+                inv.auth_token_hex.as_deref().is_some_and(|t| t.len() == 64),
+                "private invites must default to authenticated with a 64-char hex token (DESK-12)"
+            );
+            (inv.uri.clone(), inv.auth_token_hex.clone())
         }
         other => panic!("unexpected create_invite: {other:?}"),
     };
@@ -248,6 +253,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             public_url: None,
             smtp_bind: None,
             imap_bind: None,
+            socks5_proxy: None,
             epoch_ms: Some(750),
             quorum_pairs: None,
         }))
@@ -283,7 +289,8 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             public_url: None,
             smtp_bind: None,
             imap_bind: None,
-            epoch_ms: Some(750),
+            socks5_proxy: None,
+            epoch_ms: Some(2_500),
             quorum_pairs: None,
         }))
         .await
@@ -311,8 +318,8 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
     }
 
     let mut delivered_id = None;
-    for _ in 0..80 {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    for _ in 0..160 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         if let DesktopRpcResponse::Messages(list) = ctrl
             .handle(DesktopRpcRequest::ListMessages(ListMessagesParams {
                 folder: Some("inbox".to_string()),
@@ -320,17 +327,40 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             }))
             .await
         {
+            // Burn-after-read messages suppress subject_preview in index metadata, so match by sender petname + burn flag.
             if let Some(found) = list
                 .messages
                 .iter()
-                .find(|m| m.subject == "Loopback NMEP Drop")
+                .find(|m| m.petname.starts_with("whistleblower") && m.burn_after_read)
             {
+                assert!(
+                    found.subject.is_empty(),
+                    "burn-after-read subject must not leak into index metadata"
+                );
                 delivered_id = Some(found.id_hex.clone());
                 break;
             }
         }
     }
-    let inbox_id = delivered_id.expect("loopback drop did not arrive in Inbox via VDPF+PIR");
+    let inbox_id = match delivered_id {
+        Some(id) => id,
+        None => {
+            let ov = ctrl
+                .handle(DesktopRpcRequest::GetOverview(EmptyParams {}))
+                .await;
+            let contacts = ctrl
+                .handle(DesktopRpcRequest::ListContacts(EmptyParams {}))
+                .await;
+            let msgs = ctrl
+                .handle(DesktopRpcRequest::ListMessages(
+                    ListMessagesParams::default(),
+                ))
+                .await;
+            panic!(
+                "loopback drop did not arrive in Inbox via VDPF+PIR\nov={ov:?}\ncontacts={contacts:?}\nmsgs={msgs:?}"
+            );
+        }
+    };
 
     // 9. Star, label, filter, archive, and restore Inbox message.
     assert!(matches!(
@@ -370,7 +400,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
             starred_only: Some(true),
             unread_only: Some(true),
             burn_only: Some(true),
-            query: Some("loopback nmep".to_string()),
+            query: Some("whistleblower".to_string()),
             ..Default::default()
         }))
         .await
@@ -378,6 +408,7 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         DesktopRpcResponse::Messages(list) => {
             assert_eq!(list.messages.len(), 1);
             assert_eq!(list.messages[0].id_hex, inbox_id);
+            assert!(list.messages[0].subject.is_empty());
             assert!(list.messages[0].snippet.is_empty());
         }
         other => panic!("unexpected filtered archive response: {other:?}"),
@@ -434,11 +465,47 @@ async fn desktop_controller_e2e_lifecycle_loopback_burn_and_bridge() {
         other => panic!("unexpected verify_deniability response: {other:?}"),
     }
 
+    // Stale invite from before the LockVault/UnlockVault embedded quorum restart must be rejected
+    // because its pinned quorum pair keys no longer match the active quorum pairs (DESK-03 / DESK-12).
+    assert!(matches!(
+        ctrl.handle(DesktopRpcRequest::AcceptInvite(AcceptInviteParams {
+            petname: "stale-bob".to_string(),
+            uri_or_url: invite_uri,
+            auth_token_hex: invite_auth_token,
+        }))
+        .await,
+        DesktopRpcResponse::Error(_)
+    ));
+
+    // Create a fresh authenticated invite bound to the live runtime's quorum keys.
+    let (live_invite_uri, live_invite_auth_token) = match ctrl
+        .handle(DesktopRpcRequest::CreateInvite(CreateInviteParams {
+            petname: "source-beta".to_string(),
+            authenticated: None,
+            expires_epochs: None,
+        }))
+        .await
+    {
+        DesktopRpcResponse::InviteCreated(inv) => (inv.uri.clone(), inv.auth_token_hex.clone()),
+        other => panic!("unexpected create_invite: {other:?}"),
+    };
+
+    // Accepting an authenticated invite without its auth token must fail closed (DESK-12).
     assert!(matches!(
         ctrl.handle(DesktopRpcRequest::AcceptInvite(AcceptInviteParams {
             petname: "peer-bob".to_string(),
-            uri_or_url: invite_uri,
+            uri_or_url: live_invite_uri.clone(),
             auth_token_hex: None,
+        }))
+        .await,
+        DesktopRpcResponse::Error(_)
+    ));
+
+    assert!(matches!(
+        ctrl.handle(DesktopRpcRequest::AcceptInvite(AcceptInviteParams {
+            petname: "peer-bob".to_string(),
+            uri_or_url: live_invite_uri,
+            auth_token_hex: live_invite_auth_token,
         }))
         .await,
         DesktopRpcResponse::Unit(_)

@@ -1,6 +1,12 @@
 [advisories]
-# RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend arithmetic bug.
-# The advisory states x-only multiplication (all we use, via x25519-dalek) is
-# unaffected, and the AVX-512 backend requires a nightly build with runtime
-# AVX-512 IFMA/VL selection, which our stable toolchain never enables.
+# RUSTSEC-2026-0620: curve25519-dalek AVX-512 IFMA backend arithmetic bug.
+# Note: x25519-dalek DOES invoke EdwardsPoint::mul_base_clamped for basepoint
+# scalar multiplication (not purely x-only Montgomery arithmetic), so it is NOT
+# exempt on x-only grounds alone. However, our build is mitigated because:
+# 1. curve25519-dalek's `precomputed-tables` feature is enabled (default), so
+#    basepoint multiplication uses the precomputed table path rather than the
+#    affected dynamic AVX-512 IFMA path; and
+# 2. the AVX-512 IFMA backend is gated on #[cfg(nightly)] in curve25519-dalek
+#    and is never compiled by our stable release/CI toolchains (nightly fuzz
+#    builds also keep `precomputed-tables` enabled).
 ignore = ["RUSTSEC-2026-0620"]

@@ -132,8 +132,19 @@ fn folders_filters_bulk_updates_drafts_and_sent_persistence() {
         .unwrap();
     assert_eq!(updated_cnt, 1);
 
-    // Burn-after-read messages must suppress plaintext body snippets in metadata.
-    assert!(vault.get_message_meta(&in_id).unwrap().snippet.is_empty());
+    // Burn-after-read messages must suppress both body snippets and subject previews in metadata.
+    let in_meta = vault.get_message_meta(&in_id).unwrap();
+    assert!(in_meta.snippet.is_empty());
+    assert!(in_meta.subject_preview.is_empty());
+    assert_eq!(in_meta.imap_uid, 1);
+
+    // Searching by the suppressed burn-after-read subject must NOT match metadata.
+    let suppressed_search = vault.list_messages_filtered(&MessageFilter {
+        folder: Some(MailFolder::Inbox),
+        query: Some("ROTATION".to_string()),
+        ..Default::default()
+    });
+    assert!(suppressed_search.messages.is_empty());
 
     let filtered = vault.list_messages_filtered(&MessageFilter {
         folder: Some(MailFolder::Inbox),
@@ -142,7 +153,7 @@ fn folders_filters_bulk_updates_drafts_and_sent_persistence() {
         unread_only: true,
         burn_only: true,
         has_attachment: true,
-        query: Some("ROTATION".to_string()),
+        query: Some("alice".to_string()),
     });
     assert_eq!(filtered.messages.len(), 1);
     assert_eq!(filtered.messages[0].id, in_id);

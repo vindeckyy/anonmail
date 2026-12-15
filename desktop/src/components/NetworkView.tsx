@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { rpc, type OverviewDto } from "../types/rpc";
 import { InboxIcon, NetworkIcon, RefreshIcon, SendIcon } from "./Icons";
 
@@ -32,11 +32,15 @@ export function NetworkView({
   const [publicUrl, setPublicUrl] = useState(overview.clearnet_url ?? "");
   const [smtpBind, setSmtpBind] = useState(overview.smtp_addr ?? "");
   const [imapBind, setImapBind] = useState(overview.imap_addr ?? "");
-  const [socks5Proxy, setSocks5Proxy] = useState("");
+  const [socks5Proxy, setSocks5Proxy] = useState(overview.socks5_proxy ?? "");
   const [epochMs, setEpochMs] = useState(String(overview.epoch_ms || 30000));
   const [quorumPairs, setQuorumPairs] = useState("");
   const [savingNet, setSavingNet] = useState(false);
   const [netError, setNetError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSocks5Proxy(overview.socks5_proxy ?? "");
+  }, [overview.socks5_proxy]);
 
   async function handleLoopbackDrop(event: React.FormEvent) {
     event.preventDefault();
@@ -70,8 +74,8 @@ export function NetworkView({
     event.preventDefault();
     setNetError(null);
     const parsedEpoch = epochMs.trim() ? Number(epochMs.trim()) : undefined;
-    if (parsedEpoch !== undefined && (!Number.isFinite(parsedEpoch) || parsedEpoch < 50)) {
-      setNetError("Epoch interval must be at least 50 milliseconds.");
+    if (parsedEpoch !== undefined && (!Number.isInteger(parsedEpoch) || parsedEpoch < 50)) {
+      setNetError("Epoch interval must be a whole number of at least 50 milliseconds.");
       return;
     }
     const pairs = quorumPairs
@@ -79,19 +83,24 @@ export function NetworkView({
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const trimmedSmtp = smtpBind.trim();
+    const trimmedImap = imapBind.trim();
+    const trimmedSocks = socks5Proxy.trim();
+
     setSavingNet(true);
     try {
       const next = await rpc.configureNetwork({
         handle: handle.trim() || undefined,
         http_bind: httpBind.trim() || undefined,
         public_url: publicUrl.trim() || undefined,
-        smtp_bind: smtpBind.trim() || undefined,
-        imap_bind: imapBind.trim() || undefined,
-        socks5_proxy: socks5Proxy.trim() || undefined,
+        smtp_bind: trimmedSmtp || (overview.smtp_addr ? "" : undefined),
+        imap_bind: trimmedImap || (overview.imap_addr ? "" : undefined),
+        socks5_proxy: trimmedSocks || null,
         epoch_ms: parsedEpoch,
         quorum_pairs: pairs.length > 0 ? pairs : undefined
       });
       onOverviewUpdated(next);
+      setSocks5Proxy(next.socks5_proxy ?? "");
       onNotify("success", "Network and daemon settings applied.");
     } catch (err) {
       setNetError(err instanceof Error ? err.message : "Failed to apply network settings.");
@@ -315,6 +324,7 @@ export function NetworkView({
                     id="net-epoch-ms"
                     type="number"
                     min={50}
+                    step={1}
                     className="text-input"
                     value={epochMs}
                     onChange={(e) => setEpochMs(e.target.value)}
@@ -464,6 +474,14 @@ export function NetworkView({
                 </dd>
               </div>
             )}
+            <div className="kv-row">
+              <dt>Active SOCKS5 proxy</dt>
+              <dd>
+                <code className="mono-code">
+                  {overview.socks5_proxy || "Direct (no SOCKS5 proxy configured)"}
+                </code>
+              </dd>
+            </div>
             <div className="kv-row">
               <dt>Client transport security</dt>
               <dd>Authenticated loopback only (127.0.0.1) with per-session bearer token</dd>

@@ -1,6 +1,9 @@
 pub mod tui;
 
-use anonmail_airlock::sanitizer::{sanitize_filename, scrub_jpeg_metadata, scrub_png_metadata};
+use anonmail_airlock::sanitizer::{
+    is_active_attachment, sanitize_filename, scrub_jpeg_metadata, scrub_png_metadata,
+    MAX_MIME_BYTES,
+};
 use anonmail_crypto::{
     pq_ratchet::{BilateralRatchet, PendingContactInvite},
     purb::{open_purb_chunk, plan_purb_chunks, seal_purb_chunk},
@@ -21,7 +24,7 @@ use anonmail_daemon::{
         decode_x25519_pubkey, format_pinned_endpoint, parse_pinned_endpoint, validate_static_pubkey,
     },
 };
-use anonmail_vault::{DeniableVault, KdfPreset, DEFAULT_BLOCKS_PER_PARTITION};
+use anonmail_vault::{DeniableVault, KdfPreset, DEFAULT_BLOCKS_PER_PARTITION, MIN_PASSPHRASE_LEN};
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use std::{
@@ -29,16 +32,21 @@ use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 pub const ENV_PASSPHRASE: &str = "ANONMAIL_PASSPHRASE";
 pub const ENV_OUTER_PASSPHRASE: &str = "ANONMAIL_OUTER_PASSPHRASE";
 pub const ENV_INNER_PASSPHRASE: &str = "ANONMAIL_INNER_PASSPHRASE";
+pub const ENV_AUTH_TOKEN: &str = "ANONMAIL_AUTH_TOKEN";
+const MAX_SECRET_FILE_BYTES: u64 = 4096;
+const MAX_SECRET_LINE_BYTES: usize = 4096;
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const COLLOCATED_QUORUM_WARNING: &str =
     "SECURITY WARNING: Quorum Peer 0 and Peer 1 are collocated on the same host or process. \
@@ -63,10 +71,10 @@ pub enum Commands {
         #[arg(long)]
         vault: PathBuf,
         /// Read primary/outer passphrase from a 0600-permission file
-        #[arg(long)]
+        #[arg(long, conflicts_with = "passphrase_stdin")]
         outer_pass_file: Option<PathBuf>,
         /// Read secondary/inner passphrase from a 0600-permission file
-        #[arg(long)]
+        #[arg(long, conflicts_with = "passphrase_stdin")]
         inner_pass_file: Option<PathBuf>,
         /// Read passphrase line(s) from stdin instead of an interactive TTY prompt
         #[arg(long)]
@@ -82,7 +90,7 @@ pub enum Commands {
         #[arg(long)]
         vault: PathBuf,
         /// Read vault passphrase from a 0600-permission file
-        #[arg(long)]
+        #[arg(long, conflicts_with = "passphrase_stdin")]
         passphrase_file: Option<PathBuf>,
         /// Read vault passphrase from stdin instead of an interactive TTY prompt
         #[arg(long)]
@@ -156,7 +164,7 @@ pub enum Commands {
         #[arg(long)]
         vault: PathBuf,
         /// Read vault passphrase from a 0600-permission file
-        #[arg(long)]
+        #[arg(long, conflicts_with = "passphrase_stdin")]
         passphrase_file: Option<PathBuf>,
         /// Read vault passphrase from stdin instead of an interactive TTY prompt
         #[arg(long)]
@@ -199,20 +207,26 @@ pub enum Commands {
         #[arg(long)]
         control_file: Option<PathBuf>,
     },
-    /// Rename a contact (the assembler scope follows the new name)
+    /// Rename a contact (the assembler scope follows the contact fingerprint)
     RenameContact {
         from: String,
         to: String,
         #[arg(long)]
         control_file: Option<PathBuf>,
     },
-    /// Generate a post-quantum contact invite URI (nmep1:...)
+    /// Generate a post-quantum contact invite URI (authenticated + expiring by default)
     Invite {
         #[arg(long)]
         petname: String,
-        /// Require a 32-byte out-of-band authentication token when accepting this invite
-        #[arg(long)]
+        /// Require a 32-byte out-of-band authentication token (enabled by default)
+        #[arg(long, conflicts_with = "unauthenticated")]
         authenticated: bool,
+        /// Explicitly opt out of out-of-band authentication token protection
+        #[arg(long, conflicts_with = "authenticated")]
+        unauthenticated: bool,
+        /// Invite expiry window in epochs (0 disables expiry; defaults to 2880 epochs)
+        #[arg(long)]
+        expires_epochs: Option<u64>,
         #[arg(long)]
         control_file: Option<PathBuf>,
     },
@@ -220,11 +234,24 @@ pub enum Commands {
     Accept {
         #[arg(long)]
         petname: String,
-        #[arg(long)]
-        uri: String,
-        /// Optional 64-char hex out-of-band authentication token for authenticated invites
-        #[arg(long)]
+        /// Invite URI or clearnet URL (prefer --uri-file or --uri-stdin for private invites)
+        #[arg(long, conflicts_with_all = ["uri_file", "uri_stdin"])]
+        uri: Option<String>,
+        /// Read invite URI or clearnet URL from a 0600-permission file
+        #[arg(long, conflicts_with_all = ["uri", "uri_stdin"])]
+        uri_file: Option<PathBuf>,
+        /// Read invite URI (and optional 2nd line auth token) from stdin
+        #[arg(long, conflicts_with_all = ["uri", "uri_file"])]
+        uri_stdin: bool,
+        /// 64-char hex auth token (avoid argv in shared environments; prefer --auth-token-file, --auth-token-stdin, or interactive prompt)
+        #[arg(long, conflicts_with_all = ["auth_token_file", "auth_token_stdin"])]
         auth_token: Option<String>,
+        /// Read 64-char hex out-of-band authentication token from a 0600-permission file
+        #[arg(long, conflicts_with_all = ["auth_token", "auth_token_stdin"])]
+        auth_token_file: Option<PathBuf>,
+        /// Read 64-char hex out-of-band authentication token from stdin
+        #[arg(long, conflicts_with_all = ["auth_token", "auth_token_file"])]
+        auth_token_stdin: bool,
         #[arg(long)]
         control_file: Option<PathBuf>,
     },
@@ -256,10 +283,21 @@ pub enum Commands {
     Send {
         #[arg(long)]
         to: String,
+        /// Message subject (omit to prompt interactively, or use --subject-stdin)
+        #[arg(long, conflicts_with = "subject_stdin")]
+        subject: Option<String>,
+        /// Read subject line from stdin (line 1, before --body-stdin if both used)
         #[arg(long)]
-        subject: String,
-        #[arg(long)]
-        body: String,
+        subject_stdin: bool,
+        /// Message body (prefer --body-file or --body-stdin to avoid /proc/cmdline exposure)
+        #[arg(long, conflicts_with_all = ["body_file", "body_stdin"])]
+        body: Option<String>,
+        /// Read message body UTF-8 text from a local file
+        #[arg(long, conflicts_with_all = ["body", "body_stdin"])]
+        body_file: Option<PathBuf>,
+        /// Read message body UTF-8 text from stdin
+        #[arg(long, conflicts_with_all = ["body", "body_file"])]
+        body_stdin: bool,
         #[arg(long = "attach")]
         attachments: Vec<PathBuf>,
         #[arg(long)]
@@ -277,6 +315,9 @@ pub enum Commands {
         id_hex: String,
         #[arg(long)]
         no_burn: bool,
+        /// Safely export message attachments into this directory (0600, O_NOFOLLOW, no overwrite)
+        #[arg(long)]
+        save_attachments: Option<PathBuf>,
         #[arg(long)]
         control_file: Option<PathBuf>,
     },
@@ -402,7 +443,12 @@ fn is_loopback_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return ip.is_loopback();
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
     }
     false
 }
@@ -439,19 +485,48 @@ pub fn build_accept_control_request(
 }
 
 pub fn read_passphrase_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("failed inspecting passphrase file {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "refusing symlink passphrase file {}; supply a regular 0600 file",
-            path.display()
-        );
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                bail!(
+                    "refusing symlink passphrase file {}; supply a regular 0600 file",
+                    path.display()
+                );
+            }
+            return Err(e)
+                .with_context(|| format!("failed opening passphrase file {}", path.display()));
+        }
+    };
+
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed inspecting passphrase file {}", path.display()))?;
     if !meta.file_type().is_file() {
         bail!("passphrase path {} is not a regular file", path.display());
     }
+    if meta.len() > MAX_SECRET_FILE_BYTES {
+        bail!(
+            "passphrase file {} exceeds {MAX_SECRET_FILE_BYTES}-byte limit",
+            path.display()
+        );
+    }
     #[cfg(unix)]
     {
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            bail!(
+                "passphrase file {} is not owned by the current user",
+                path.display()
+            );
+        }
         let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
             bail!(
@@ -462,18 +537,23 @@ pub fn read_passphrase_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
         }
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("failed opening passphrase file {}", path.display()))?;
-    let mut raw = Zeroizing::new(String::new());
-    file.read_to_string(&mut raw)
+    // Pre-size a single Zeroizing buffer to avoid reallocations leaving copies in freed heap.
+    let mut bytes = Zeroizing::new(Vec::with_capacity((meta.len() as usize).saturating_add(1)));
+    Read::by_ref(&mut file)
+        .take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("failed reading passphrase file {}", path.display()))?;
+    if bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
+        bail!(
+            "passphrase file {} exceeds {MAX_SECRET_FILE_BYTES}-byte limit",
+            path.display()
+        );
+    }
+    let owned_bytes = std::mem::take(&mut *bytes);
+    let mut raw =
+        Zeroizing::new(String::from_utf8(owned_bytes).map_err(|_| {
+            anyhow::anyhow!("passphrase file {} is not valid UTF-8", path.display())
+        })?);
     trim_passphrase_in_place(&mut raw);
     if raw.is_empty() {
         bail!("passphrase file {} is empty", path.display());
@@ -488,10 +568,14 @@ fn trim_passphrase_in_place(buf: &mut String) {
 }
 
 pub fn read_passphrase_line<R: BufRead>(reader: &mut R) -> anyhow::Result<Zeroizing<String>> {
-    let mut line = Zeroizing::new(String::new());
-    let n = reader.read_line(&mut line)?;
+    let mut line = Zeroizing::new(String::with_capacity(256));
+    let mut limited = reader.take((MAX_SECRET_LINE_BYTES + 1) as u64);
+    let n = limited.read_line(&mut line)?;
     if n == 0 {
         bail!("unexpected EOF while reading passphrase");
+    }
+    if line.len() > MAX_SECRET_LINE_BYTES {
+        bail!("passphrase line exceeds {MAX_SECRET_LINE_BYTES}-byte limit");
     }
     trim_passphrase_in_place(&mut line);
     if line.is_empty() {
@@ -559,6 +643,18 @@ fn prompt_passphrase_tty(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
 
 #[cfg(not(unix))]
 fn prompt_passphrase_tty(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
+    use crossterm::{
+        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+        terminal::{disable_raw_mode, enable_raw_mode},
+    };
+
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+
     if !io::stdin().is_terminal() {
         bail!(
             "no interactive TTY available; provide --passphrase-file, --passphrase-stdin, or {ENV_PASSPHRASE}"
@@ -567,8 +663,40 @@ fn prompt_passphrase_tty(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
     let mut stderr = io::stderr();
     write!(stderr, "{prompt}")?;
     stderr.flush()?;
-    let mut stdin = io::stdin().lock();
-    read_passphrase_line(&mut stdin)
+    enable_raw_mode().context("failed disabling terminal echo for passphrase prompt")?;
+    let _guard = RawModeGuard;
+
+    let mut buf = Zeroizing::new(String::with_capacity(256));
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                writeln!(stderr)?;
+                bail!("passphrase prompt cancelled");
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    writeln!(stderr)?;
+                    break;
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if buf.len() + c.len_utf8() <= MAX_SECRET_LINE_BYTES {
+                        buf.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if buf.is_empty() {
+        bail!("passphrase must not be empty");
+    }
+    Ok(buf)
 }
 
 pub fn resolve_single_passphrase(
@@ -594,6 +722,39 @@ pub fn resolve_single_passphrase(
     prompt_passphrase_tty(prompt)
 }
 
+fn resolve_init_single_with_confirm(
+    passphrase_file: Option<&Path>,
+    env_var: &str,
+    prompt: &str,
+    confirm_prompt: &str,
+) -> anyhow::Result<Zeroizing<String>> {
+    if let Some(path) = passphrase_file {
+        return read_passphrase_file(path);
+    }
+    if let Ok(val) = std::env::var(env_var) {
+        let mut z = Zeroizing::new(val);
+        trim_passphrase_in_place(&mut z);
+        if !z.is_empty() {
+            return Ok(z);
+        }
+    }
+    let first = prompt_passphrase_tty(prompt)?;
+    let second = prompt_passphrase_tty(confirm_prompt)?;
+    if first.as_str() != second.as_str() {
+        bail!("passphrases did not match");
+    }
+    Ok(first)
+}
+
+fn validate_production_passphrase_len(label: &str, pass: &str) -> anyhow::Result<()> {
+    if pass.chars().count() < MIN_PASSPHRASE_LEN {
+        bail!(
+            "{label} passphrase is too short: Production vaults require at least {MIN_PASSPHRASE_LEN} characters"
+        );
+    }
+    Ok(())
+}
+
 pub fn resolve_init_passphrases(
     outer_file: Option<&Path>,
     inner_file: Option<&Path>,
@@ -601,6 +762,11 @@ pub fn resolve_init_passphrases(
     single_partition: bool,
 ) -> anyhow::Result<(Zeroizing<String>, Option<Zeroizing<String>>)> {
     if passphrase_stdin {
+        if outer_file.is_some() || inner_file.is_some() {
+            bail!(
+                "--passphrase-stdin cannot be combined with --outer-pass-file or --inner-pass-file"
+            );
+        }
         let mut stdin = io::stdin().lock();
         let outer = read_passphrase_line(&mut stdin)
             .context("failed reading primary passphrase from stdin")?;
@@ -612,34 +778,145 @@ pub fn resolve_init_passphrases(
         return Ok((outer, Some(inner)));
     }
 
-    let outer = resolve_single_passphrase(
+    let outer = resolve_init_single_with_confirm(
         outer_file,
-        false,
         ENV_OUTER_PASSPHRASE,
         "Primary vault passphrase: ",
+        "Confirm primary vault passphrase: ",
     )?;
     if single_partition {
         return Ok((outer, None));
     }
-    let inner = resolve_single_passphrase(
+    let inner = resolve_init_single_with_confirm(
         inner_file,
-        false,
         ENV_INNER_PASSPHRASE,
         "Secondary vault passphrase: ",
+        "Confirm secondary vault passphrase: ",
     )?;
     Ok((outer, Some(inner)))
 }
 
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> anyhow::Result<Zeroizing<String>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("failed opening file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed inspecting file {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("path {} is not a regular file", path.display());
+    }
+    if meta.len() as usize > max_bytes {
+        bail!(
+            "file {} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity((meta.len() as usize).saturating_add(1)));
+    Read::by_ref(&mut file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed reading file {}", path.display()))?;
+    if bytes.len() > max_bytes {
+        bail!(
+            "file {} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    let owned = std::mem::take(&mut *bytes);
+    Ok(Zeroizing::new(String::from_utf8(owned).map_err(|_| {
+        anyhow::anyhow!("file {} is not valid UTF-8", path.display())
+    })?))
+}
+
+fn read_bounded_stdin_utf8(max_bytes: usize) -> anyhow::Result<Zeroizing<String>> {
+    let stdin = io::stdin();
+    let mut bytes = Zeroizing::new(Vec::new());
+    stdin
+        .lock()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .context("failed reading message body from stdin")?;
+    if bytes.len() > max_bytes {
+        bail!("stdin input exceeds maximum allowed size ({max_bytes} bytes)");
+    }
+    let owned = std::mem::take(&mut *bytes);
+    Ok(Zeroizing::new(String::from_utf8(owned).map_err(|_| {
+        anyhow::anyhow!("stdin input is not valid UTF-8")
+    })?))
+}
+
 pub fn prepare_cli_attachment(path: &Path, fallback_idx: usize) -> anyhow::Result<AttachmentDto> {
-    let raw = std::fs::read(path)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                bail!(
+                    "refusing symlink attachment {}; supply a regular file",
+                    path.display()
+                );
+            }
+            return Err(e).with_context(|| format!("failed opening attachment {}", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed inspecting attachment {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("attachment path {} is not a regular file", path.display());
+    }
+    if meta.len() as usize > MAX_MIME_BYTES {
+        bail!(
+            "attachment {} exceeds maximum allowed size ({MAX_MIME_BYTES} bytes)",
+            path.display()
+        );
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    Read::by_ref(&mut file)
+        .take((MAX_MIME_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
         .with_context(|| format!("failed reading attachment {}", path.display()))?;
+    if raw.len() > MAX_MIME_BYTES {
+        bail!(
+            "attachment {} exceeds maximum allowed size ({MAX_MIME_BYTES} bytes)",
+            path.display()
+        );
+    }
+
     let raw_name = path.file_name().and_then(|s| s.to_str());
     let filename = sanitize_filename(raw_name, fallback_idx);
-    let (content_type, data) = if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    let guessed_ct = if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    };
+    if is_active_attachment(guessed_ct, raw_name.unwrap_or(&filename), &raw) {
+        bail!(
+            "refusing active/executable attachment '{}' (HTML/SVG/XML/script content is blocked by the airlock)",
+            filename
+        );
+    }
+
+    let (content_type, data) = if guessed_ct == "image/jpeg" {
         let cleaned = scrub_jpeg_metadata(&raw)
             .with_context(|| format!("failed scrubbing JPEG attachment {}", path.display()))?;
         ("image/jpeg".to_string(), cleaned)
-    } else if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+    } else if guessed_ct == "image/png" {
         let cleaned = scrub_png_metadata(&raw)
             .with_context(|| format!("failed scrubbing PNG attachment {}", path.display()))?;
         ("image/png".to_string(), cleaned)
@@ -653,9 +930,97 @@ pub fn prepare_cli_attachment(path: &Path, fallback_idx: usize) -> anyhow::Resul
     })
 }
 
+pub fn save_read_attachments(
+    dir: &Path,
+    attachments: &[AttachmentDto],
+) -> anyhow::Result<Vec<PathBuf>> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            bail!(
+                "refusing symlink or non-directory attachment export path {}",
+                dir.display()
+            );
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("failed creating export directory {}", dir.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed creating export directory {}", dir.display()))?;
+        }
+    }
+    let canon_dir = std::fs::canonicalize(dir)
+        .with_context(|| format!("failed resolving export directory {}", dir.display()))?;
+
+    let mut saved = Vec::with_capacity(attachments.len());
+    for (idx, att) in attachments.iter().enumerate() {
+        let safe_name = sanitize_filename(Some(&att.filename), idx + 1);
+        let (stem, ext) = match safe_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_string(), format!(".{e}")),
+            _ => (safe_name.clone(), String::new()),
+        };
+
+        let mut attempt = 0usize;
+        loop {
+            let candidate_name = if attempt == 0 {
+                format!("{stem}{ext}")
+            } else {
+                format!("{stem}-{attempt}{ext}")
+            };
+            let dest = canon_dir.join(&candidate_name);
+            if dest.parent() != Some(canon_dir.as_path()) {
+                bail!(
+                    "refusing attachment export path outside {}",
+                    canon_dir.display()
+                );
+            }
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(&dest) {
+                Ok(mut f) => {
+                    #[cfg(unix)]
+                    {
+                        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    }
+                    f.write_all(&att.data)?;
+                    f.sync_all()?;
+                    saved.push(dest);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 10_000 => {
+                    attempt += 1;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed saving attachment to {}", dest.display())
+                    });
+                }
+            }
+        }
+    }
+    Ok(saved)
+}
+
 async fn wait_for_ctrl_c(shut_tx: watch::Sender<bool>) {
     let _ = tokio::signal::ctrl_c().await;
     let _ = shut_tx.send(true);
+}
+
+async fn await_shutdown_handles(handles: Vec<JoinHandle<()>>) {
+    for h in handles {
+        let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, h).await;
+    }
 }
 
 pub async fn run_cli() -> anyhow::Result<()> {
@@ -685,7 +1050,9 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 passphrase_stdin,
                 single_partition,
             )?;
+            validate_production_passphrase_len("primary", &outer_pass)?;
             if let Some(inner_pass) = inner_pass_opt {
+                validate_production_passphrase_len("secondary", &inner_pass)?;
                 if outer_pass.as_str() == inner_pass.as_str() {
                     bail!("primary and secondary passphrases must differ");
                 }
@@ -754,18 +1121,23 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             let pinned_seal = format_pinned_endpoint(&bound_seal.to_string(), &pubkey);
             let handle = srv.handle();
             let (shut_tx, shut_rx) = watch::channel(false);
+            let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
             if let Some(hb) = http_bind {
-                let (_, pub_placeholder) = PendingContactInvite::generate(vec![])?;
+                // Bind listener first so ephemeral port 0 resolves before building URLs/beacon.
+                let http_listener = TcpListener::bind(hb).await?;
+                let actual_http = http_listener.local_addr()?;
+                let (_, pub_placeholder) =
+                    PendingContactInvite::generate_public_beacon(vec![], None)?;
                 let gw_cfg = ClearnetGatewayConfig {
                     handle: "quorum".to_string(),
-                    public_url: format!("http://{hb}/u/quorum"),
+                    public_url: format!("http://{actual_http}/u/quorum"),
                     beacon: build_clearnet_beacon(
                         "quorum",
-                        &format!("http://{hb}/u/quorum"),
+                        &format!("http://{actual_http}/u/quorum"),
                         &pub_placeholder,
                         vec![format_pinned_endpoint(
-                            &format!("http://{hb}/nmep/v1/quorum"),
+                            &format!("http://{actual_http}/nmep/v1/quorum"),
                             &pubkey,
                         )],
                         epoch_ms,
@@ -778,7 +1150,7 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                     socks5_proxy: None,
                     epoch_override: None,
                 };
-                let gw = ClearnetGatewayServer::bind(hb, gw_cfg).await?;
+                let gw = ClearnetGatewayServer::from_listener(http_listener, gw_cfg)?;
                 let pinned_http = format_pinned_endpoint(
                     &format!("http://{}/nmep/v1/quorum", gw.local_addr()),
                     &pubkey,
@@ -788,9 +1160,9 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 println!("  Seal Noise-KK   : {pinned_seal}");
                 println!("  HTTP Quorum     : {pinned_http}");
                 let gw_shut = shut_rx.clone();
-                tokio::spawn(async move {
+                handles.push(tokio::spawn(async move {
                     let _ = gw.run(gw_shut).await;
-                });
+                }));
             } else {
                 println!("Quorum Peer {peer_bit} active (volatile RAM only):");
                 println!("  Client Noise-NK : {pinned_client}");
@@ -806,10 +1178,11 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             }
 
             let srv_shut = shut_rx.clone();
-            tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let _ = srv.run(peer_bit == 0, srv_shut).await;
-            });
+            }));
             wait_for_ctrl_c(shut_tx).await;
+            await_shutdown_handles(handles).await;
         }
 
         Commands::Host {
@@ -843,6 +1216,7 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
 
             let ctl_path = resolve_control_file(control_file);
             let (shut_tx, shut_rx) = watch::channel(false);
+            let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
             let mut pairs = Vec::new();
             for spec in &quorum_pairs {
@@ -883,13 +1257,13 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 let p0_handle = p0.handle();
 
                 let s1 = shut_rx.clone();
-                tokio::spawn(async move {
+                handles.push(tokio::spawn(async move {
                     let _ = p1.run(false, s1).await;
-                });
+                }));
                 let s0 = shut_rx.clone();
-                tokio::spawn(async move {
+                handles.push(tokio::spawn(async move {
                     let _ = p0.run(true, s0).await;
-                });
+                }));
 
                 pairs.push(QuorumPairConfig {
                     pair_id: "embedded-local".to_string(),
@@ -953,10 +1327,11 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             println!("  Control File       : {}", ctl_path.display());
 
             let run_shut = shut_rx.clone();
-            tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let _ = engine.run(run_shut).await;
-            });
+            }));
             wait_for_ctrl_c(shut_tx).await;
+            await_shutdown_handles(handles).await;
             write_collocated_marker(&ctl_path, false);
         }
 
@@ -979,6 +1354,23 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             control_bind,
             control_file,
         } => {
+            let clearnet = match (handle, http_bind) {
+                (Some(h), Some(hb)) => Some(ClearnetConfig {
+                    handle: h,
+                    http_bind: hb,
+                    public_url,
+                    public_quorum_urls,
+                    hosted_quorum: None,
+                    epoch_override: None,
+                    beacon_rotation_epochs,
+                    persist_beacon,
+                }),
+                (Some(_), None) | (None, Some(_)) => {
+                    bail!("--handle and --http-bind must both be specified to enable the clearnet gateway");
+                }
+                (None, None) => None,
+            };
+
             let passphrase = resolve_single_passphrase(
                 passphrase_file.as_deref(),
                 passphrase_stdin,
@@ -999,19 +1391,6 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             }
 
             let ctl_path = resolve_control_file(control_file);
-            let clearnet = match (handle, http_bind) {
-                (Some(h), Some(hb)) => Some(ClearnetConfig {
-                    handle: h,
-                    http_bind: hb,
-                    public_url,
-                    public_quorum_urls,
-                    hosted_quorum: None,
-                    epoch_override: None,
-                    beacon_rotation_epochs,
-                    persist_beacon,
-                }),
-                _ => None,
-            };
 
             let mut cfg = DaemonConfig::safe_defaults(pairs);
             cfg.epoch_ms = epoch_ms;
@@ -1045,10 +1424,11 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
             }
             let (shut_tx, shut_rx) = watch::channel(false);
             let run_shut = shut_rx.clone();
-            tokio::spawn(async move {
+            let engine_handle = tokio::spawn(async move {
                 let _ = engine.run(run_shut).await;
             });
             wait_for_ctrl_c(shut_tx).await;
+            await_shutdown_handles(vec![engine_handle]).await;
             write_collocated_marker(&ctl_path, false);
         }
 
@@ -1089,14 +1469,21 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
 
         Commands::Invite {
             petname,
-            authenticated,
+            authenticated: _,
+            unauthenticated,
+            expires_epochs,
             control_file,
         } => {
             let ctl = resolve_control_file(control_file);
-            let req = if authenticated {
-                ControlRequest::CreateAuthenticatedInvite { petname }
-            } else {
-                ControlRequest::CreateInvite { petname }
+            if unauthenticated {
+                eprintln!(
+                    "WARNING: Creating an unauthenticated invite (--unauthenticated). Anyone who obtains this URI can claim the contact slot."
+                );
+            }
+            let req = ControlRequest::CreateInviteWithOptions {
+                petname,
+                authenticated: !unauthenticated,
+                expires_epochs,
             };
             match send_control_request(&ctl, req)
                 .await
@@ -1118,13 +1505,66 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Accept {
             petname,
             uri,
+            uri_file,
+            uri_stdin,
             auth_token,
+            auth_token_file,
+            auth_token_stdin,
             control_file,
         } => {
+            let resolved_uri: Zeroizing<String> = if let Some(path) = uri_file {
+                read_passphrase_file(&path)?
+            } else if uri_stdin {
+                let mut stdin = io::stdin().lock();
+                read_passphrase_line(&mut stdin).context("failed reading invite URI from stdin")?
+            } else if let Some(u) = uri {
+                Zeroizing::new(u)
+            } else {
+                prompt_passphrase_tty("Invite URI or clearnet URL: ")?
+            };
+
+            let mut resolved_token: Option<Zeroizing<String>> = if let Some(path) = auth_token_file
+            {
+                Some(read_passphrase_file(&path)?)
+            } else if auth_token_stdin {
+                let mut stdin = io::stdin().lock();
+                Some(
+                    read_passphrase_line(&mut stdin)
+                        .context("failed reading auth token from stdin")?,
+                )
+            } else if let Some(tok) = auth_token {
+                Some(Zeroizing::new(tok))
+            } else if let Ok(env_tok) = std::env::var(ENV_AUTH_TOKEN) {
+                let mut z = Zeroizing::new(env_tok);
+                trim_passphrase_in_place(&mut z);
+                if z.is_empty() {
+                    None
+                } else {
+                    Some(z)
+                }
+            } else {
+                None
+            };
+
+            // If an authenticated nmep1 URI was supplied without a token and a TTY is attached,
+            // prompt with echo disabled rather than requiring argv exposure.
+            if resolved_token.is_none() {
+                if let Ok(bundle) = PendingContactInvite::parse_invite_uri(resolved_uri.trim()) {
+                    if bundle.requires_auth_token && io::stdin().is_terminal() {
+                        resolved_token =
+                            Some(prompt_passphrase_tty("Invite auth token (64-char hex): ")?);
+                    }
+                }
+            }
+
             // Forward raw URI/URL untouched so DaemonEngine resolves clearnet beacons exclusively
             // over its configured --socks5 proxy and preserves sender_alias.
             let ctl = resolve_control_file(control_file);
-            let req = build_accept_control_request(petname, uri, auth_token);
+            let req = build_accept_control_request(
+                petname,
+                resolved_uri.as_str().trim().to_string(),
+                resolved_token.as_ref().map(|t| t.as_str().to_string()),
+            );
             match send_control_request(&ctl, req)
                 .await
                 .map_err(anyhow::Error::msg)?
@@ -1239,11 +1679,46 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Send {
             to,
             subject,
+            subject_stdin,
             body,
+            body_file,
+            body_stdin,
             attachments,
             burn_after_read,
             control_file,
         } => {
+            let resolved_subject = if subject_stdin {
+                let mut stdin = io::stdin().lock();
+                read_passphrase_line(&mut stdin)
+                    .context("failed reading subject line from stdin")?
+                    .as_str()
+                    .to_string()
+            } else if let Some(s) = subject {
+                s
+            } else if io::stdin().is_terminal() {
+                let mut stderr = io::stderr();
+                write!(stderr, "Subject: ")?;
+                stderr.flush()?;
+                let mut stdin = io::stdin().lock();
+                read_passphrase_line(&mut stdin)?.as_str().to_string()
+            } else {
+                bail!("missing message subject; provide --subject or --subject-stdin");
+            };
+
+            let resolved_body = if let Some(path) = body_file {
+                read_bounded_utf8_file(&path, MAX_MIME_BYTES)?
+                    .as_str()
+                    .to_string()
+            } else if body_stdin {
+                read_bounded_stdin_utf8(MAX_MIME_BYTES)?
+                    .as_str()
+                    .to_string()
+            } else if let Some(b) = body {
+                b
+            } else {
+                bail!("missing message body; provide --body-file, --body-stdin, or --body");
+            };
+
             let ctl = resolve_control_file(control_file);
             let mut att_dtos = Vec::with_capacity(attachments.len());
             for (idx, path) in attachments.iter().enumerate() {
@@ -1253,8 +1728,8 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                 &ctl,
                 ControlRequest::SendMail {
                     to_petname: to,
-                    subject,
-                    body,
+                    subject: resolved_subject,
+                    body: resolved_body,
                     attachments: att_dtos,
                     burn_after_read,
                 },
@@ -1288,7 +1763,11 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                                 m.id_hex,
                                 m.direction,
                                 m.petname,
-                                m.subject,
+                                if m.subject.is_empty() && m.burn_after_read {
+                                    "(burn-after-read)"
+                                } else {
+                                    m.subject.as_str()
+                                },
                                 if m.burn_after_read { " [BURN]" } else { "" },
                                 if m.read { "READ" } else { "UNREAD" }
                             );
@@ -1303,6 +1782,7 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Read {
             id_hex,
             no_burn,
+            save_attachments,
             control_file,
         } => {
             let ctl = resolve_control_file(control_file);
@@ -1324,13 +1804,21 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
                         println!("Status  : SHREDDED ON READ");
                     }
                     println!("\n{}", message.body_text);
-                    for att in message.attachments {
+                    for att in &message.attachments {
                         println!(
                             "[Attachment: {} ({}, {} bytes)]",
                             att.filename,
                             att.content_type,
                             att.data.len()
                         );
+                    }
+                    if let Some(export_dir) = save_attachments {
+                        if !message.attachments.is_empty() {
+                            let saved = save_read_attachments(&export_dir, &message.attachments)?;
+                            for p in saved {
+                                println!("Saved attachment: {}", p.display());
+                            }
+                        }
                     }
                 }
                 ControlResponse::Err { message } => bail!("{message}"),
@@ -1414,8 +1902,14 @@ pub async fn execute_cli(cli: Cli) -> anyhow::Result<()> {
 }
 
 pub fn run_verify_deniability() -> anyhow::Result<()> {
-    let (pending, uri) = PendingContactInvite::generate(vec!["127.0.0.1:7100".into()])?;
-    let accepted = BilateralRatchet::accept_invite(&uri, 100, DEFAULT_NUM_SLOTS)?;
+    let (pending, uri, token) = PendingContactInvite::generate(vec!["127.0.0.1:7100".into()], 100)?;
+    let accepted = BilateralRatchet::accept_invite_with_options(
+        &uri,
+        100,
+        DEFAULT_NUM_SLOTS,
+        "",
+        Some(&*token),
+    )?;
     let bob = accepted.ratchet;
     let mut alice =
         pending.complete_from_intro_purb(&accepted.intro_purb, 100, DEFAULT_NUM_SLOTS)?;
@@ -1424,7 +1918,7 @@ pub fn run_verify_deniability() -> anyhow::Result<()> {
     let (msg_id, merkle_root, slices) = plan_purb_chunks(text, 0)?;
 
     let send_mat = alice.derive_send_for_epoch(101, DEFAULT_NUM_SLOTS)?;
-    let next_dh = alice.ensure_staged_dh_pub();
+    let next_dh = alice.try_ensure_staged_dh_pub()?;
     let genuine_purb = seal_purb_chunk(
         &send_mat.purb_key,
         &send_mat.dv_mac_key,

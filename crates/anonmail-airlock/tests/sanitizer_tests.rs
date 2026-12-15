@@ -52,7 +52,8 @@ fn sanitizer_strips_trace_headers_tracking_html_and_image_metadata() {
     assert!(clean_jpeg.ends_with(&[0xFF, 0xD9]));
 
     let mut dirty_png = b"\x89PNG\r\n\x1a\n".to_vec();
-    push_png_chunk(&mut dirty_png, b"IHDR", &[0; 13]);
+    let valid_ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
+    push_png_chunk(&mut dirty_png, b"IHDR", &valid_ihdr);
     push_png_chunk(&mut dirty_png, b"tEXt", b"Author\0RealOperatorName");
     push_png_chunk(&mut dirty_png, b"eXIf", b"GPS_LAT_LONG_SECRET");
     push_png_chunk(&mut dirty_png, b"IDAT", b"PIXELS");

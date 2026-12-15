@@ -67,6 +67,8 @@ pub struct UnlockVaultParams {
     #[serde(default)]
     pub imap_bind: Option<String>,
     #[serde(default)]
+    pub socks5_proxy: Option<String>,
+    #[serde(default)]
     pub epoch_ms: Option<u64>,
     #[serde(default)]
     pub quorum_pairs: Option<Vec<QuorumPairInput>>,
@@ -83,6 +85,7 @@ impl fmt::Debug for UnlockVaultParams {
             .field("public_url", &self.public_url)
             .field("smtp_bind", &self.smtp_bind)
             .field("imap_bind", &self.imap_bind)
+            .field("socks5_proxy", &self.socks5_proxy)
             .field("epoch_ms", &self.epoch_ms)
             .field("quorum_pairs", &self.quorum_pairs)
             .finish()
@@ -95,6 +98,13 @@ impl Drop for UnlockVaultParams {
     }
 }
 
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigureNetworkParams {
@@ -105,7 +115,8 @@ pub struct ConfigureNetworkParams {
     pub persist_beacon: Option<bool>,
     pub smtp_bind: Option<String>,
     pub imap_bind: Option<String>,
-    pub socks5_proxy: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    pub socks5_proxy: Option<Option<String>>,
     pub epoch_ms: Option<u64>,
     pub quorum_pairs: Option<Vec<QuorumPairInput>>,
 }
@@ -192,7 +203,9 @@ pub struct RemoveContactParams {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenameContactParams {
+    #[serde(alias = "from_petname")]
     pub from: String,
+    #[serde(alias = "to_petname")]
     pub to: String,
 }
 
@@ -201,14 +214,39 @@ pub struct RenameContactParams {
 pub struct CreateInviteParams {
     pub petname: String,
     pub authenticated: Option<bool>,
+    pub expires_epochs: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AcceptInviteParams {
+    #[serde(default)]
     pub petname: String,
+    #[serde(default)]
     pub uri_or_url: String,
+    #[serde(default)]
     pub auth_token_hex: Option<String>,
+}
+
+impl fmt::Debug for AcceptInviteParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptInviteParams")
+            .field("petname", &self.petname)
+            .field("uri_or_url_len", &self.uri_or_url.len())
+            .field(
+                "auth_token_hex",
+                &self.auth_token_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for AcceptInviteParams {
+    fn drop(&mut self) {
+        self.uri_or_url.zeroize();
+        if let Some(ref mut tok) = self.auth_token_hex {
+            tok.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -260,7 +298,7 @@ pub enum DesktopRpcRequest {
     SendLoopbackDemoDrop(SendLoopbackDemoDropParams),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OverviewDto {
     pub unlocked: bool,
     pub vault_path: String,
@@ -287,6 +325,60 @@ pub struct OverviewDto {
     pub smtp_auth_token: Option<String>,
     pub imap_addr: Option<String>,
     pub imap_auth_token: Option<String>,
+    pub socks5_proxy: Option<String>,
+}
+
+impl fmt::Debug for OverviewDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OverviewDto")
+            .field("unlocked", &self.unlocked)
+            .field("vault_path", &self.vault_path)
+            .field("default_vault_path", &self.default_vault_path)
+            .field("active_partition", &self.active_partition)
+            .field("daemon_running", &self.daemon_running)
+            .field("epoch_now", &self.epoch_now)
+            .field("epoch_ms", &self.epoch_ms)
+            .field("last_sealed_epoch", &self.last_sealed_epoch)
+            .field("real_ticks", &self.real_ticks)
+            .field("chaff_ticks", &self.chaff_ticks)
+            .field("queued_outbound_chunks", &self.queued_outbound_chunks)
+            .field("quorum_pair_count", &self.quorum_pair_count)
+            .field("quorum_collocated", &self.quorum_collocated)
+            .field(
+                "quorum_collocation_warning",
+                &self.quorum_collocation_warning,
+            )
+            .field("contact_count", &self.contact_count)
+            .field("quarantined_intro_count", &self.quarantined_intro_count)
+            .field("inbox_unread_count", &self.inbox_unread_count)
+            .field("clearnet_url", &self.clearnet_url)
+            .field("email_alias", &self.email_alias)
+            .field("beacon_url", &self.beacon_url)
+            .field("pq_fingerprint", &self.pq_fingerprint)
+            .field("smtp_addr", &self.smtp_addr)
+            .field(
+                "smtp_auth_token",
+                &self.smtp_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("imap_addr", &self.imap_addr)
+            .field(
+                "imap_auth_token",
+                &self.imap_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("socks5_proxy", &self.socks5_proxy)
+            .finish()
+    }
+}
+
+impl Drop for OverviewDto {
+    fn drop(&mut self) {
+        if let Some(ref mut tok) = self.smtp_auth_token {
+            tok.zeroize();
+        }
+        if let Some(ref mut tok) = self.imap_auth_token {
+            tok.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -397,11 +489,33 @@ pub struct ApprovedContactDto {
     pub fingerprint: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct InviteCreatedDto {
     pub petname: String,
     pub uri: String,
     pub auth_token_hex: Option<String>,
+}
+
+impl fmt::Debug for InviteCreatedDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InviteCreatedDto")
+            .field("petname", &self.petname)
+            .field("uri_len", &self.uri.len())
+            .field(
+                "auth_token_hex",
+                &self.auth_token_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for InviteCreatedDto {
+    fn drop(&mut self) {
+        self.uri.zeroize();
+        if let Some(ref mut tok) = self.auth_token_hex {
+            tok.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

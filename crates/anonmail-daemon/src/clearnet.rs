@@ -1,8 +1,9 @@
 use crate::{
     quorum_server::{current_unix_ms, epoch_from_unix_ms, QuorumPeerHandle, QuorumWireMessage},
     wire::{
-        connect_raw_or_socks5_isolated, parse_pinned_endpoint, validate_static_pubkey, NoiseStream,
-        Socks5Isolation, WireDirection, WireTapObserver, CLIENT_WRITE_REQ_FRAME,
+        connect_raw_or_socks5_isolated, is_onion_host, parse_pinned_endpoint,
+        validate_static_pubkey, NoiseStream, Socks5Isolation, WireDirection, WireTapObserver,
+        CLIENT_WRITE_REQ_FRAME,
     },
     DaemonError,
 };
@@ -14,7 +15,7 @@ use anonmail_crypto::{
     },
     purb::{plan_purb_chunks, seal_purb_chunk, FLAG_BURN_AFTER_READ},
     vdpf::VdpfKey,
-    PURB_LEN,
+    MAX_DOMAIN_BITS, MIN_DOMAIN_BITS, PURB_LEN,
 };
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -37,7 +38,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_HTTP_RESP_BYTES: usize = 1024 * 1024;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -56,6 +57,8 @@ const CSRF_TOKEN_TTL_SECS: u64 = 3600;
 const DROP_RATE_WINDOW_SECS: u64 = 60;
 const DROP_RATE_PER_BUCKET: usize = 8;
 const DROP_RATE_GLOBAL: usize = 32;
+const MAX_DROP_RATE_BUCKETS: usize = 2048;
+const MAX_WEB_DROP_RETRIES: u8 = 4;
 
 static RUSTLS_INIT: Once = Once::new();
 static TLS13_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -104,29 +107,6 @@ pub fn split_purb_xor_shares(
     shares
 }
 
-pub fn derive_pair_slot(
-    slot_primary: usize,
-    slot_secondary: usize,
-    pair_idx: usize,
-    epoch: u64,
-    num_slots: usize,
-) -> usize {
-    match pair_idx {
-        0 => slot_primary,
-        1 => slot_secondary,
-        _ => {
-            let mut h = blake3::Hasher::new_derive_key("nmep-v1-extra-pair-slot-v2");
-            h.update(&(pair_idx as u64).to_le_bytes());
-            h.update(&(slot_primary as u64).to_le_bytes());
-            h.update(&(slot_secondary as u64).to_le_bytes());
-            h.update(&epoch.to_le_bytes());
-            let digest = h.finalize();
-            let val = u64::from_le_bytes(digest.as_bytes()[0..8].try_into().unwrap()) as usize;
-            val & (num_slots - 1)
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedQuorumPair {
     pub peer0_addr: String,
@@ -156,6 +136,8 @@ pub struct ClearnetBeacon {
     pub domain_bits: u8,
     #[serde(default)]
     pub expires_epoch: u64,
+    #[serde(default)]
+    pub beacon_binding: String,
 }
 
 fn has_control_or_whitespace(s: &str) -> bool {
@@ -257,10 +239,34 @@ pub fn is_loopback_authority(authority: &str) -> bool {
     let Some((host, _)) = parse_valid_authority(authority) else {
         return false;
     };
-    if host.eq_ignore_ascii_case("localhost") {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+// Rejects non-canonical IPv4 syntaxes (decimal/hex/octal/shortened like 2852039166, 0x7f000001, 127.1)
+// and special-use local DNS suffixes on outbound clearnet requests.
+fn is_blocked_outbound_hostname(host: &str, allow_loopback: bool) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return !allow_loopback;
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        // Single-label hosts include integer/hex IP literals (e.g., 2130706433, 0x7f000001) and intranet names.
+        return true;
+    }
+    let tld = labels.last().copied().unwrap_or("");
+    let is_hex_literal = tld
+        .strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    !tld.bytes().any(|b| b.is_ascii_alphabetic())
+        || is_hex_literal
+        || matches!(tld, "local" | "internal" | "localdomain")
+        || lower == "home.arpa"
+        || lower.ends_with(".home.arpa")
 }
 
 pub fn is_blocked_outbound_ip(ip: IpAddr, allow_loopback: bool) -> bool {
@@ -273,13 +279,40 @@ pub fn is_blocked_outbound_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             if v6.is_loopback() {
                 return !allow_loopback;
             }
-            let seg0 = v6.segments()[0];
-            let seg1 = v6.segments()[1];
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::/96) and RFC 2765 SIIT IPv4-translated (::ffff:0:0:0/96).
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] || segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                return true;
+            }
+            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48).
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+            {
+                return true;
+            }
+            // Discard-only 100::/64.
+            if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+                return true;
+            }
+            // 6to4 (2002::/16).
+            if segs[0] == 0x2002 {
+                return true;
+            }
+            // Teredo (2001::/32), Benchmarking (2001:2::/48), Documentation (2001:db8::/32).
+            if segs[0] == 0x2001
+                && (segs[1] == 0x0000
+                    || (segs[1] == 0x0002 && segs[2] == 0x0000)
+                    || segs[1] == 0x0DB8)
+            {
+                return true;
+            }
+            let seg0 = segs[0];
             v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xFFC0) == 0xFE80
-                || (seg0 & 0xFE00) == 0xFC00
-                || (seg0 == 0x2001 && seg1 == 0x0DB8)
+                || (seg0 & 0xFFC0) == 0xFE80 // fe80::/10 link-local
+                || (seg0 & 0xFFC0) == 0xFEC0 // fec0::/10 deprecated site-local
+                || (seg0 & 0xFE00) == 0xFC00 // fc00::/7 ULA
         }
     }
 }
@@ -289,7 +322,8 @@ fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
         return !allow_loopback;
     }
     let [a, b, c, _] = v4.octets();
-    v4.is_private()
+    a == 0 // 0.0.0.0/8 ("this network" / unspecified)
+        || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
         || v4.is_broadcast()
@@ -318,6 +352,10 @@ pub fn parse_clearnet_recipient(raw: &str) -> Option<ParsedClearnetTarget> {
         }
         let (authority, path_raw) = rest.split_once('/')?;
         let _ = parse_valid_authority(authority)?;
+        // M-06: Require HTTPS for non-loopback clearnet URLs; permit http:// only for loopback testing.
+        if scheme == "http" && !is_loopback_authority(authority) {
+            return None;
+        }
         let path = path_raw.trim_end_matches('/');
         if path.contains('?') || path.contains('#') {
             return None;
@@ -364,13 +402,45 @@ pub fn parse_clearnet_recipient(raw: &str) -> Option<ParsedClearnetTarget> {
     None
 }
 
+// Formats a 128-bit (16-byte) fingerprint matching anonmail-crypto::pq_ratchet 128-bit fingerprints (M-04).
 pub fn derive_beacon_pq_fingerprint(invite_uri: &str) -> String {
     let digest = blake3::hash(invite_uri.as_bytes());
     let b = digest.as_bytes();
     format!(
-        "{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+        "{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_beacon_binding(
+    version: u8,
+    handle: &str,
+    public_url: &str,
+    email_alias: &str,
+    invite_uri: &str,
+    pq_fingerprint: &str,
+    epoch_ms: u64,
+    domain_bits: u8,
+    expires_epoch: u64,
+) -> String {
+    let mut h = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-clearnet-beacon-v2"));
+    let feed_str = |h: &mut blake3::Hasher, s: &str| {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    h.update(&[version]);
+    feed_str(&mut h, handle);
+    feed_str(&mut h, public_url);
+    feed_str(&mut h, email_alias);
+    feed_str(&mut h, invite_uri);
+    feed_str(&mut h, pq_fingerprint);
+    h.update(&epoch_ms.to_le_bytes());
+    h.update(&[domain_bits]);
+    h.update(&expires_epoch.to_le_bytes());
+    let out = Zeroizing::new(h.finalize());
+    crate::engine::hex_encode(out.as_bytes())
 }
 
 pub fn build_clearnet_beacon(
@@ -401,6 +471,11 @@ pub fn build_clearnet_beacon_with_expiry(
     domain_bits: u8,
     expires_epoch: u64,
 ) -> Result<ClearnetBeacon, DaemonError> {
+    if !(MIN_DOMAIN_BITS..=MAX_DOMAIN_BITS).contains(&domain_bits) {
+        return Err(DaemonError::Config(format!(
+            "invalid clearnet domain_bits {domain_bits}"
+        )));
+    }
     let handle_clean = clean_handle(handle)
         .ok_or_else(|| DaemonError::Config("invalid clearnet handle".into()))?;
     let trimmed_pub = public_url.trim().trim_end_matches('/');
@@ -418,18 +493,32 @@ pub fn build_clearnet_beacon_with_expiry(
             parsed_pub.host_header
         )
     };
+    let email_alias = format!("{handle_clean}@{}", parsed_pub.host_header);
+    let pq_fingerprint = derive_beacon_pq_fingerprint(invite_uri);
+    let beacon_binding = compute_beacon_binding(
+        1,
+        &handle_clean,
+        &canonical_public,
+        &email_alias,
+        invite_uri,
+        &pq_fingerprint,
+        epoch_ms,
+        domain_bits,
+        expires_epoch,
+    );
 
     Ok(ClearnetBeacon {
         version: 1,
-        handle: handle_clean.clone(),
+        handle: handle_clean,
         public_url: canonical_public,
-        email_alias: format!("{handle_clean}@{}", parsed_pub.host_header),
+        email_alias,
         invite_uri: invite_uri.to_string(),
-        pq_fingerprint: derive_beacon_pq_fingerprint(invite_uri),
+        pq_fingerprint,
         quorum_urls,
         epoch_ms,
         domain_bits,
         expires_epoch,
+        beacon_binding,
     })
 }
 
@@ -486,7 +575,10 @@ pub fn decode_chunked_http(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, Daem
         let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
             .map_err(|_| DaemonError::Config("non-UTF8 chunked size line".into()))?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() || hex_part.len() > 16 {
+        if hex_part.is_empty()
+            || hex_part.len() > 16
+            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err(DaemonError::Config("invalid chunked length hex".into()));
         }
         let chunk_len = usize::from_str_radix(hex_part, 16)
@@ -497,7 +589,14 @@ pub fn decode_chunked_http(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, Daem
             .ok_or_else(|| DaemonError::Config("chunked offset overflow".into()))?;
 
         if chunk_len == 0 {
-            return Ok(out);
+            // RFC 9112 §7.1: terminal 0-chunk must be followed by empty CRLF or trailers ending in CRLF CRLF.
+            let tail = &raw[pos..];
+            if tail == b"\r\n" || tail.ends_with(b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err(DaemonError::Config(
+                "truncated terminal HTTP chunk trailer".into(),
+            ));
         }
         let new_out_len = out
             .len()
@@ -531,21 +630,20 @@ async fn connect_http_stream(
     allow_loopback: bool,
     isolation: Option<&Socks5Isolation>,
 ) -> Result<TcpStream, DaemonError> {
-    if let Some(proxy) = socks5 {
-        if let Ok(ip) = parsed.host.parse::<IpAddr>() {
-            if is_blocked_outbound_ip(ip, allow_loopback) {
-                return Err(DaemonError::Config(format!(
-                    "blocked outbound SSRF target IP {ip}"
-                )));
-            }
-        } else {
-            let lower = parsed.host.to_ascii_lowercase();
-            if !allow_loopback && (lower == "localhost" || lower.ends_with(".localhost")) {
-                return Err(DaemonError::Config(
-                    "blocked loopback hostname on outbound clearnet request".into(),
-                ));
-            }
+    if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+        if is_blocked_outbound_ip(ip, allow_loopback) {
+            return Err(DaemonError::Config(format!(
+                "blocked outbound SSRF target IP {ip}"
+            )));
         }
+    } else if is_blocked_outbound_hostname(&parsed.host, allow_loopback) {
+        return Err(DaemonError::Config(format!(
+            "blocked outbound SSRF or local hostname {}",
+            parsed.host
+        )));
+    }
+
+    if let Some(proxy) = socks5 {
         let target = if parsed.host.parse::<Ipv6Addr>().is_ok() {
             format!("[{}]:{}", parsed.host, parsed.port)
         } else {
@@ -554,22 +652,25 @@ async fn connect_http_stream(
         return Ok(connect_raw_or_socks5_isolated(&target, Some(proxy), isolation).await?);
     }
 
+    // RFC 7686: refuse .onion lookup/connect when no SOCKS5 proxy is configured to prevent DNS leak.
+    if is_onion_host(&parsed.host) {
+        return Err(DaemonError::Config(
+            "refusing direct clearnet resolution of .onion address without SOCKS5 proxy".into(),
+        ));
+    }
+
+    let deadline = tokio::time::Instant::now() + DEFAULT_HTTP_TIMEOUT;
     if let Ok(ip) = parsed.host.parse::<IpAddr>() {
-        if is_blocked_outbound_ip(ip, allow_loopback) {
-            return Err(DaemonError::Config(format!(
-                "blocked outbound SSRF target IP {ip}"
-            )));
-        }
         let sock = SocketAddr::new(ip, parsed.port);
-        let stream = tokio::time::timeout(DEFAULT_HTTP_TIMEOUT, TcpStream::connect(sock))
+        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(sock))
             .await
             .map_err(|_| DaemonError::Config("HTTP connect timed out".into()))??;
         stream.set_nodelay(true)?;
         return Ok(stream);
     }
 
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        DEFAULT_HTTP_TIMEOUT,
+    let addrs: Vec<SocketAddr> = tokio::time::timeout_at(
+        deadline,
         tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
     )
     .await
@@ -586,11 +687,18 @@ async fn connect_http_stream(
             )));
         }
     }
-    let stream = tokio::time::timeout(DEFAULT_HTTP_TIMEOUT, TcpStream::connect(addrs[0]))
-        .await
-        .map_err(|_| DaemonError::Config("HTTP connect timed out".into()))??;
-    stream.set_nodelay(true)?;
-    Ok(stream)
+    let mut last_err = None;
+    for addr in addrs {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                stream.set_nodelay(true)?;
+                return Ok(stream);
+            }
+            Ok(Err(e)) => last_err = Some(DaemonError::Io(e)),
+            Err(_) => return Err(DaemonError::Config("HTTP connect timed out".into())),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| DaemonError::Config("HTTP connect failed".into())))
 }
 
 pub async fn http_exchange(
@@ -674,6 +782,7 @@ async fn http_exchange_internal(
 
     let mut raw_resp = Vec::new();
     let max_total = MAX_HTTP_RESP_BYTES + MAX_HTTP_HEADER_BYTES;
+    let mut reset_during_read = false;
     if parsed.is_https {
         let connector = TlsConnector::from(tls13_client_config());
         let sni = ServerName::try_from(parsed.host.clone()).map_err(|_| {
@@ -701,9 +810,11 @@ async fn http_exchange_internal(
                 .read_to_end(&mut raw_resp)
                 .await
             {
-                if !(e.kind() == std::io::ErrorKind::ConnectionReset
-                    && raw_resp.windows(4).any(|w| w == b"\r\n\r\n"))
+                if e.kind() == std::io::ErrorKind::ConnectionReset
+                    && raw_resp.windows(4).any(|w| w == b"\r\n\r\n")
                 {
+                    reset_during_read = true;
+                } else {
                     return Err(e);
                 }
             }
@@ -731,9 +842,11 @@ async fn http_exchange_internal(
                 .read_to_end(&mut raw_resp)
                 .await
             {
-                if !(e.kind() == std::io::ErrorKind::ConnectionReset
-                    && raw_resp.windows(4).any(|w| w == b"\r\n\r\n"))
+                if e.kind() == std::io::ErrorKind::ConnectionReset
+                    && raw_resp.windows(4).any(|w| w == b"\r\n\r\n")
                 {
+                    reset_during_read = true;
+                } else {
                     return Err(e);
                 }
             }
@@ -753,6 +866,11 @@ async fn http_exchange_internal(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| DaemonError::Config("malformed HTTP response".into()))?;
+    if hdr_end > MAX_HTTP_HEADER_BYTES {
+        return Err(DaemonError::Config(
+            "HTTP response headers exceeded maximum allowed size".into(),
+        ));
+    }
     let hdr_str = String::from_utf8_lossy(&raw_resp[..hdr_end]).to_string();
     let mut body_bytes = raw_resp[hdr_end + 4..].to_vec();
 
@@ -763,18 +881,64 @@ async fn http_exchange_internal(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
 
-    let is_chunked = hdr_str.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        })
-    });
+    let mut is_chunked = false;
+    let mut declared_content_len: Option<usize> = None;
+    for line in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(DaemonError::Config(
+                        "malformed Content-Length in HTTP response".into(),
+                    ));
+                }
+                let parsed_cl = val.parse::<usize>().map_err(|_| {
+                    DaemonError::Config("invalid Content-Length in HTTP response".into())
+                })?;
+                if let Some(prev) = declared_content_len {
+                    if prev != parsed_cl {
+                        return Err(DaemonError::Config(
+                            "conflicting Content-Length headers in HTTP response".into(),
+                        ));
+                    }
+                }
+                declared_content_len = Some(parsed_cl);
+            }
+        }
+    }
+
     if is_chunked {
         body_bytes = decode_chunked_http(&body_bytes, MAX_HTTP_RESP_BYTES)?;
-    } else if body_bytes.len() > MAX_HTTP_RESP_BYTES {
-        return Err(DaemonError::Config(
-            "HTTP response body exceeded size cap".into(),
-        ));
+    } else {
+        if let Some(expected_cl) = declared_content_len {
+            if expected_cl > MAX_HTTP_RESP_BYTES {
+                return Err(DaemonError::Config(
+                    "HTTP response Content-Length exceeded size cap".into(),
+                ));
+            }
+            if body_bytes.len() != expected_cl {
+                return Err(DaemonError::Config(format!(
+                    "truncated or mismatched HTTP response body (got {} bytes, expected {})",
+                    body_bytes.len(),
+                    expected_cl
+                )));
+            }
+        } else if reset_during_read {
+            // Without Content-Length or chunked framing, a TCP RST mid-read may have truncated the body.
+            return Err(DaemonError::Config(
+                "HTTP response reset without Content-Length verification".into(),
+            ));
+        }
+        if body_bytes.len() > MAX_HTTP_RESP_BYTES {
+            return Err(DaemonError::Config(
+                "HTTP response body exceeded size cap".into(),
+            ));
+        }
     }
 
     Ok((status_code, hdr_str, body_bytes))
@@ -784,17 +948,50 @@ pub async fn fetch_clearnet_beacon(
     beacon_url: &str,
     socks5: Option<SocketAddr>,
 ) -> Result<ClearnetBeacon, DaemonError> {
-    fetch_clearnet_beacon_with_options(beacon_url, socks5, false).await
+    fetch_clearnet_beacon_verified(beacon_url, socks5, false, None).await
 }
 
 pub async fn fetch_clearnet_beacon_with_options(
     beacon_url: &str,
     socks5: Option<SocketAddr>,
-    allow_loopback: bool,
+    allow_insecure_http_loopback: bool,
 ) -> Result<ClearnetBeacon, DaemonError> {
-    let (status, _, body) =
-        http_exchange_with_options(beacon_url, "GET", None, &[], socks5, &[], allow_loopback)
-            .await?;
+    fetch_clearnet_beacon_verified(beacon_url, socks5, allow_insecure_http_loopback, None).await
+}
+
+pub async fn fetch_clearnet_beacon_verified(
+    beacon_url: &str,
+    socks5: Option<SocketAddr>,
+    allow_insecure_http_loopback: bool,
+    current_epoch: Option<u64>,
+) -> Result<ClearnetBeacon, DaemonError> {
+    let parsed = parse_http_url(beacon_url)?;
+    // M-06: Enforce HTTPS by default; cleartext HTTP is only permitted for explicit loopback test mode.
+    if !parsed.is_https
+        && !(allow_insecure_http_loopback && is_loopback_authority(&parsed.host_header))
+    {
+        return Err(DaemonError::Config(format!(
+            "refusing insecure cleartext http:// beacon fetch for {beacon_url}"
+        )));
+    }
+
+    // NET-10: Pass fresh RFC 1929 IsolateSOCKSAuth credentials when Tor SOCKS5 is configured.
+    let iso = Socks5Isolation {
+        purpose: "beacon",
+        pair_idx: 0,
+        peer_bit: 0,
+    };
+    let (status, _, body) = http_exchange_internal(
+        beacon_url,
+        "GET",
+        None,
+        &[],
+        socks5,
+        socks5.map(|_| &iso),
+        &[],
+        allow_insecure_http_loopback,
+    )
+    .await?;
     if status != 200 {
         return Err(DaemonError::Config(format!(
             "beacon endpoint {beacon_url} returned HTTP {status}"
@@ -802,10 +999,132 @@ pub async fn fetch_clearnet_beacon_with_options(
     }
     let beacon: ClearnetBeacon = serde_json::from_slice(&body)
         .map_err(|e| DaemonError::Config(format!("invalid beacon JSON: {e}")))?;
-    PendingContactInvite::parse_invite_uri(&beacon.invite_uri)?;
+
+    if beacon.version != 1
+        || beacon.epoch_ms < 50
+        || !(MIN_DOMAIN_BITS..=MAX_DOMAIN_BITS).contains(&beacon.domain_bits)
+    {
+        return Err(DaemonError::Config(
+            "beacon parameters out of allowed bounds".into(),
+        ));
+    }
+
+    // M-06: Bind handle, public_url, email_alias, pq_fingerprint, and beacon_binding to requested target.
+    let req_path = parsed
+        .path_and_query
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if let Some(req_handle_raw) = req_path.strip_prefix("/.well-known/nmep/") {
+        let req_handle = clean_handle(req_handle_raw)
+            .ok_or_else(|| DaemonError::Config("invalid handle in beacon URL".into()))?;
+        if beacon.handle != req_handle {
+            return Err(DaemonError::Config(format!(
+                "beacon handle '{}' does not match requested '{}'",
+                beacon.handle, req_handle
+            )));
+        }
+    } else if clean_handle(&beacon.handle).as_deref() != Some(beacon.handle.as_str()) {
+        return Err(DaemonError::Config("invalid handle in beacon JSON".into()));
+    }
+
+    let pub_parsed = parse_http_url(&beacon.public_url)?;
+    let expected_pub_suffix = format!("/u/{}", beacon.handle);
+    if pub_parsed.is_https != parsed.is_https
+        || !pub_parsed
+            .host_header
+            .eq_ignore_ascii_case(&parsed.host_header)
+        || pub_parsed.path_and_query.trim_end_matches('/') != expected_pub_suffix
+    {
+        return Err(DaemonError::Config(
+            "beacon public_url does not match requested origin or handle".into(),
+        ));
+    }
+
+    let expected_alias = format!("{}@{}", beacon.handle, parsed.host_header);
+    if !beacon.email_alias.eq_ignore_ascii_case(&expected_alias) {
+        return Err(DaemonError::Config(
+            "beacon email_alias does not match requested handle and authority".into(),
+        ));
+    }
+
+    let expected_fp = derive_beacon_pq_fingerprint(&beacon.invite_uri);
+    if !bool::from(
+        beacon
+            .pq_fingerprint
+            .as_bytes()
+            .ct_eq(expected_fp.as_bytes()),
+    ) {
+        return Err(DaemonError::Config(
+            "beacon pq_fingerprint mismatch against invite_uri".into(),
+        ));
+    }
+
+    let expected_binding = compute_beacon_binding(
+        beacon.version,
+        &beacon.handle,
+        &beacon.public_url,
+        &beacon.email_alias,
+        &beacon.invite_uri,
+        &beacon.pq_fingerprint,
+        beacon.epoch_ms,
+        beacon.domain_bits,
+        beacon.expires_epoch,
+    );
+    if beacon.beacon_binding.is_empty()
+        || !bool::from(
+            beacon
+                .beacon_binding
+                .as_bytes()
+                .ct_eq(expected_binding.as_bytes()),
+        )
+    {
+        return Err(DaemonError::Config(
+            "beacon binding digest missing or tampered".into(),
+        ));
+    }
+
+    let bundle = PendingContactInvite::parse_invite_uri(&beacon.invite_uri)?;
+
+    // M-06: Enforce expiry on non-loopback production fetches and whenever current_epoch is supplied.
+    let check_epoch = current_epoch.or_else(|| {
+        (!allow_insecure_http_loopback)
+            .then(|| epoch_from_unix_ms(current_unix_ms(), beacon.epoch_ms))
+    });
+    if let Some(now_ep) = check_epoch {
+        if beacon.expires_epoch == 0 || now_ep > beacon.expires_epoch {
+            return Err(DaemonError::Config(format!(
+                "clearnet beacon expired (expires_epoch={}, current={now_ep})",
+                beacon.expires_epoch
+            )));
+        }
+        if let Some(inv_exp) = bundle.expires_epoch {
+            if now_ep > inv_exp {
+                return Err(DaemonError::Config(
+                    "clearnet beacon invite URI expired".into(),
+                ));
+            }
+        }
+    }
+    if beacon.expires_epoch > 0 {
+        if let Some(inv_exp) = bundle.expires_epoch {
+            if inv_exp < beacon.expires_epoch {
+                return Err(DaemonError::Config(
+                    "beacon invite expiry earlier than beacon expires_epoch".into(),
+                ));
+            }
+        }
+    }
+
     Ok(beacon)
 }
 
+/// Derives single-shot HTTP quorum AEAD keys from `DH(c_eph, s_static)` plus transcript.
+///
+/// Security note (L-09): Unlike Noise-NK/KK TCP (which includes server ephemeral DH), single-shot
+/// HTTP quorum relies on TLS 1.3 for transport forward secrecy; a seized static peer key file can
+/// decrypt recorded inner HTTP quorum ciphertexts. Prefer Noise-NK TCP where inner FS is required.
 fn derive_http_shot_keys(
     shared: &[u8; 32],
     c_pub: &[u8; 32],
@@ -822,13 +1141,16 @@ fn derive_http_shot_keys(
         h.update(&timestamp_secs.to_le_bytes());
         h.update(nonce);
     };
-    let mut h_req = blake3::Hasher::new_derive_key("nmep-v1-http-req-v2");
+    let mut h_req = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-http-req-v2"));
     feed(&mut h_req);
-    let mut h_resp = blake3::Hasher::new_derive_key("nmep-v1-http-resp-v2");
+    let out_req = Zeroizing::new(h_req.finalize());
+
+    let mut h_resp = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-http-resp-v2"));
     feed(&mut h_resp);
+    let out_resp = Zeroizing::new(h_resp.finalize());
     (
-        Zeroizing::new(*h_req.finalize().as_bytes()),
-        Zeroizing::new(*h_resp.finalize().as_bytes()),
+        Zeroizing::new(*out_req.as_bytes()),
+        Zeroizing::new(*out_resp.as_bytes()),
     )
 }
 
@@ -847,14 +1169,15 @@ fn make_http_aad(
     timestamp_secs: u64,
     nonce: &[u8; 16],
 ) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("nmep-v1-http-aead-aad");
+    let mut h = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-http-aead-aad"));
     h.update(domain);
     h.update(c_pub);
     h.update(server_pub);
     h.update(endpoint_path.as_bytes());
     h.update(&timestamp_secs.to_le_bytes());
     h.update(nonce);
-    *h.finalize().as_bytes()
+    let out = Zeroizing::new(h.finalize());
+    *out.as_bytes()
 }
 
 pub async fn quorum_rpc_exchange(
@@ -878,6 +1201,8 @@ pub async fn quorum_rpc_exchange(
 
     if clean_endpoint.starts_with("http://") || clean_endpoint.starts_with("https://") {
         let parsed = parse_http_url(&clean_endpoint)?;
+        // Bind canonical path (without query string) consistently with server handle_http_connection.
+        let rpc_path = parsed.path_and_query.split('?').next().unwrap_or("/");
         let mut c_sec_bytes = Zeroizing::new([0u8; 32]);
         let (c_sec, c_pub, shared) = loop {
             OsRng.fill_bytes(&mut *c_sec_bytes);
@@ -898,7 +1223,7 @@ pub async fn quorum_rpc_exchange(
             &shared,
             &c_pub,
             expected_server_pub,
-            &parsed.path_and_query,
+            rpc_path,
             timestamp_secs,
             &nonce,
         );
@@ -929,7 +1254,7 @@ pub async fn quorum_rpc_exchange(
             b"req",
             &c_pub,
             expected_server_pub,
-            &parsed.path_and_query,
+            rpc_path,
             timestamp_secs,
             &nonce,
         );
@@ -988,7 +1313,7 @@ pub async fn quorum_rpc_exchange(
             b"resp",
             &c_pub,
             expected_server_pub,
-            &parsed.path_and_query,
+            rpc_path,
             timestamp_secs,
             &nonce,
         );
@@ -1036,19 +1361,22 @@ pub async fn quorum_rpc_exchange(
 }
 
 struct HttpReplayCache {
-    entries: HashMap<[u8; 32], u64>,
+    // Stores (client_ts_secs, server_insert_seq) so eviction uses server order (NET-16), not client future timestamps.
+    entries: HashMap<[u8; 32], (u64, u64)>,
+    next_seq: u64,
 }
 
 impl HttpReplayCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            next_seq: 1,
         }
     }
 
     fn prune(&mut self, now_secs: u64) {
         self.entries
-            .retain(|_, &mut ts| now_secs.saturating_sub(ts) <= HTTP_REPLAY_WINDOW_SECS);
+            .retain(|_, &mut (ts, _)| now_secs.saturating_sub(ts) <= HTTP_REPLAY_WINDOW_SECS);
     }
 
     fn contains(&mut self, tag: &[u8; 32], now_secs: u64) -> bool {
@@ -1059,24 +1387,26 @@ impl HttpReplayCache {
     fn insert(&mut self, tag: [u8; 32], ts_secs: u64, now_secs: u64) {
         self.prune(now_secs);
         if self.entries.len() >= HTTP_REPLAY_CACHE_CAP {
-            if let Some((&oldest_k, _)) = self.entries.iter().min_by_key(|(_, &t)| t) {
+            if let Some((&oldest_k, _)) = self.entries.iter().min_by_key(|(_, &(_, seq))| seq) {
                 self.entries.remove(&oldest_k);
             }
         }
-        self.entries.insert(tag, ts_secs);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(tag, (ts_secs, seq));
     }
 }
 
 struct DropRateLimiter {
-    salt: [u8; 32],
+    salt: Zeroizing<[u8; 32]>,
     per_bucket: HashMap<[u8; 16], VecDeque<Instant>>,
     global: VecDeque<Instant>,
 }
 
 impl DropRateLimiter {
     fn new() -> Self {
-        let mut salt = [0u8; 32];
-        OsRng.fill_bytes(&mut salt);
+        let mut salt = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *salt);
         Self {
             salt,
             per_bucket: HashMap::new(),
@@ -1099,13 +1429,27 @@ impl DropRateLimiter {
             return false;
         }
 
-        let mut h = blake3::Hasher::new_keyed(&self.salt);
+        let mut h = Zeroizing::new(blake3::Hasher::new_keyed(&self.salt));
         match peer_ip {
             IpAddr::V4(v4) => h.update(&v4.octets()),
             IpAddr::V6(v6) => h.update(&v6.octets()),
         };
+        let digest = Zeroizing::new(h.finalize());
         let mut bucket_key = [0u8; 16];
-        bucket_key.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        bucket_key.copy_from_slice(&digest.as_bytes()[..16]);
+
+        // NET-12: Prune expired timestamps from ALL buckets before retaining non-empty entries so map stays bounded.
+        if self.per_bucket.len() >= 1024 && !self.per_bucket.contains_key(&bucket_key) {
+            for q in self.per_bucket.values_mut() {
+                while q.front().is_some_and(|t| now.duration_since(*t) > window) {
+                    q.pop_front();
+                }
+            }
+            self.per_bucket.retain(|_, v| !v.is_empty());
+            if self.per_bucket.len() >= MAX_DROP_RATE_BUCKETS {
+                return false;
+            }
+        }
 
         let q = self.per_bucket.entry(bucket_key).or_default();
         while q.front().is_some_and(|t| now.duration_since(*t) > window) {
@@ -1116,17 +1460,25 @@ impl DropRateLimiter {
         }
         q.push_back(now);
         self.global.push_back(now);
-        if self.per_bucket.len() > 1024 {
-            self.per_bucket.retain(|_, v| !v.is_empty());
-        }
         true
+    }
+}
+
+struct ZeroizingEnvelope(SanitizedEnvelope);
+
+impl Drop for ZeroizingEnvelope {
+    fn drop(&mut self) {
+        self.0.subject.zeroize();
+        self.0.body_text.zeroize();
     }
 }
 
 enum WebDropItem {
     PendingSubmission {
-        sender_alias: String,
-        envelope: SanitizedEnvelope,
+        sender_alias: Zeroizing<String>,
+        envelope: ZeroizingEnvelope,
+        estimated_slots: usize,
+        attempts: u8,
     },
     Chunk {
         ratchet: Box<BilateralRatchet>,
@@ -1136,6 +1488,8 @@ enum WebDropItem {
         next_dh: [u8; 32],
         chunk_idx: u16,
         total_chunks: u16,
+        min_send_epoch: u64,
+        attempts: u8,
         payload_slice: Zeroizing<Vec<u8>>,
         remaining_slices: Vec<(u16, Zeroizing<Vec<u8>>)>,
     },
@@ -1156,7 +1510,9 @@ impl WebDropQueue {
         self.items
             .iter()
             .map(|item| match item {
-                WebDropItem::PendingSubmission { .. } => 2,
+                WebDropItem::PendingSubmission {
+                    estimated_slots, ..
+                } => *estimated_slots,
                 WebDropItem::Chunk {
                     remaining_slices, ..
                 } => 1 + remaining_slices.len(),
@@ -1207,12 +1563,13 @@ impl GatewayRuntime {
     }
 
     fn compute_csrf_mac(&self, ts_secs: u64, nonce: &[u8; 8]) -> [u8; 32] {
-        let mut h = blake3::Hasher::new_keyed(&self.csrf_secret);
+        let mut h = Zeroizing::new(blake3::Hasher::new_keyed(&self.csrf_secret));
         h.update(b"nmep-v1-webdrop-csrf");
         h.update(self.handle.as_bytes());
         h.update(&ts_secs.to_le_bytes());
         h.update(nonce);
-        *h.finalize().as_bytes()
+        let out = Zeroizing::new(h.finalize());
+        *out.as_bytes()
     }
 
     fn verify_and_spend_csrf(&self, token_hex: &str, cookie_token: Option<&str>) -> bool {
@@ -1289,6 +1646,11 @@ impl ClearnetGatewayHandle {
     pub async fn flush_one_drop_tick(&self, epoch: u64) -> Result<bool, DaemonError> {
         flush_one_queued_drop(&self.runtime, epoch).await
     }
+
+    // Emits either one queued web-drop item or one constant-rate chaff write at `epoch` (NET-07).
+    pub async fn tick_constant_rate_drop(&self, epoch: u64) -> Result<bool, DaemonError> {
+        flush_one_queued_drop_or_chaff(&self.runtime, epoch).await
+    }
 }
 
 pub struct ClearnetGatewayServer {
@@ -1311,11 +1673,20 @@ impl ClearnetGatewayServer {
         listener: TcpListener,
         config: ClearnetGatewayConfig,
     ) -> Result<Self, DaemonError> {
+        // NET-17: Validate handle and domain_bits in from_listener to prevent shift panics or header injection.
+        let clean_h = clean_handle(&config.handle)
+            .ok_or_else(|| DaemonError::Config("invalid gateway handle".into()))?;
+        if !(MIN_DOMAIN_BITS..=MAX_DOMAIN_BITS).contains(&config.domain_bits) {
+            return Err(DaemonError::Config(format!(
+                "invalid gateway domain_bits {}: expected {MIN_DOMAIN_BITS}..={MAX_DOMAIN_BITS}",
+                config.domain_bits
+            )));
+        }
         let local_addr = listener.local_addr()?;
         let mut csrf_secret = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *csrf_secret);
         let runtime = Arc::new(GatewayRuntime {
-            handle: config.handle,
+            handle: clean_h,
             quorum_endpoints: config.quorum_endpoints,
             hosted_quorum: config.hosted_quorum,
             epoch_ms: config.epoch_ms.max(50),
@@ -1348,6 +1719,8 @@ impl ClearnetGatewayServer {
     }
 
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), DaemonError> {
+        let (internal_shut_tx, mut internal_shut_rx) = watch::channel(false);
+
         if self.runtime.epoch_override.is_none() {
             let rt = self.runtime.clone();
             let mut shut_drop = shutdown.clone();
@@ -1356,8 +1729,13 @@ impl ClearnetGatewayServer {
                     epoch_from_unix_ms(current_unix_ms(), rt.epoch_ms).saturating_sub(1);
                 loop {
                     tokio::select! {
-                        _ = shut_drop.changed() => {
-                            if *shut_drop.borrow() {
+                        res = shut_drop.changed() => {
+                            if res.is_err() || *shut_drop.borrow() {
+                                break;
+                            }
+                        }
+                        res = internal_shut_rx.changed() => {
+                            if res.is_err() || *internal_shut_rx.borrow() {
                                 break;
                             }
                         }
@@ -1367,7 +1745,8 @@ impl ClearnetGatewayServer {
                             let in_ep = (now_ms % (rt.epoch_ms as u128)) as u64;
                             if cur_ep > last_ep && in_ep >= (rt.epoch_ms * 15 / 100) {
                                 last_ep = cur_ep;
-                                let _ = flush_one_queued_drop(&rt, cur_ep).await;
+                                // NET-07: Always emit constant-rate chaff when drop_queue is empty.
+                                let _ = flush_one_queued_drop_or_chaff(&rt, cur_ep).await;
                             }
                         }
                     }
@@ -1377,13 +1756,19 @@ impl ClearnetGatewayServer {
 
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
                 accept_res = self.listener.accept() => {
-                    let (stream, peer) = accept_res?;
+                    let (stream, peer) = match accept_res {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     let Ok(permit) = self.conn_limit.clone().try_acquire_owned() else {
                         drop(stream);
                         continue;
@@ -1396,6 +1781,7 @@ impl ClearnetGatewayServer {
                 }
             }
         }
+        let _ = internal_shut_tx.send(true);
         Ok(())
     }
 }
@@ -1424,11 +1810,13 @@ async fn handle_http_connection(
     peer_ip: IpAddr,
     rt: Arc<GatewayRuntime>,
 ) -> Result<(), std::io::Error> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+    // NET-06: Enforce a single wall-clock deadline across the entire header + body read to defeat Slowloris.
+    let deadline = tokio::time::Instant::now() + HTTP_SERVER_IO_TIMEOUT;
+    let mut buf = Zeroizing::new(Vec::with_capacity(4096));
+    let mut tmp = Zeroizing::new([0u8; 4096]);
     let header_end;
     loop {
-        let n = match tokio::time::timeout(HTTP_SERVER_IO_TIMEOUT, stream.read(&mut tmp)).await {
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp[..])).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -1456,7 +1844,7 @@ async fn handle_http_connection(
     };
     let mut lines = hdr_text.split("\r\n");
     let req_line = lines.next().unwrap_or("");
-    let mut req_parts = req_line.split_whitespace();
+    let mut req_parts = req_line.split(' ');
     let Some(method) = req_parts.next() else {
         write_http(&mut stream, 400, "text/plain", b"Bad Request", None).await?;
         return Ok(());
@@ -1469,7 +1857,11 @@ async fn handle_http_connection(
         write_http(&mut stream, 400, "text/plain", b"Bad Request", None).await?;
         return Ok(());
     };
-    if req_parts.next().is_some() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+    if req_parts.next().is_some()
+        || method.is_empty()
+        || raw_path.is_empty()
+        || (version != "HTTP/1.1" && version != "HTTP/1.0")
+    {
         write_http(&mut stream, 400, "text/plain", b"Bad Request", None).await?;
         return Ok(());
     }
@@ -1485,11 +1877,28 @@ async fn handle_http_connection(
         if line.is_empty() {
             continue;
         }
+        // Reject bare CR/LF inside header lines (RFC 9112 request-splitting hardening).
+        if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            write_http(&mut stream, 400, "text/plain", b"Malformed header", None).await?;
+            return Ok(());
+        }
         let Some((k, v)) = line.split_once(':') else {
             write_http(&mut stream, 400, "text/plain", b"Malformed header", None).await?;
             return Ok(());
         };
-        let key = k.trim();
+        // RFC 9112 §5.1: Reject whitespace or control bytes inside header field name (no whitespace before ':').
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            write_http(
+                &mut stream,
+                400,
+                "text/plain",
+                b"Malformed header name",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+        let key = k;
         let val = v.trim();
         if key.eq_ignore_ascii_case("Transfer-Encoding") {
             write_http(
@@ -1508,6 +1917,17 @@ async fn handle_http_connection(
                     400,
                     "text/plain",
                     b"Duplicate Content-Length",
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                write_http(
+                    &mut stream,
+                    400,
+                    "text/plain",
+                    b"Invalid Content-Length",
                     None,
                 )
                 .await?;
@@ -1532,8 +1952,23 @@ async fn handle_http_connection(
             }
             host_hdr = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("Origin") {
+            if origin_hdr.is_some() {
+                write_http(&mut stream, 400, "text/plain", b"Duplicate Origin", None).await?;
+                return Ok(());
+            }
             origin_hdr = Some(val.to_string());
         } else if key.eq_ignore_ascii_case("Sec-Fetch-Site") {
+            if sec_fetch_site.is_some() {
+                write_http(
+                    &mut stream,
+                    400,
+                    "text/plain",
+                    b"Duplicate Sec-Fetch-Site",
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
             sec_fetch_site = Some(val.to_ascii_lowercase());
         } else if key.eq_ignore_ascii_case("Cookie") {
             cookie_hdr = Some(val.to_string());
@@ -1558,15 +1993,13 @@ async fn handle_http_connection(
         return Ok(());
     }
 
-    let mut body = buf[header_end + 4..].to_vec();
+    let mut body = Zeroizing::new(buf[header_end + 4..].to_vec());
     if body.len() > body_len {
         body.truncate(body_len);
     }
     while body.len() < body_len {
         let to_read = (body_len - body.len()).min(tmp.len());
-        let n = match tokio::time::timeout(HTTP_SERVER_IO_TIMEOUT, stream.read(&mut tmp[..to_read]))
-            .await
-        {
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp[..to_read])).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -1583,11 +2016,24 @@ async fn handle_http_connection(
 
     match (method, path) {
         ("GET", "/") => {
+            // NET-17: Include full security headers and clean socket shutdown on redirect.
             let loc = format!(
-                "HTTP/1.1 302 Found\r\nLocation: {expected_u}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 302 Found\r\n\
+                 Location: {expected_u}\r\n\
+                 Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\
+                 X-Frame-Options: DENY\r\n\
+                 Referrer-Policy: no-referrer\r\n\
+                 X-Content-Type-Options: nosniff\r\n\
+                 Cache-Control: no-store\r\n\
+                 Connection: close\r\n\
+                 Content-Length: 0\r\n\r\n"
             );
-            let _ = tokio::time::timeout(HTTP_SERVER_IO_TIMEOUT, stream.write_all(loc.as_bytes()))
-                .await;
+            let _ = tokio::time::timeout(HTTP_SERVER_IO_TIMEOUT, async {
+                stream.write_all(loc.as_bytes()).await?;
+                let _ = stream.shutdown().await;
+                Ok::<(), std::io::Error>(())
+            })
+            .await;
         }
         ("GET", "/assets/drop.css") => {
             write_http(
@@ -1613,7 +2059,14 @@ async fn handle_http_connection(
             let csrf = rt.mint_csrf_token();
             let beacon = rt.live_beacon.read().await.clone();
             let html = render_drop_page_html(&rt, &beacon, &csrf, None, None);
-            let cookie = format!("nmep_csrf={csrf}; HttpOnly; SameSite=Strict; Path={expected_u}");
+            let secure_attr = if beacon.public_url.starts_with("https://") {
+                "; Secure"
+            } else {
+                ""
+            };
+            let cookie = format!(
+                "nmep_csrf={csrf}; HttpOnly; SameSite=Strict; Path={expected_u}{secure_attr}"
+            );
             write_http(
                 &mut stream,
                 200,
@@ -1654,6 +2107,24 @@ async fn handle_http_connection(
                 }
             }
 
+            // NET-12: Enforce rate limit BEFORE spending/churning CSRF tokens.
+            let allowed_rate = rt
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_record(peer_ip);
+            if !allowed_rate {
+                write_http(
+                    &mut stream,
+                    429,
+                    "text/plain",
+                    b"Drop rate limit exceeded",
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+
             let params = parse_form_urlencoded(&body);
             let submitted_csrf = params.get("csrf_token").map(String::as_str).unwrap_or("");
             let cookie_csrf = cookie_hdr
@@ -1666,23 +2137,6 @@ async fn handle_http_connection(
                     403,
                     "text/plain",
                     b"Invalid or missing CSRF token",
-                    None,
-                )
-                .await?;
-                return Ok(());
-            }
-
-            let allowed_rate = rt
-                .rate_limiter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check_and_record(peer_ip);
-            if !allowed_rate {
-                write_http(
-                    &mut stream,
-                    429,
-                    "text/plain",
-                    b"Drop rate limit exceeded",
                     None,
                 )
                 .await?;
@@ -1705,9 +2159,15 @@ async fn handle_http_connection(
             let burn_after_read = params.contains_key("burn_after_read");
 
             let next_csrf = rt.mint_csrf_token();
-            let cookie =
-                format!("nmep_csrf={next_csrf}; HttpOnly; SameSite=Strict; Path={expected_u}");
             let beacon = rt.live_beacon.read().await.clone();
+            let secure_attr = if beacon.public_url.starts_with("https://") {
+                "; Secure"
+            } else {
+                ""
+            };
+            let cookie = format!(
+                "nmep_csrf={next_csrf}; HttpOnly; SameSite=Strict; Path={expected_u}{secure_attr}"
+            );
 
             if subject.is_empty() || msg_body.is_empty() {
                 let err_html = render_drop_page_html(
@@ -1764,7 +2224,14 @@ async fn handle_http_connection(
         }
         ("POST", "/nmep/v1/quorum") => {
             if let Some(qh) = &rt.hosted_quorum {
-                match handle_http_quorum_post(qh, &rt.replay_cache, "/nmep/v1/quorum", &body).await
+                match handle_http_quorum_post(
+                    qh,
+                    &rt.replay_cache,
+                    "/nmep/v1/quorum",
+                    Some(peer_ip),
+                    &body,
+                )
+                .await
                 {
                     Ok(resp_bytes) => {
                         write_http(
@@ -1824,6 +2291,7 @@ async fn handle_http_quorum_post(
     qh: &QuorumPeerHandle,
     replay_cache: &StdMutex<HttpReplayCache>,
     endpoint_path: &str,
+    peer_ip: Option<IpAddr>,
     req_body: &[u8],
 ) -> Result<Vec<u8>, HttpQuorumErr> {
     if req_body.len() < HTTP_QUORUM_HDR_LEN {
@@ -1847,11 +2315,12 @@ async fn handle_http_quorum_post(
         return Err(HttpQuorumErr::AuthOrMalformed);
     }
 
-    let mut replay_h = blake3::Hasher::new_derive_key("nmep-v1-http-replay-tag");
+    let mut replay_h = Zeroizing::new(blake3::Hasher::new_derive_key("nmep-v1-http-replay-tag"));
     replay_h.update(&c_pub_bytes);
     replay_h.update(&timestamp_secs.to_le_bytes());
     replay_h.update(&nonce);
-    let replay_tag = *replay_h.finalize().as_bytes();
+    let replay_out = Zeroizing::new(replay_h.finalize());
+    let replay_tag = *replay_out.as_bytes();
 
     {
         let mut cache = replay_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1918,7 +2387,7 @@ async fn handle_http_quorum_post(
         postcard::from_bytes(&plain[4..inner_end]).map_err(|_| HttpQuorumErr::AuthOrMalformed)?;
 
     let (resp_msg, padded_len) = qh
-        .dispatch_wire(wire_msg)
+        .dispatch_wire_for_peer(peer_ip, wire_msg)
         .await
         .ok_or(HttpQuorumErr::AuthOrMalformed)?;
 
@@ -1986,24 +2455,33 @@ async fn enqueue_browser_drop(
     };
     let (clean_alias, _, clean_env) =
         raw_env.validate_and_sanitize_inbound_with_aliases(sender_alias, &rt.handle);
-    let serialized = postcard::to_stdvec(&clean_env)
-        .map_err(|_| (400, "Failed to encode message.".to_string()))?;
-    let flags = if clean_env.burn_after_read {
+    let clean_alias = Zeroizing::new(clean_alias);
+    let clean_env = ZeroizingEnvelope(clean_env);
+    let serialized = Zeroizing::new(
+        postcard::to_stdvec(&clean_env.0)
+            .map_err(|_| (400, "Failed to encode message.".to_string()))?,
+    );
+    let flags = if clean_env.0.burn_after_read {
         FLAG_BURN_AFTER_READ
     } else {
         0
     };
-    let (_, _, slices) = plan_purb_chunks(&serialized, flags)
+    let (_, _, mut slices) = plan_purb_chunks(&serialized, flags)
         .map_err(|_| (400, "Message too large.".to_string()))?;
-    if slices.len() > MAX_WEB_DROP_CHUNKS {
+    let slice_count = slices.len();
+    for s in &mut slices {
+        s.zeroize();
+    }
+    if slice_count > MAX_WEB_DROP_CHUNKS {
         return Err((
             413,
             format!("Message exceeds maximum web-drop size ({MAX_WEB_DROP_CHUNKS} chunks)."),
         ));
     }
 
+    let estimated_slots = 1 + slice_count;
     let mut q = rt.drop_queue.lock().await;
-    if q.total_pending_slots() + 1 + slices.len() > MAX_DROP_QUEUE_ITEMS {
+    if q.total_pending_slots() + estimated_slots > MAX_DROP_QUEUE_ITEMS {
         return Err((
             429,
             "Gateway outbound drop queue is temporarily full. Retry shortly.".into(),
@@ -2012,8 +2490,33 @@ async fn enqueue_browser_drop(
     q.items.push_back(WebDropItem::PendingSubmission {
         sender_alias: clean_alias,
         envelope: clean_env,
+        estimated_slots,
+        attempts: 0,
     });
     Ok(())
+}
+
+async fn flush_one_queued_drop_or_chaff(
+    rt: &GatewayRuntime,
+    epoch: u64,
+) -> Result<bool, DaemonError> {
+    if rt.quorum_endpoints.is_empty() {
+        return Ok(false);
+    }
+    match flush_one_queued_drop(rt, epoch).await {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            // NET-07: Emit constant-rate chaff write across all configured quorum pairs on idle ticks.
+            submit_chaff_purb(&rt.quorum_endpoints, rt.domain_bits, epoch, rt.socks5_proxy).await?;
+            Ok(false)
+        }
+        Err(err) => {
+            // Best-effort chaff write if a real write failed before transmission, preserving cadence.
+            let _ = submit_chaff_purb(&rt.quorum_endpoints, rt.domain_bits, epoch, rt.socks5_proxy)
+                .await;
+            Err(err)
+        }
+    }
 }
 
 async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, DaemonError> {
@@ -2030,6 +2533,8 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
         WebDropItem::PendingSubmission {
             sender_alias,
             mut envelope,
+            estimated_slots,
+            attempts,
         } => {
             let invite_uri = rt.live_beacon.read().await.invite_uri.clone();
             let bundle = PendingContactInvite::parse_invite_uri(&invite_uri)?;
@@ -2038,7 +2543,7 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
                 &invite_uri,
                 epoch,
                 num_slots,
-                &sender_alias,
+                sender_alias.as_str(),
             )?;
             let idx0 = intro_mat
                 .slots
@@ -2059,22 +2564,27 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
             )
             .await
             {
-                rt.drop_queue
-                    .lock()
-                    .await
-                    .items
-                    .push_front(WebDropItem::PendingSubmission {
-                        sender_alias,
-                        envelope,
-                    });
+                let next_attempts = attempts.saturating_add(1);
+                if next_attempts < MAX_WEB_DROP_RETRIES {
+                    rt.drop_queue
+                        .lock()
+                        .await
+                        .items
+                        .push_back(WebDropItem::PendingSubmission {
+                            sender_alias,
+                            envelope,
+                            estimated_slots,
+                            attempts: next_attempts,
+                        });
+                }
                 return Err(err);
             }
 
-            envelope.coarse_epoch_utc = epoch.saturating_add(1);
+            envelope.0.coarse_epoch_utc = epoch.saturating_add(1);
             let serialized = Zeroizing::new(
-                postcard::to_stdvec(&envelope).map_err(|_| DaemonError::Serialization)?,
+                postcard::to_stdvec(&envelope.0).map_err(|_| DaemonError::Serialization)?,
             );
-            let flags = if envelope.burn_after_read {
+            let flags = if envelope.0.burn_after_read {
                 FLAG_BURN_AFTER_READ
             } else {
                 0
@@ -2099,6 +2609,8 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
                         next_dh,
                         chunk_idx: idx0_chunk as u16,
                         total_chunks,
+                        min_send_epoch: epoch.saturating_add(1),
+                        attempts: 0,
                         payload_slice: Zeroizing::new(first_slice),
                         remaining_slices: remaining,
                     });
@@ -2113,26 +2625,61 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
             next_dh,
             chunk_idx,
             total_chunks,
+            min_send_epoch,
+            attempts,
             payload_slice,
             mut remaining_slices,
         } => {
+            // Avoid wedging if ticked prematurely before min_send_epoch; evict if expired/stuck.
+            if epoch < min_send_epoch {
+                let next_attempts = attempts.saturating_add(1);
+                if next_attempts < MAX_WEB_DROP_RETRIES {
+                    rt.drop_queue
+                        .lock()
+                        .await
+                        .items
+                        .push_front(WebDropItem::Chunk {
+                            ratchet,
+                            msg_id,
+                            merkle_root,
+                            flags,
+                            next_dh,
+                            chunk_idx,
+                            total_chunks,
+                            min_send_epoch,
+                            attempts: next_attempts,
+                            payload_slice,
+                            remaining_slices,
+                        });
+                }
+                return Ok(false);
+            }
+            if epoch > min_send_epoch.saturating_add(64) {
+                return Ok(false);
+            }
+
             let mut candidate_ratchet = (*ratchet).clone();
             let Ok(mat) = candidate_ratchet.derive_send_for_epoch(epoch, num_slots) else {
-                rt.drop_queue
-                    .lock()
-                    .await
-                    .items
-                    .push_front(WebDropItem::Chunk {
-                        ratchet,
-                        msg_id,
-                        merkle_root,
-                        flags,
-                        next_dh,
-                        chunk_idx,
-                        total_chunks,
-                        payload_slice,
-                        remaining_slices,
-                    });
+                let next_attempts = attempts.saturating_add(1);
+                if next_attempts < MAX_WEB_DROP_RETRIES {
+                    rt.drop_queue
+                        .lock()
+                        .await
+                        .items
+                        .push_back(WebDropItem::Chunk {
+                            ratchet,
+                            msg_id,
+                            merkle_root,
+                            flags,
+                            next_dh,
+                            chunk_idx,
+                            total_chunks,
+                            min_send_epoch,
+                            attempts: next_attempts,
+                            payload_slice,
+                            remaining_slices,
+                        });
+                }
                 return Ok(false);
             };
             let purb = seal_purb_chunk(
@@ -2147,11 +2694,10 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
                 merkle_root,
                 &payload_slice,
             )?;
-            let pair_slots: Vec<usize> = (0..rt.quorum_endpoints.len())
-                .map(|p| {
-                    derive_pair_slot(mat.slot_primary, mat.slot_secondary, p, epoch, num_slots)
-                })
-                .collect();
+            let mut pair_slots = Vec::with_capacity(rt.quorum_endpoints.len());
+            for p in 0..rt.quorum_endpoints.len() {
+                pair_slots.push(mat.derive_pair_slot(p, rt.domain_bits)?);
+            }
 
             if let Err(err) = submit_secret_shared_purb(
                 &rt.quorum_endpoints,
@@ -2163,21 +2709,26 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
             )
             .await
             {
-                rt.drop_queue
-                    .lock()
-                    .await
-                    .items
-                    .push_front(WebDropItem::Chunk {
-                        ratchet,
-                        msg_id,
-                        merkle_root,
-                        flags,
-                        next_dh,
-                        chunk_idx,
-                        total_chunks,
-                        payload_slice,
-                        remaining_slices,
-                    });
+                let next_attempts = attempts.saturating_add(1);
+                if next_attempts < MAX_WEB_DROP_RETRIES {
+                    rt.drop_queue
+                        .lock()
+                        .await
+                        .items
+                        .push_back(WebDropItem::Chunk {
+                            ratchet,
+                            msg_id,
+                            merkle_root,
+                            flags,
+                            next_dh,
+                            chunk_idx,
+                            total_chunks,
+                            min_send_epoch,
+                            attempts: next_attempts,
+                            payload_slice,
+                            remaining_slices,
+                        });
+                }
                 return Err(err);
             }
 
@@ -2196,6 +2747,8 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
                         next_dh,
                         chunk_idx: next_idx,
                         total_chunks,
+                        min_send_epoch: epoch.saturating_add(1),
+                        attempts: 0,
                         payload_slice: next_slice,
                         remaining_slices,
                     });
@@ -2205,48 +2758,55 @@ async fn flush_one_queued_drop(rt: &GatewayRuntime, epoch: u64) -> Result<bool, 
     }
 }
 
-async fn submit_secret_shared_purb(
-    pairs: &[PinnedQuorumPair],
-    domain_bits: u8,
+fn randomized_indices(len: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    for i in (1..len).rev() {
+        let mut r = [0u8; 8];
+        OsRng.fill_bytes(&mut r);
+        let j = (u64::from_le_bytes(r) as usize) % (i + 1);
+        order.swap(i, j);
+    }
+    order
+}
+
+async fn submit_pair_vdpf_randomized(
+    pair: &PinnedQuorumPair,
+    pair_idx: usize,
     epoch: u64,
-    pair_slots: &[usize],
-    purb: &[u8; PURB_LEN],
+    k0: VdpfKey,
+    k1: VdpfKey,
     socks5: Option<SocketAddr>,
 ) -> Result<(), DaemonError> {
-    let shares = split_purb_xor_shares(purb, pairs.len());
-    for (pair_idx, ((pair, &slot), share)) in pairs
-        .iter()
-        .zip(pair_slots.iter())
-        .zip(shares.iter())
-        .enumerate()
-    {
-        let (k0, k1) = VdpfKey::generate_write(slot, domain_bits, share)?;
-        let mut write_id = [0u8; 16];
-        OsRng.fill_bytes(&mut write_id);
+    let mut write_id = [0u8; 16];
+    OsRng.fill_bytes(&mut write_id);
 
-        let iso0 = Socks5Isolation {
-            purpose: "drop",
-            pair_idx,
-            peer_bit: 0,
-        };
-        let iso1 = Socks5Isolation {
-            purpose: "drop",
-            pair_idx,
-            peer_bit: 1,
-        };
+    // Use standard "write" purpose so Tor isolation labels do not distinguish web drops from regular writes.
+    let iso0 = Socks5Isolation {
+        purpose: "write",
+        pair_idx,
+        peer_bit: 0,
+    };
+    let iso1 = Socks5Isolation {
+        purpose: "write",
+        pair_idx,
+        peer_bit: 1,
+    };
 
-        let msg0 = QuorumWireMessage::SubmitWrite {
-            epoch,
-            write_id,
-            key: k0,
-        };
-        let msg1 = QuorumWireMessage::SubmitWrite {
-            epoch,
-            write_id,
-            key: k1,
-        };
+    let msg0 = QuorumWireMessage::SubmitWrite {
+        epoch,
+        write_id,
+        key: k0,
+    };
+    let msg1 = QuorumWireMessage::SubmitWrite {
+        epoch,
+        write_id,
+        key: k1,
+    };
 
-        let (r0, r1) = tokio::join!(
+    let mut flip = [0u8; 1];
+    OsRng.fill_bytes(&mut flip);
+    let (r0, r1) = if (flip[0] & 1) == 0 {
+        tokio::join!(
             quorum_rpc_exchange(
                 &pair.peer0_addr,
                 &pair.peer0_pubkey,
@@ -2265,19 +2825,71 @@ async fn submit_secret_shared_purb(
                 socks5.map(|_| &iso1),
                 None,
             ),
+        )
+    } else {
+        let (r1, r0) = tokio::join!(
+            quorum_rpc_exchange(
+                &pair.peer1_addr,
+                &pair.peer1_pubkey,
+                &msg1,
+                CLIENT_WRITE_REQ_FRAME,
+                socks5,
+                socks5.map(|_| &iso1),
+                None,
+            ),
+            quorum_rpc_exchange(
+                &pair.peer0_addr,
+                &pair.peer0_pubkey,
+                &msg0,
+                CLIENT_WRITE_REQ_FRAME,
+                socks5,
+                socks5.map(|_| &iso0),
+                None,
+            ),
         );
+        (r0, r1)
+    };
 
-        match (r0?, r1?) {
-            (
-                QuorumWireMessage::WriteAck { accepted: true, .. },
-                QuorumWireMessage::WriteAck { accepted: true, .. },
-            ) => {}
-            _ => {
-                return Err(DaemonError::Config(
-                    "quorum peer rejected web-drop VDPF share".into(),
-                ));
-            }
-        }
+    match (r0?, r1?) {
+        (
+            QuorumWireMessage::WriteAck { accepted: true, .. },
+            QuorumWireMessage::WriteAck { accepted: true, .. },
+        ) => Ok(()),
+        _ => Err(DaemonError::Config(
+            "quorum peer rejected web-drop VDPF share".into(),
+        )),
+    }
+}
+
+async fn submit_secret_shared_purb(
+    pairs: &[PinnedQuorumPair],
+    domain_bits: u8,
+    epoch: u64,
+    pair_slots: &[usize],
+    purb: &[u8; PURB_LEN],
+    socks5: Option<SocketAddr>,
+) -> Result<(), DaemonError> {
+    let shares = split_purb_xor_shares(purb, pairs.len());
+    for pair_idx in randomized_indices(pairs.len()) {
+        let pair = &pairs[pair_idx];
+        let slot = pair_slots[pair_idx];
+        let share = &shares[pair_idx];
+        let (k0, k1) = VdpfKey::generate_write(slot, domain_bits, share)?;
+        submit_pair_vdpf_randomized(pair, pair_idx, epoch, k0, k1, socks5).await?;
+    }
+    Ok(())
+}
+
+async fn submit_chaff_purb(
+    pairs: &[PinnedQuorumPair],
+    domain_bits: u8,
+    epoch: u64,
+    socks5: Option<SocketAddr>,
+) -> Result<(), DaemonError> {
+    for pair_idx in randomized_indices(pairs.len()) {
+        let pair = &pairs[pair_idx];
+        let (k0, k1) = VdpfKey::generate_chaff(domain_bits)?;
+        submit_pair_vdpf_randomized(pair, pair_idx, epoch, k0, k1, socks5).await?;
     }
     Ok(())
 }
@@ -2692,4 +3304,133 @@ fn render_drop_page_html(
 </body>
 </html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_09_blocked_ips_and_hostnames() {
+        let blocked_ips = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "::1",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "100::1",
+            "2002:7f00:1::",
+            "2001::1",
+            "2001:2::1",
+            "fec0::1",
+            "fc00::1",
+            "fe80::1",
+        ];
+        for ip_s in blocked_ips {
+            let ip: IpAddr = ip_s.parse().unwrap();
+            assert!(
+                is_blocked_outbound_ip(ip, false),
+                "expected {ip_s} to be blocked"
+            );
+        }
+        assert!(!is_blocked_outbound_ip(
+            "93.184.216.34".parse().unwrap(),
+            false
+        ));
+        assert!(!is_blocked_outbound_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
+            false
+        ));
+
+        let blocked_hosts = [
+            "2852039166",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "0x7f.0.0.1",
+            "localhost",
+            "sub.localhost",
+            "meta.internal",
+            "printer.local",
+            "box.localdomain",
+            "router.home.arpa",
+        ];
+        for h in blocked_hosts {
+            assert!(
+                is_blocked_outbound_hostname(h, false),
+                "expected hostname {h} to be blocked"
+            );
+        }
+        assert!(!is_blocked_outbound_hostname("example.com", false));
+        assert!(!is_blocked_outbound_hostname("example.onion", false));
+        assert!(!is_blocked_outbound_hostname("localhost", true));
+        assert!(!is_blocked_outbound_hostname("sub.localhost", true));
+    }
+
+    #[test]
+    fn net_15_chunked_decoder_strictness() {
+        assert_eq!(
+            decode_chunked_http(b"5\r\nhello\r\n0\r\n\r\n", 1024).unwrap(),
+            b"hello"
+        );
+        assert!(decode_chunked_http(b"+5\r\nhello\r\n0\r\n\r\n", 1024).is_err());
+        assert!(decode_chunked_http(b"-5\r\nhello\r\n0\r\n\r\n", 1024).is_err());
+        assert!(decode_chunked_http(b"5\r\nhello\r\n0\r\n", 1024).is_err());
+        assert!(decode_chunked_http(b"5\r\nhel", 1024).is_err());
+    }
+
+    #[test]
+    fn net_16_replay_cache_server_fifo_eviction() {
+        let mut cache = HttpReplayCache::new();
+        let now = 1_700_000_000u64;
+        // Attacker inserts 10 future-skewed entries first (seq 1..10).
+        for i in 0u32..10 {
+            let mut tag = [0u8; 32];
+            tag[..4].copy_from_slice(&i.to_le_bytes());
+            cache.insert(tag, now + 59, now);
+        }
+        // Honest client inserts a current-timestamp entry (seq 11).
+        let honest = [0xAAu8; 32];
+        cache.insert(honest, now, now);
+        // Attacker floods up to capacity + 5 entries with future timestamps.
+        for i in 10u32..(HTTP_REPLAY_CACHE_CAP as u32 + 5) {
+            let mut tag = [0u8; 32];
+            tag[..4].copy_from_slice(&i.to_le_bytes());
+            tag[31] = 1;
+            cache.insert(tag, now + 59, now);
+        }
+        // Server FIFO eviction must evict seq 1..6, NOT the newer honest entry at seq 11.
+        assert!(
+            cache.contains(&honest, now),
+            "future-dated attacker entries must not evict newer honest replay entry"
+        );
+    }
+
+    #[test]
+    fn net_12_drop_rate_limiter_prunes_stale_buckets() {
+        let mut rl = DropRateLimiter::new();
+        let stale = Instant::now() - Duration::from_secs(DROP_RATE_WINDOW_SECS + 10);
+        for i in 0u32..1024 {
+            let mut k = [0u8; 16];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            let mut q = VecDeque::new();
+            q.push_back(stale);
+            rl.per_bucket.insert(k, q);
+        }
+        assert!(rl.check_and_record(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+        assert_eq!(
+            rl.per_bucket.len(),
+            1,
+            "stale buckets must be pruned when bucket threshold is reached"
+        );
+    }
 }

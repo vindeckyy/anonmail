@@ -561,10 +561,10 @@ fn finding57_measured_vdpf_pir_and_protocol_constants_match_docs() {
     let len_d12 = PostcardLenCounter::measure(&k0_d12);
     let len_d14 = PostcardLenCounter::measure(&k0_d14);
 
-    assert_eq!(len_d8, 4325);
-    assert_eq!(len_d10, 4361);
-    assert_eq!(len_d12, 4397);
-    assert_eq!(len_d14, 4433);
+    assert_eq!(len_d8, 4341);
+    assert_eq!(len_d10, 4377);
+    assert_eq!(len_d12, 4413);
+    assert_eq!(len_d14, 4449);
 
     let len_d10_str = len_d10.to_string();
     assert!(
@@ -584,7 +584,7 @@ fn finding57_measured_vdpf_pir_and_protocol_constants_match_docs() {
         "docs/protocol-architecture.html must state exact measured d=10 VdpfKey size {len_d10_str}"
     );
     assert!(
-        paper_tex.contains("4{,}361") || paper_tex.contains(&len_d10_str),
+        paper_tex.contains("4{,}377") || paper_tex.contains(&len_d10_str),
         "paper/nmep-paper.tex must state exact measured d=10 VdpfKey size {len_d10_str}"
     );
 

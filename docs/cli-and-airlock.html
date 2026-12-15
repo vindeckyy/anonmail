@@ -172,9 +172,9 @@
               <dt>--listen &lt;SOCKET_ADDR&gt; (required)</dt>
               <dd>TCP bind address for pinned Noise-NK client RPC traffic, such as <code>0.0.0.0:7100</code>. Prints this peer's static X25519 public key at startup.</dd>
               <dt>--seal-listen &lt;SOCKET_ADDR&gt; (optional)</dt>
-              <dd>Dedicated isolated TCP listener for mutually authenticated Noise-KK inter-peer 2-phase sealing (default: same IP, ephemeral port).</dd>
+              <dd>Dedicated isolated TCP listener for mutually authenticated Noise-KK inter-peer hardened 2-round padded sealing (default: same IP, ephemeral port).</dd>
               <dt>--peer-bit &lt;0 | 1&gt; (required)</dt>
-              <dd>Assigns Peer 0 (coordinates the 60% epoch 2-phase commit-then-reveal seal) or Peer 1 (answers authenticated seal exchanges).</dd>
+              <dd>Assigns Peer 0 (coordinates the 60% epoch hardened 2-round padded commit-then-reveal seal) or Peer 1 (answers authenticated seal exchanges).</dd>
               <dt>--pair-peer &lt;HOST:PORT[#pk=...]&gt; (optional/required for paired operation)</dt>
               <dd>Seal listener endpoint of the partner peer in this Quorum Pair, optionally embedding <code>#pk=&lt;base64url&gt;</code>.</dd>
               <dt>--partner-pubkey &lt;BASE64URL&gt; (optional)</dt>
