@@ -4,9 +4,10 @@ use anonmail_airlock::{
         ImapStoredMessage,
     },
     sanitizer::{
-        is_active_attachment, render_local_rfc5322, sanitize_header_value,
-        sanitize_recipient_target, sanitize_rfc5322, scrub_jpeg_metadata, scrub_png_metadata,
-        strip_html_to_text, SanitizedAttachment, SanitizedEnvelope,
+        is_active_attachment, render_local_rfc5322, sanitize_alias, sanitize_filename,
+        sanitize_header_value, sanitize_petname, sanitize_recipient_target, sanitize_rfc5322,
+        scrub_jpeg_metadata, scrub_png_metadata, strip_html_to_text, SanitizedAttachment,
+        SanitizedEnvelope,
     },
     smtp_local::{SmtpAirlockConfig, SmtpAirlockServer},
     AirlockError, MIN_AUTH_TOKEN_LEN,
@@ -1277,4 +1278,105 @@ async fn air_14_folded_rfc2047_header_fields_and_exact_utf8_octet_partial_fetch(
     );
 
     let _ = shut_tx.send(true);
+}
+
+#[test]
+fn air_18_recipient_target_double_dot_fuzz_regression_and_bidi_text_attachment() {
+    // Exact CI fuzz crash reproducer ("v..A" = [118, 46, 46, 65]) plus related ".." traversal forms.
+    for bad in [
+        "v..A",
+        "v.!.A",
+        "a..b",
+        "a..b@anon.local",
+        "a..b@node.example",
+        "a.!.b@node.example",
+        "https://node.example/u/v..A",
+        "..@anon.local",
+    ] {
+        assert!(
+            sanitize_recipient_target(bad).is_none(),
+            "recipient target with `..` must be rejected: {bad}"
+        );
+    }
+    assert!(sanitize_petname("v..A").is_none());
+    assert!(sanitize_petname("v.!.A").is_none());
+    assert_eq!(
+        sanitize_petname("alice.smith"),
+        Some("alice.smith".to_string())
+    );
+    assert!(!sanitize_alias("v..A").contains(".."));
+    assert_eq!(sanitize_alias("v..A"), "v.a");
+    assert_eq!(sanitize_alias("..."), "unknown");
+
+    // Bidi-prefixed text/plain active attachment cannot survive normalization into `<svg`.
+    assert!(is_active_attachment(
+        "text/plain",
+        "note.txt",
+        "\u{200E}<svg onload=alert(1)>".as_bytes()
+    ));
+    let bidi_env = SanitizedEnvelope {
+        subject: "Bidi".to_string(),
+        body_text: "ok".to_string(),
+        attachments: vec![SanitizedAttachment {
+            filename: "note.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            data: "\u{200E}<svg onload=alert(1)>".as_bytes().to_vec(),
+            sanitized: false,
+        }],
+        coarse_epoch_utc: 10,
+        burn_after_read: false,
+    };
+    assert!(bidi_env
+        .validate_and_sanitize_inbound()
+        .attachments
+        .is_empty());
+
+    // Exercise recipient_target fuzz invariants across tricky valid & adversarial inputs.
+    let corpus = [
+        "v..A",
+        "v.!.A",
+        "127.0.0.1@node.example",
+        "169.254.169.254@node.example",
+        "https://node.example/u/169.254.169.254",
+        "https://node.example/u/127.0.0.1",
+        "https://127.0.0.1.example.com/u/alice",
+        "169.254.169.254",
+        "http://169.254.169.254/u/alice",
+        "http://[::1]/u/alice",
+        "http://[::ffff:169.254.169.254]/u/alice",
+        "https://[2606:2800:220:1:248:1893:25c8:1946]:8443/u/alice",
+        "alice@node.example:9000",
+        "alice.bob_1-2",
+        "",
+        "...",
+    ];
+    for text in corpus {
+        let fname = sanitize_filename(Some(text), 1);
+        assert!(!fname.is_empty() && fname.len() <= 128);
+        assert!(!fname.contains(".."));
+        let hdr = sanitize_header_value(text, 256);
+        assert!(hdr.chars().count() <= 256);
+        if let Some(target) = sanitize_recipient_target(text) {
+            assert!(!target.bytes().any(|b| b <= 0x20 || b >= 0x7F));
+            assert!(!target.contains(".."));
+            let authority = if let Some(rest) = target
+                .strip_prefix("http://")
+                .or_else(|| target.strip_prefix("https://"))
+            {
+                rest.split_once('/').map(|(auth, _)| auth)
+            } else {
+                target.split_once('@').map(|(_, dom)| dom)
+            };
+            if let Some(auth) = authority {
+                let host = if let Some(rest) = auth.strip_prefix('[') {
+                    rest.split_once(']').map(|(h, _)| h).unwrap_or(auth)
+                } else {
+                    auth.rsplit_once(':').map(|(h, _)| h).unwrap_or(auth)
+                };
+                assert_ne!(host, "169.254.169.254");
+                assert_ne!(host, "127.0.0.1");
+                assert_ne!(host, "::1");
+            }
+        }
+    }
 }

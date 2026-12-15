@@ -153,6 +153,7 @@ impl DesktopController {
         let vault = tokio::task::spawn_blocking(move || -> Result<DeniableVault, String> {
             if let Some(parent) = init_path.parent() {
                 if !parent.as_os_str().is_empty() {
+                    #[cfg(unix)]
                     let existed = parent.exists();
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("failed creating vault directory: {e}"))?;

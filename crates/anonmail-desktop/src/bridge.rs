@@ -127,6 +127,7 @@ impl HeadlessBridgeServer {
     pub fn write_token_file(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
+                #[cfg(unix)]
                 let existed = parent.exists();
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed creating token directory: {e}"))?;

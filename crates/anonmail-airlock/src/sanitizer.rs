@@ -143,15 +143,18 @@ pub fn sanitize_header_value(raw: &str, max_len: usize) -> String {
     out.trim().to_string()
 }
 
-/// Restricts an alias label to safe ASCII characters without header injection vectors.
+/// Restricts an alias label to safe ASCII characters without header injection or `..` traversal.
 pub fn sanitize_alias(raw: &str) -> String {
-    let clean: String = raw
+    let mut clean: String = raw
         .trim()
         .to_ascii_lowercase()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
         .take(64)
         .collect();
+    while clean.contains("..") {
+        clean = clean.replace("..", ".");
+    }
     let trimmed = clean.trim_matches('.');
     if trimmed.is_empty() {
         "unknown".to_string()
@@ -166,7 +169,7 @@ pub fn sanitize_petname(raw: &str) -> Option<String> {
     }
     let local = raw.trim().trim_matches(|c| c == '<' || c == '>');
     let local_part = local.split('@').next()?.trim().to_ascii_lowercase();
-    if local_part.is_empty() {
+    if local_part.is_empty() || local_part.contains("..") {
         return None;
     }
     let clean: String = local_part
@@ -175,7 +178,7 @@ pub fn sanitize_petname(raw: &str) -> Option<String> {
         .take(64)
         .collect();
     let trimmed = clean.trim_matches('.');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains("..") {
         None
     } else {
         Some(trimmed.to_string())
@@ -613,7 +616,13 @@ pub fn is_active_attachment(raw_ct: &str, filename: &str, data: &[u8]) -> bool {
         let end = (start + 4096).min(data.len());
         let head = String::from_utf8_lossy(&data[start..end]);
         let lower_head = head
-            .trim_start_matches(|c: char| c == '\u{FEFF}' || c == '\0' || c.is_whitespace())
+            .trim_start_matches(|c: char| {
+                c == '\u{FEFF}'
+                    || c == '\0'
+                    || c.is_control()
+                    || is_disallowed_bidi(c)
+                    || c.is_whitespace()
+            })
             .to_ascii_lowercase();
         if has_active_markup_prefix(&lower_head) {
             return true;
@@ -661,7 +670,15 @@ fn sanitize_attachment_payload(
     }
     if safe_ct == "text/plain" {
         return match std::str::from_utf8(data) {
-            Ok(text) => Ok((safe_ct, normalize_plain_text(text).into_bytes(), true)),
+            Ok(text) => {
+                let normalized = normalize_plain_text(text).into_bytes();
+                if is_active_attachment(&safe_ct, filename, &normalized) {
+                    return Err(AirlockError::InvalidAttachment(format!(
+                        "active attachment format disallowed after normalization: {filename}"
+                    )));
+                }
+                Ok((safe_ct, normalized, true))
+            }
             Err(_) => Ok((safe_ct, data.to_vec(), false)),
         };
     }
